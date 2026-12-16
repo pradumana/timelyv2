@@ -1,0 +1,343 @@
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using System.Data;
+using System.Text;
+using Timely.Api.Data;
+using Timely.Api.Domain;
+using Timely.Api.Infra;
+
+namespace Timely.Api.Attendance;
+
+public sealed record IngestedEvent(Guid Id, string IdempotencyKey, string Outcome, DateTime ServerTimestamp);
+
+/// <summary>
+/// Idempotent, high-concurrency ingestion core.
+///
+/// Fast path (Postgres / production):
+///   One INSERT … ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING id, idempotency_key
+///   per batch + one bulk INSERT INTO sync_audits.
+///   No EF change-tracker, no per-event round trips, no application-level lock contention.
+///   100 concurrent trainers each sending 50-event batches → each request is one write
+///   statement; Postgres serialises conflicts at the index level.
+///
+/// Fallback path (SQLite / dev smoke):
+///   EF-based upsert identical to the original single-event loop, used only when the
+///   database provider does not support raw SQL parameter arrays.
+///
+/// Outcome per event: accepted | duplicate | rejected.
+/// </summary>
+public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
+{
+    private static readonly HashSet<string> AllowedKinds =
+        new(["punch_in", "punch_out"], StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> AllowedSources =
+        new(["app_foreground", "headless_sync", "background_fetch", "web"], StringComparer.OrdinalIgnoreCase);
+
+    // Client timestamps are considered valid within ±48 hours of server time.
+    // Wider than one day to tolerate legitimate timezone edge cases; tight enough
+    // to catch severely misconfigured clocks and replay attacks.
+    private static readonly TimeSpan ClientTimestampTolerance = TimeSpan.FromHours(48);
+
+    // IST = UTC+5:30. Attendance days are business days in India Standard Time.
+    private static DateTime ToIst(DateTime utc) => utc.AddMinutes(330);
+
+    public async Task<List<IngestedEvent>> IngestAsync(
+        Guid tenantId, Guid userId,
+        IReadOnlyList<AttendanceEventIn>? events,
+        CancellationToken ct,
+        HashSet<Guid>? allowedBatchIds = null)   // null = no restriction (admin/member)
+    {
+        var batch = events ?? [];
+        if (batch.Count == 0) return [];
+
+        var serverTs = clock.UtcNow;
+        var istDay = DateOnly.FromDateTime(ToIst(serverTs));
+
+        // ── Step 1: validate + de-dup within the payload ──────────────────────
+        var outcomes = new string[batch.Count];
+        var ackTs = new DateTime[batch.Count];
+        var accepted = new List<(int Index, AttendanceEventIn Event)>(batch.Count);
+        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        for (var i = 0; i < batch.Count; i++)
+        {
+            var e = batch[i];
+            ackTs[i] = serverTs;
+
+            // Normalise kind/source to lowercase so "Punch_In" or "App_Foreground"
+            // from non-standard clients are accepted rather than silently rejected.
+            var normKind   = e.Kind?.ToLowerInvariant() ?? string.Empty;
+            var normSource = e.Source?.ToLowerInvariant() ?? string.Empty;
+
+            // ClientTimestamp range check: reject clocks that are off by more than
+            // the tolerance. Prevents far-future/past records and mitigates replays.
+            var clientDrift = (e.ClientTimestamp - serverTs).Duration();
+
+            if (e.Id == Guid.Empty
+                || string.IsNullOrWhiteSpace(e.IdempotencyKey)
+                || !AllowedKinds.Contains(normKind)
+                || !AllowedSources.Contains(normSource)
+                || clientDrift > ClientTimestampTolerance)
+            {
+                outcomes[i] = "rejected";
+            }
+            // Trainer sending an event for a batch they are not assigned to.
+            else if (allowedBatchIds is not null
+                && e.BatchId.HasValue
+                && !allowedBatchIds.Contains(e.BatchId.Value))
+            {
+                outcomes[i] = "rejected"; // silently rejected — same surface as a bad payload
+            }
+            else if (!seenKeys.Add(e.IdempotencyKey!))
+            {
+                outcomes[i] = "duplicate";
+            }
+            else
+            {
+                outcomes[i] = "pending";
+                // Store normalised strings so DB values are always lowercase.
+                accepted.Add((i, e with { Kind = normKind, Source = normSource }));
+            }
+        }
+
+        if (accepted.Count > 0)
+        {
+            // ── Step 2: try the fast Postgres path ────────────────────────────
+            var inserted = await TryNativeUpsertAsync(tenantId, userId, serverTs, istDay, accepted, ct);
+
+            if (inserted is not null)
+            {
+                // inserted = set of idempotency keys that actually got a new row
+                foreach (var (idx, e) in accepted)
+                    outcomes[idx] = inserted.Contains(e.IdempotencyKey!) ? "accepted" : "duplicate";
+            }
+            else
+            {
+                // ── Fallback: SQLite / unknown provider ───────────────────────
+                await EfFallbackAsync(tenantId, userId, serverTs, istDay, accepted, outcomes, ackTs, ct);
+            }
+        }
+
+        // ── Step 3: bulk-insert audit rows ────────────────────────────────────
+        await WriteAuditsAsync(tenantId, batch, outcomes, serverTs, ct);
+
+        // ── Build response ────────────────────────────────────────────────────
+        var results = new List<IngestedEvent>(batch.Count);
+        for (var i = 0; i < batch.Count; i++)
+        {
+            results.Add(new IngestedEvent(
+                batch[i].Id,
+                batch[i].IdempotencyKey ?? string.Empty,
+                outcomes[i] == "pending" ? "accepted" : outcomes[i],
+                ackTs[i] == default ? serverTs : ackTs[i]));
+        }
+        return results;
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Postgres fast path: single INSERT … ON CONFLICT DO NOTHING RETURNING
+    // Returns the set of idempotency keys that were newly inserted, or null if
+    // this provider does not support the raw SQL approach.
+    // ──────────────────────────────────────────────────────────────────────────
+    private async Task<HashSet<string>?> TryNativeUpsertAsync(
+        Guid tenantId, Guid userId, DateTime serverTs, DateOnly istDay,
+        List<(int Index, AttendanceEventIn Event)> accepted,
+        CancellationToken ct)
+    {
+        // Only run on Npgsql — SQLite does not support $n parameters or the
+        // same RETURNING syntax.
+        if (!db.Database.IsNpgsql()) return null;
+
+        // Build parameterised VALUES list.
+        // Columns: id, tenant_id, user_id, member_id, batch_id, center_id,
+        //          kind, client_timestamp, server_timestamp, server_day,
+        //          latitude, longitude, gps_accuracy_meters, photo_object_key,
+        //          reason, source, idempotency_key, created_at
+        const int ColCount = 18;
+        var sb = new StringBuilder(512);
+        sb.Append(
+            "INSERT INTO attendance_events " +
+            "(id,tenant_id,user_id,member_id,batch_id,center_id," +
+            "kind,client_timestamp,server_timestamp,server_day," +
+            "latitude,longitude,gps_accuracy_meters,photo_object_key," +
+            "reason,source,idempotency_key,created_at) VALUES ");
+
+        var parms = new List<NpgsqlParameter>(accepted.Count * ColCount);
+        for (var r = 0; r < accepted.Count; r++)
+        {
+            var (_, e) = accepted[r];
+            var b = r * ColCount;
+            if (r > 0) sb.Append(',');
+            sb.Append($"(${b+1},${b+2},${b+3},${b+4},${b+5},${b+6}," +
+                      $"${b+7},${b+8},${b+9},${b+10}," +
+                      $"${b+11},${b+12},${b+13},${b+14}," +
+                      $"${b+15},${b+16},${b+17},${b+18})");
+
+            parms.AddRange([
+                new($"p{b+1}",  e.Id),
+                new($"p{b+2}",  tenantId),
+                new($"p{b+3}",  userId),
+                new($"p{b+4}",  (object?)e.MemberId ?? DBNull.Value),
+                new($"p{b+5}",  (object?)e.BatchId  ?? DBNull.Value),
+                new($"p{b+6}",  (object?)e.CenterId ?? DBNull.Value),
+                new($"p{b+7}",  e.Kind),
+                new($"p{b+8}",  e.ClientTimestamp),
+                new($"p{b+9}",  serverTs),
+                new($"p{b+10}", istDay),
+                new($"p{b+11}", (object?)e.Latitude           ?? DBNull.Value),
+                new($"p{b+12}", (object?)e.Longitude          ?? DBNull.Value),
+                new($"p{b+13}", (object?)e.GpsAccuracyMeters  ?? DBNull.Value),
+                new($"p{b+14}", (object?)e.PhotoObjectKey      ?? DBNull.Value),
+                new($"p{b+15}", (object?)e.Reason              ?? DBNull.Value),
+                new($"p{b+16}", e.Source),
+                new($"p{b+17}", e.IdempotencyKey!),
+                new($"p{b+18}", serverTs),
+            ]);
+        }
+
+        sb.Append(
+            " ON CONFLICT (tenant_id, idempotency_key) DO NOTHING" +
+            " RETURNING idempotency_key");
+
+        var inserted = new HashSet<string>(StringComparer.Ordinal);
+        var conn = db.Database.GetDbConnection();
+
+        // Guard: only open the connection if it isn't already open (EF may hold it open
+        // across a transaction). We track whether we opened it so we only close it if we did.
+        var weOpenedConn = conn.State != ConnectionState.Open;
+        if (weOpenedConn) await conn.OpenAsync(ct);
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = sb.ToString();
+            foreach (var p in parms)
+                cmd.Parameters.Add(p);
+
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                inserted.Add(reader.GetString(0));
+        }
+        finally
+        {
+            if (weOpenedConn) await conn.CloseAsync();
+        }
+
+        // Also emit to EF rollup queue via a lightweight notification.
+        await NotifyRollupAsync(tenantId, accepted
+            .Where(a => inserted.Contains(a.Event.IdempotencyKey!))
+            .Select(a => (a.Event.MemberId ?? userId, DateOnly.FromDateTime(ToIst(serverTs))))
+            .ToList(), ct);
+
+        return inserted;
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // EF fallback (SQLite / dev). One SaveChanges per event; safe but slower.
+    // Each event is added and saved individually so a duplicate-key exception on
+    // one row cannot silently discard other events that were already tracked in
+    // the ChangeTracker. The ChangeTracker is cleared only after a failed Save
+    // so the next iteration starts clean.
+    // ──────────────────────────────────────────────────────────────────────────
+    private async Task EfFallbackAsync(
+        Guid tenantId, Guid userId, DateTime serverTs, DateOnly istDay,
+        List<(int Index, AttendanceEventIn Event)> accepted,
+        string[] outcomes, DateTime[] ackTs, CancellationToken ct)
+    {
+        foreach (var (idx, e) in accepted)
+        {
+            var existingTs = await db.AttendanceEvents
+                .Where(x => x.TenantId == tenantId
+                    && (x.IdempotencyKey == e.IdempotencyKey || x.Id == e.Id))
+                .Select(x => (DateTime?)x.ServerTimestamp)
+                .FirstOrDefaultAsync(ct);
+
+            if (existingTs is not null)
+            {
+                outcomes[idx] = "duplicate";
+                ackTs[idx] = existingTs.Value;
+                continue;
+            }
+
+            // Add and immediately save so the ChangeTracker never accumulates
+            // multiple unsaved entities. A race-induced DbUpdateException on this
+            // single entity only requires clearing this one addition — not an
+            // entire batch of previously-saved events.
+            db.AttendanceEvents.Add(new AttendanceEvent
+            {
+                Id = e.Id, TenantId = tenantId, UserId = userId,
+                MemberId = e.MemberId, BatchId = e.BatchId, CenterId = e.CenterId,
+                Kind = e.Kind,
+                ClientTimestamp = e.ClientTimestamp,
+                ServerTimestamp = serverTs,
+                ServerDay = istDay,
+                Latitude = e.Latitude, Longitude = e.Longitude, GpsAccuracyMeters = e.GpsAccuracyMeters,
+                PhotoObjectKey = e.PhotoObjectKey, Reason = e.Reason, Source = e.Source,
+                IdempotencyKey = e.IdempotencyKey!,
+                CreatedAt = serverTs,
+            });
+            outcomes[idx] = "accepted";
+
+            try
+            {
+                await db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateException)
+            {
+                // Remove only the entity we just added, then mark as duplicate.
+                // Prior events that were already saved are unaffected.
+                db.ChangeTracker.Clear();
+                outcomes[idx] = "duplicate";
+            }
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Bulk-insert audit rows in one SaveChanges rather than per-event.
+    // ──────────────────────────────────────────────────────────────────────────
+    private async Task WriteAuditsAsync(
+        Guid tenantId, IReadOnlyList<AttendanceEventIn> batch,
+        string[] outcomes, DateTime serverTs, CancellationToken ct)
+    {
+        for (var i = 0; i < batch.Count; i++)
+        {
+            db.SyncAudits.Add(new SyncAudit
+            {
+                TenantId = tenantId,
+                EventId = batch[i].Id,
+                IdempotencyKey = batch[i].IdempotencyKey ?? string.Empty,
+                Attempt = batch[i].Attempt,
+                Outcome = outcomes[i] == "pending" ? "accepted" : outcomes[i],
+                HttpStatus = 200,
+                At = serverTs,
+            });
+        }
+        await db.SaveChangesAsync(ct);
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Write (member_id, day) pairs to the rollup queue so the worker only
+    // recalculates rows that actually changed. No-op if the table is absent
+    // (SQLite dev path creates it lazily in the migration list).
+    // ──────────────────────────────────────────────────────────────────────────
+    private async Task NotifyRollupAsync(
+        Guid tenantId,
+        List<(Guid SubjectId, DateOnly Day)> pairs,
+        CancellationToken ct)
+    {
+        if (pairs.Count == 0) return;
+        try
+        {
+            foreach (var (subjectId, day) in pairs.Distinct())
+            {
+                await db.Database.ExecuteSqlRawAsync(
+                    "INSERT INTO rollup_queue (tenant_id, member_id, day) " +
+                    "VALUES ({0}, {1}, {2}) ON CONFLICT DO NOTHING",
+                    [tenantId, subjectId, day], ct);
+            }
+        }
+        catch
+        {
+            // rollup_queue may not exist in the dev SQLite path; never fail an ingest over it.
+        }
+    }
+}

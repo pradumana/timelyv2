@@ -1,0 +1,213 @@
+import type * as SQLite from 'expo-sqlite';
+import { openDb, tx } from './db';
+import type { AttendanceEventIn } from '../api/types';
+import { istDayKey, utcNowIso } from '../lib/time';
+
+// Outbox lifecycle: queued → uploading → synced | failed | quarantined.
+// Rows survive restarts; only a 2xx per-event ack clears a row (legacy defect:
+// whole-batch marking on aggregate success).
+
+export type OutboxState = 'queued' | 'uploading' | 'synced' | 'failed' | 'quarantined';
+
+export interface OutboxRow {
+  event_id: string;
+  idempotency_key: string;
+  payload: string; // serialized AttendanceEventIn
+  kind: 'punch_in' | 'punch_out';
+  local_day: string;
+  member_id: string | null;
+  attempts: number;
+  next_retry_at: number;
+  state: OutboxState;
+  server_timestamp: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const INSERT_SQL = `INSERT INTO attendance_outbox
+     (event_id, idempotency_key, payload, kind, local_day, member_id,
+      attempts, next_retry_at, state, created_at, updated_at)
+   VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'queued', ?, ?)
+   ON CONFLICT(event_id) DO NOTHING`;
+
+async function insertOne(db: SQLite.SQLiteDatabase, event: AttendanceEventIn, now: string): Promise<void> {
+  try {
+    await db.runAsync(
+      INSERT_SQL,
+      [event.id, event.idempotencyKey, JSON.stringify(event), event.kind,
+        istDayKey(event.clientTimestamp), event.memberId ?? null, now, now],
+    );
+  } catch (e) {
+    // The partial UNIQUE index (one punch_in per member/IST-day) fires as a raw
+    // constraint error, not an ON CONFLICT target: treat it as already queued.
+    // Same for the punch_out uniqueness index added in migration 8.
+    if (!(e instanceof Error) || !/UNIQUE/i.test(e.message)) throw e;
+  }
+}
+
+export async function enqueuePunch(event: AttendanceEventIn): Promise<void> {
+  const db = await openDb();
+  await insertOne(db, event, utcNowIso());
+}
+
+/**
+ * Bulk marking path: one transaction for the whole batch instead of one
+ * transaction per member, so marking a 100-student batch stays instant even
+ * on low-end devices with slow flash.
+ */
+export async function enqueuePunches(events: AttendanceEventIn[]): Promise<void> {
+  if (events.length === 0) return;
+  const now = utcNowIso();
+  await tx(async (db) => {
+    for (const event of events) await insertOne(db, event, now);
+  });
+}
+
+/**
+ * Atomically read-modify-write the outbox payload for a single event.
+ *
+ * The SELECT and UPDATE are wrapped in a single transaction so a concurrent
+ * drain that reads the row between our SELECT and UPDATE cannot upload the
+ * event without the enrichment fields — the event either gets enriched data or
+ * the transaction is serialized after the drain already claimed the row (in
+ * which case the row is in 'uploading' or 'synced' state and our UPDATE is a
+ * no-op on a non-'queued' row guard).
+ */
+export async function attachEnrichment(
+  eventId: string,
+  enrich: Partial<Pick<AttendanceEventIn, 'latitude' | 'longitude' | 'gpsAccuracyMeters' | 'photoObjectKey'>>,
+): Promise<void> {
+  await tx(async (db) => {
+    // Only enrich rows that have not yet been claimed by the drain.
+    const rows = await db.getAllAsync<{ payload: string }>(
+      `SELECT payload FROM attendance_outbox WHERE event_id = ? AND state IN ('queued','failed')`,
+      [eventId],
+    );
+    const raw = rows[0]?.payload;
+    if (!raw) return; // already uploading / synced — enrichment window has passed
+    const payload = { ...JSON.parse(raw) as AttendanceEventIn, ...enrich };
+    await db.runAsync(
+      `UPDATE attendance_outbox SET payload = ?, updated_at = ?
+        WHERE event_id = ? AND state IN ('queued','failed')`,
+      [JSON.stringify(payload), utcNowIso(), eventId],
+    );
+  });
+}
+
+export async function dueBatch(limit: number): Promise<OutboxRow[]> {
+  const db = await openDb();
+  return db.getAllAsync<OutboxRow>(
+    `SELECT * FROM attendance_outbox
+      WHERE state IN ('queued','failed') AND next_retry_at <= ?
+      ORDER BY created_at ASC LIMIT ?`,
+    [Date.now(), limit],
+  );
+}
+
+export async function markUploading(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await openDb();
+  const placeholders = ids.map(() => '?').join(',');
+  await db.runAsync(
+    `UPDATE attendance_outbox SET state = 'uploading', updated_at = ? WHERE event_id IN (${placeholders})`,
+    [utcNowIso(), ...ids],
+  );
+}
+
+export function backoffMs(attempts: number): number {
+  const base = Math.min(2 ** attempts * 5_000, 15 * 60_000);
+  const jitter = Math.random() * 2_000;
+  return base + jitter;
+}
+
+/**
+ * Mark all rows in the given list as failed in a single transaction.
+ * Without the transaction, a mid-loop crash would leave some rows with
+ * incremented attempt counts and others not, causing inconsistent backoff.
+ */
+export async function markAttemptFailed(rows: OutboxRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  await tx(async (db) => {
+    for (const row of rows) {
+      const attempts = row.attempts + 1;
+      const state: OutboxState = attempts >= 10 ? 'quarantined' : 'failed';
+      await db.runAsync(
+        `UPDATE attendance_outbox
+            SET attempts = ?, state = ?, next_retry_at = ?, updated_at = ?
+          WHERE event_id = ?`,
+        [attempts, state, Date.now() + backoffMs(attempts), utcNowIso(), row.event_id],
+      );
+    }
+  });
+}
+
+/**
+ * Mark a batch of rows as failed due to an authentication error specifically.
+ *
+ * Auth failures (expired refresh token) are not data errors, so we apply a
+ * gentler backoff and never increment past a low ceiling — we don't want
+ * valid events quarantined just because the user was logged out.
+ */
+export async function markAuthFailed(rows: OutboxRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  // Reset to 'failed' with a short backoff but keep attempt count unchanged so
+  // auth failures don't count toward the quarantine threshold.
+  const retryAt = Date.now() + 60_000; // retry after 1 minute
+  await tx(async (db) => {
+    for (const row of rows) {
+      await db.runAsync(
+        `UPDATE attendance_outbox
+            SET state = 'failed', next_retry_at = ?, updated_at = ?
+          WHERE event_id = ?`,
+        [retryAt, utcNowIso(), row.event_id],
+      );
+    }
+  });
+}
+
+export async function resetStuckUploading(olderThanMs: number): Promise<void> {
+  // Crash recovery: rows left 'uploading' by a killed process return to the queue.
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE attendance_outbox SET state = 'queued', next_retry_at = 0, updated_at = ?
+      WHERE state = 'uploading' AND updated_at < ?`,
+    [utcNowIso(), new Date(Date.now() - olderThanMs).toISOString()],
+  );
+}
+
+export async function applyAcks(
+  acks: { id: string; outcome: string; serverTimestamp: string }[],
+): Promise<void> {
+  if (acks.length === 0) return;
+  // Wrap every ack update in one transaction — 100 acks goes from ~100 ms
+  // (100 serial SQLite round trips) to ~1 ms (one write lock acquisition).
+  await tx(async (db) => {
+    for (const ack of acks) {
+      if (ack.outcome === 'rejected') {
+        await db.runAsync(
+          `UPDATE attendance_outbox SET state = 'quarantined', server_timestamp = ?, updated_at = ? WHERE event_id = ?`,
+          [ack.serverTimestamp, utcNowIso(), ack.id],
+        );
+      } else if (ack.outcome === 'accepted' || ack.outcome === 'duplicate') {
+        await db.runAsync(
+          `UPDATE attendance_outbox SET state = 'synced', server_timestamp = ?, attempts = attempts + 1, updated_at = ? WHERE event_id = ?`,
+          [ack.serverTimestamp, utcNowIso(), ack.id],
+        );
+      }
+      // Unknown outcomes (future server values) are intentionally left queued.
+    }
+  });
+}
+
+export async function pendingCount(): Promise<number> {
+  const db = await openDb();
+  const rows = await db.getAllAsync<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM attendance_outbox WHERE state IN ('queued','failed','uploading')`);
+  return rows[0]?.n ?? 0;
+}
+
+export async function purgeSynced(): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(`DELETE FROM attendance_outbox WHERE state = 'synced' AND updated_at < ?`,
+    [new Date(Date.now() - 7 * 24 * 3600_000).toISOString()]);
+}

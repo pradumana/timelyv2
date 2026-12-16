@@ -1,0 +1,8 @@
+/(tabs)/_layout.tsx
+/(tabs)/calendar.tsx
+/(tabs)/index.tsx
+/(tabs)/profile.tsx
+/_layout.tsx
+/index.tsx
+/loader.tsx
+/login.tsx

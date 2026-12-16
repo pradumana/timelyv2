@@ -1,0 +1,77 @@
+// API contract mirrors backend/src/Timely.Api DTOs (OpenAPI generation planned in CI).
+
+export type Role = 'trainer' | 'admin' | 'member';
+
+/** All known member lifecycle states. The field may be null for legacy rows. */
+export type MemberStatus = 'active' | 'dropout' | 'transferred' | 'completed' | null;
+
+export interface LoginRequest { employeeCode: string; password: string }
+export interface AuthResponse {
+  accessToken: string;
+  accessTokenExpiresAt: string;
+  refreshToken: string;
+}
+export interface SessionUser {
+  userId: string;
+  tenantId: string;
+  role: Role;
+  employeeCode: string;
+  fullName?: string | null;
+  /** Batch IDs this trainer is assigned to. Empty array = no assignment. Null = not a trainer (no restriction). */
+  assignedBatchIds: string[] | null;
+}
+
+export interface CenterDto { id: string; code: string; name: string; latitude?: number; longitude?: number; geofenceRadiusMeters?: number; updatedAt: string }
+export interface BatchDto { id: string; code: string; name: string; centerId: string; startsOn: string; endsOn?: string | null; updatedAt: string }
+export interface MemberDto {
+  id: string;
+  code: string;
+  firstName: string;
+  lastName?: string | null;
+  batchId: string;
+  /** active | dropout | transferred | completed — may be null for legacy rows */
+  status: MemberStatus;
+  updatedAt: string;
+}
+export interface ReferenceResponse {
+  centers: CenterDto[];
+  batches: BatchDto[];
+  members: MemberDto[];
+  cursor: string;
+  nextAfterId?: string | null;
+  hasMore: boolean;
+}
+
+export type PunchKind = 'punch_in' | 'punch_out';
+export type EventSource = 'app_foreground' | 'headless_sync' | 'background_fetch' | 'web';
+
+export interface AttendanceEventIn {
+  id: string;
+  idempotencyKey: string;
+  kind: PunchKind;
+  clientTimestamp: string;
+  memberId?: string | null;
+  batchId?: string | null;
+  centerId?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  gpsAccuracyMeters?: number | null;
+  photoObjectKey?: string | null;
+  reason?: string | null;
+  source: EventSource;
+  attempt: number;
+}
+
+export interface EventAck { id: string; idempotencyKey: string; outcome: 'accepted' | 'duplicate' | 'rejected'; serverTimestamp: string }
+export interface BatchResponse { results: EventAck[] }
+
+export interface DayRow {
+  memberId: string;
+  day: string;
+  firstIn?: string | null;
+  lastOut?: string | null;
+  /** present | partial | absent */
+  attendanceStatus: string;
+  /** member lifecycle status at query time */
+  memberStatus: MemberStatus;
+}

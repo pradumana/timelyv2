@@ -1,0 +1,43 @@
+# ── Secrets — never commit filled-in env files ───────────────────────────────
+.env
+app/.env
+backend/src/Timely.Api/.env
+# .env.example and .env.local are safe to commit (no real secrets)
+
+# ── CLI state dirs (contain project refs / tokens) ───────────────────────────
+.vercel/
+backend/.vercel/
+backend/supabase/
+backend/.supabase/
+
+# ── .NET ──────────────────────────────────────────────────────────────────────
+backend/src/*/bin/
+backend/src/*/obj/
+backend/src/*/publish/
+*.db
+*.db-shm
+*.db-wal
+/tmp/timely-photos/
+
+# ── Node / Expo ───────────────────────────────────────────────────────────────
+app/node_modules/
+app/.expo/
+app/dist/
+app/android/
+app/ios/
+*.jks
+*.p8
+*.p12
+*.mobileprovision
+*.orig.*
+web-build/
+
+# ── Firebase service account (never commit) ───────────────────────────────────
+*service-account*.json
+*firebase-adminsdk*.json
+
+# ── OS / editor ──────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/settings.json
+.idea/

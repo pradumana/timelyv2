@@ -1,0 +1,152 @@
+using System.Security.Claims;
+using Microsoft.EntityFrameworkCore;
+using Timely.Api.Data;
+using Timely.Api.Infra;
+
+namespace Timely.Api.Attendance;
+
+public sealed record AttendanceEventIn(
+    Guid Id,
+    string IdempotencyKey,
+    string Kind,
+    DateTime ClientTimestamp,
+    Guid? MemberId,
+    Guid? BatchId,
+    Guid? CenterId,
+    double? Latitude,
+    double? Longitude,
+    double? GpsAccuracyMeters,
+    string? PhotoObjectKey,
+    string? Reason,
+    string Source,
+    int Attempt);
+
+public sealed record BatchRequest(List<AttendanceEventIn> Events);
+public sealed record BatchResponse(List<EventAck> Results);
+public sealed record EventAck(Guid Id, string IdempotencyKey, string Outcome, DateTime ServerTimestamp);
+public sealed record DayRow(
+    Guid MemberId,
+    DateOnly Day,
+    DateTime? FirstIn,
+    DateTime? LastOut,
+    /// <summary>present | partial | absent</summary>
+    string AttendanceStatus,
+    /// <summary>active | dropout | transferred | completed — mirrors Member.Status</summary>
+    string? MemberStatus);
+public sealed record ReconcileRow(Guid MemberId, int PunchIns, int PunchOuts, DateTime FirstIn, DateTime LastOut);
+
+public static class AttendanceEndpoints
+{
+    public static void MapAttendanceEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/v1/attendance").RequireAuthorization().WithTags("attendance");
+
+        // Idempotent, per-event-acked ingestion. Clients may replay whole chunks safely.
+        group.MapPost("/events:batch", async (BatchRequest batch, ClaimsPrincipal principal,
+            AttendanceIngestor ingestor, CancellationToken ct) =>
+        {
+            var (tenantId, userId) = PrincipalIds(principal);
+            var allowed = AuthorisedBatchIds(principal);
+            var acks = await ingestor.IngestAsync(tenantId, userId, batch.Events, ct, allowed);
+            return Results.Ok(new BatchResponse(
+                acks.Select(a => new EventAck(a.Id, a.IdempotencyKey, a.Outcome, a.ServerTimestamp)).ToList()));
+        });
+
+        // Authoritative daily state for calendar/history UI (served from the rollup table).
+        // batchId is required — it scopes the query to the trainer's batch.
+        // Window is capped at 60 days to keep response times bounded.
+        // Dropouts are included: their history must remain visible.
+        group.MapGet("/days", async (ClaimsPrincipal principal, AppDbContext db,
+            Guid? batchId, DateOnly? from, DateOnly? to, CancellationToken ct) =>
+        {
+            if (!batchId.HasValue)
+                return Results.BadRequest(new { error = "batchId is required" });
+
+            var (tenantId, _) = PrincipalIds(principal);
+
+            // Trainers may only query batches they are assigned to.
+            var allowed = AuthorisedBatchIds(principal);
+            if (allowed is not null && !allowed.Contains(batchId.Value))
+                return Results.Forbid();
+
+            var end   = to   ?? DateOnly.FromDateTime(DateTime.UtcNow);
+            var start = from ?? end.AddDays(-30);
+            if ((end.DayNumber - start.DayNumber) > 60)
+                start = end.AddDays(-60);
+
+            var members = await db.Members
+                .Where(m => m.TenantId == tenantId && m.BatchId == batchId.Value)
+                .Select(m => new { m.Id, m.Status })
+                .ToListAsync(ct);
+
+            if (members.Count == 0) return Results.Ok(Array.Empty<DayRow>());
+
+            var memberIds = members.Select(m => m.Id).ToList();
+            var statusMap = members.ToDictionary(m => m.Id, m => m.Status);
+
+            var dayRows = await db.AttendanceDays
+                .Where(d => d.TenantId == tenantId
+                    && memberIds.Contains(d.MemberId)
+                    && d.Day >= start && d.Day <= end)
+                .OrderByDescending(d => d.Day)
+                .Select(d => new DayRow(d.MemberId, d.Day, d.FirstIn, d.LastOut, d.Status, null))
+                .ToListAsync(ct);
+
+            var results = dayRows
+                .Select(r => r with { MemberStatus = statusMap.GetValueOrDefault(r.MemberId) })
+                .ToList();
+
+            return Results.Ok(results);
+        });
+
+        // Local-vs-server repair aid: day-hash style comparison payload.
+        group.MapGet("/reconcile", async (ClaimsPrincipal principal, AppDbContext db,
+            DateOnly date, CancellationToken ct) =>
+        {
+            var (tenantId, _) = PrincipalIds(principal);
+            var dayStart = date.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+            var dayEnd = dayStart.AddDays(1);
+            var rows = await db.AttendanceEvents
+                .Where(e => e.TenantId == tenantId
+                    && e.ServerTimestamp >= dayStart && e.ServerTimestamp < dayEnd)
+                .GroupBy(e => e.MemberId ?? e.UserId)
+                .Select(g => new ReconcileRow(
+                    g.Key,
+                    g.Count(e => e.Kind == "punch_in"),
+                    g.Count(e => e.Kind == "punch_out"),
+                    g.Min(e => e.ServerTimestamp),
+                    g.Max(e => e.ServerTimestamp)))
+                .ToListAsync(ct);
+            return Results.Ok(new { date, rows });
+        });
+    }
+
+    private static (Guid tenantId, Guid userId) PrincipalIds(ClaimsPrincipal p)
+    {
+        var tenant = Guid.Parse(p.FindFirstValue("tenant") ?? throw new InvalidOperationException("missing tenant claim"));
+        var user = Guid.Parse(p.FindFirstValue(ClaimTypes.NameIdentifier)
+                              ?? p.FindFirstValue("sub")
+                              ?? throw new InvalidOperationException("missing sub claim"));
+        return (tenant, user);
+    }
+
+    /// <summary>
+    /// Returns the batch IDs the caller is authorised for.
+    /// - trainer → only their assigned batches from the token (minted at login/refresh)
+    /// - admin / member → null (no restriction; caller must check role separately)
+    /// An empty list for a trainer means they have no assignment — all batch operations must be blocked.
+    /// </summary>
+    private static HashSet<Guid>? AuthorisedBatchIds(ClaimsPrincipal p)
+    {
+        var role = p.FindFirstValue("role") ?? string.Empty;
+        if (!string.Equals(role, "trainer", StringComparison.OrdinalIgnoreCase))
+            return null; // non-trainers: no batch restriction
+
+        var ids = p.FindAll("batches")
+            .Select(c => Guid.TryParse(c.Value, out var g) ? g : (Guid?)null)
+            .Where(g => g.HasValue)
+            .Select(g => g!.Value)
+            .ToHashSet();
+        return ids; // may be empty if the trainer has no assignment
+    }
+}

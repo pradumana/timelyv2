@@ -1,0 +1,151 @@
+namespace Timely.Api.Domain;
+
+/// <summary>Organization envelope. Every business row carries TenantId.</summary>
+public sealed class Tenant
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public required string Name { get; set; }
+}
+
+public sealed class User
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Tenant? Tenant { get; set; }
+    public required string EmployeeCode { get; set; }
+    public required string FullName { get; set; }
+    /// <summary>trainer | admin | member</summary>
+    public required string Role { get; set; }
+    public required string PasswordHash { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
+public sealed class RefreshToken
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid UserId { get; set; }
+    public required string TokenHash { get; set; }
+    public DateTime ExpiresAt { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public bool Revoked { get; set; }
+}
+
+public sealed class Center
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public required string Code { get; set; }
+    public required string Name { get; set; }
+    public double? Latitude { get; set; }
+    public double? Longitude { get; set; }
+    public double? GeofenceRadiusMeters { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
+public sealed class Batch
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public required string Code { get; set; }
+    public required string Name { get; set; }
+    public Guid CenterId { get; set; }
+    public DateOnly StartsOn { get; set; }
+    public DateOnly? EndsOn { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
+public sealed class Member
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public required string Code { get; set; }
+    public required string FirstName { get; set; }
+    public string? LastName { get; set; }
+    public Guid BatchId { get; set; }
+    public string? Status { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
+/// <summary>
+/// Explicit assignment of a trainer (User with Role="trainer") to a batch.
+/// A trainer may be assigned to zero, one, or many batches.
+/// An unassigned trainer sees nothing — this is the security boundary.
+/// </summary>
+public sealed class TrainerBatch
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    /// <summary>Must reference a User with Role = "trainer".</summary>
+    public Guid TrainerId { get; set; }
+    public Guid BatchId { get; set; }
+    public DateTime AssignedAt { get; set; }
+    /// <summary>Null means the assignment is still active.</summary>
+    public DateTime? RemovedAt { get; set; }
+}
+
+/// <summary>Append-only attendance fact. Server timestamps are canonical and UTC.</summary>
+public sealed class AttendanceEvent
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid UserId { get; set; }         // actor (trainer or self) — from token, never trusted from payload
+    public Guid? MemberId { get; set; }      // subject of the punch (null => actor self)
+    public Guid? BatchId { get; set; }
+    public Guid? CenterId { get; set; }
+    /// <summary>punch_in | punch_out</summary>
+    public required string Kind { get; set; }
+    public DateTime ClientTimestamp { get; set; }  // device clock, audit only
+    public DateTime ServerTimestamp { get; set; }  // authoritative
+    /// <summary>Derived from ServerTimestamp in IST (+05:30) for day grouping/indexing.</summary>
+    public DateOnly ServerDay { get; set; }
+    public double? Latitude { get; set; }
+    public double? Longitude { get; set; }
+    public double? GpsAccuracyMeters { get; set; }
+    public string? PhotoObjectKey { get; set; }
+    public string? Reason { get; set; }
+    /// <summary>app_foreground | headless_sync | background_fetch | web</summary>
+    public required string Source { get; set; }
+    public required string IdempotencyKey { get; set; }
+    public DateTime CreatedAt { get; set; }
+}
+
+/// <summary>Materialized daily state maintained by the rollup worker.</summary>
+public sealed class AttendanceDay
+{
+    public Guid TenantId { get; set; }
+    public Guid MemberId { get; set; }
+    public DateOnly Day { get; set; }
+    public DateTime? FirstIn { get; set; }
+    public DateTime? LastOut { get; set; }
+    /// <summary>present | absent | partial | corrected</summary>
+    public required string Status { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
+/// <summary>Append-only sync audit trail. Never deleted, only queried.</summary>
+public sealed class SyncAudit
+{
+    public long Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid? EventId { get; set; }
+    public required string IdempotencyKey { get; set; }
+    public int Attempt { get; set; }
+    public required string Outcome { get; set; } // accepted | duplicate | rejected
+    public int? HttpStatus { get; set; }
+    public DateTime At { get; set; }
+}
+
+/// <summary>FCM/APNs device token for push notifications.</summary>
+public sealed class DeviceToken
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid UserId { get; set; }
+    public required string Token { get; set; }
+    /// <summary>android | ios</summary>
+    public required string Platform { get; set; }
+    public DateTime RegisteredAt { get; set; }
+    public bool Active { get; set; } = true;
+}

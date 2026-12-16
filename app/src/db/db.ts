@@ -1,0 +1,96 @@
+import * as SQLite from 'expo-sqlite';
+
+// Local cache + durable sync outbox. Parity with the legacy six-table schema
+// (see ../evidence/sqlite/schema.sql) minus the known defects: no photo blobs,
+// no studentList JSON blobs, server UUIDs as identity, and a retry-aware outbox.
+
+const MIGRATIONS: string[] = [
+  `CREATE TABLE IF NOT EXISTS kv (
+     key TEXT PRIMARY KEY NOT NULL,
+     value TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS centers (
+     id TEXT PRIMARY KEY NOT NULL,
+     code TEXT NOT NULL, name TEXT NOT NULL,
+     latitude REAL, longitude REAL, geofence_radius_meters REAL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS batches (
+     id TEXT PRIMARY KEY NOT NULL,
+     center_id TEXT NOT NULL,
+     code TEXT NOT NULL, name TEXT NOT NULL,
+     starts_on TEXT NOT NULL, ends_on TEXT,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS members (
+     id TEXT PRIMARY KEY NOT NULL,
+     batch_id TEXT NOT NULL,
+     code TEXT NOT NULL, first_name TEXT NOT NULL, last_name TEXT,
+     status TEXT, updated_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS attendance_outbox (
+     event_id TEXT PRIMARY KEY NOT NULL,
+     idempotency_key TEXT NOT NULL UNIQUE,
+     payload TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     local_day TEXT NOT NULL,
+     member_id TEXT,
+     attempts INTEGER NOT NULL DEFAULT 0,
+     next_retry_at INTEGER NOT NULL DEFAULT 0,
+     state TEXT NOT NULL DEFAULT 'queued',
+     server_timestamp TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS ix_outbox_due ON attendance_outbox (state, next_retry_at)`,
+  // Duplicate-prevention index: one punch_in per member per local day.
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_outbox_member_day_kind
+     ON attendance_outbox (member_id, local_day, kind) WHERE kind = 'punch_in'`,
+  // Duplicate-prevention index: one punch_out per member per local day.
+  // Prevents double-taps from enqueuing two punch_out events for the same member.
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_outbox_member_day_punchout
+     ON attendance_outbox (member_id, local_day, kind) WHERE kind = 'punch_out'`,
+];
+
+let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+export function openDb(): Promise<SQLite.SQLiteDatabase> {
+  dbPromise ??= (async () => {
+    try {
+      const db = await SQLite.openDatabaseAsync('timelyv2.db');
+      await db.execAsync(`PRAGMA journal_mode = WAL;`);
+      for (const sql of MIGRATIONS) await db.execAsync(sql);
+      return db;
+    } catch (e) {
+      // Never cache a rejected promise: the next openDb() must be able to retry.
+      dbPromise = null;
+      throw e;
+    }
+  })();
+  return dbPromise;
+}
+
+export async function tx<T>(fn: (tx: SQLite.SQLiteDatabase) => Promise<T>): Promise<T> {
+  const db = await openDb();
+  await db.execAsync('BEGIN IMMEDIATE;');
+  try {
+    const result = await fn(db);
+    await db.execAsync('COMMIT;');
+    return result;
+  } catch (e) {
+    await db.execAsync('ROLLBACK;');
+    throw e;
+  }
+}
+
+export async function kvGet(key: string): Promise<string | null> {
+  const db = await openDb();
+  const rows = await db.getAllAsync<{ value: string }>(
+    'SELECT value FROM kv WHERE key = ?', [key]);
+  return rows[0]?.value ?? null;
+}
+
+export async function kvSet(key: string, value: string): Promise<void> {
+  const db = await openDb();
+  await db.runAsync('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [key, value]);
+}
