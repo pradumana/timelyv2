@@ -417,34 +417,50 @@ public sealed class LocalPhotoServiceTests : IDisposable
         _svc = new LocalPhotoService(cfg);
     }
 
-    [Fact] public async Task Presign_returns_local_put_url_and_expected_key()
+    [Fact] public async Task Store_converts_jpeg_and_writes_avif_file()
     {
         var tenantId = Guid.NewGuid();
-        var eventId = Guid.NewGuid();
-        var r = await _svc.CreateUploadUrlAsync(tenantId, eventId, "image/jpeg", default);
-        Assert.Contains(eventId.ToString(), r.ObjectKey);
-        Assert.StartsWith("http://localhost:5050/v1/photos/local-upload/", r.UploadUrl);
-        Assert.True(r.ExpiresAt > DateTime.UtcNow);
+        var eventId  = Guid.NewGuid();
+        var day      = new DateOnly(2026, 12, 23);
+
+        // Minimal valid 1×1 white JPEG (standard JFIF structure).
+        var jpegBytes = Convert.FromBase64String(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8U" +
+            "HRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA" +
+            "/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9" +
+            "AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0" +
+            "NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWW" +
+            "l5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx" +
+            "8vP09fb3+Pn6/9oACAEBAAA/APvSiigD/9k=");
+
+        using var stream = new MemoryStream(jpegBytes);
+        var key = await _svc.StoreAsync(tenantId, eventId, "BATCH01", day, stream, default);
+
+        Assert.Contains("BATCH01", key);
+        Assert.Contains("2026-12-23", key);
+        Assert.Contains(eventId.ToString(), key);
+        Assert.EndsWith(".avif", key);
+        Assert.True(await _svc.ExistsAsync(key, default));
     }
 
     [Fact] public async Task Exists_returns_false_for_missing_file()
     {
-        var exists = await _svc.ExistsAsync("tenants/abc/events/xyz/photo.jpg", default);
+        var exists = await _svc.ExistsAsync("tenants/t1/batches/B1/2026-12-23/missing.avif", default);
         Assert.False(exists);
     }
 
     [Fact] public async Task Exists_returns_true_after_file_created()
     {
-        var key = "tenants/t1/events/e1/photo.jpg";
+        var key = "tenants/t1/batches/B1/2026-12-23/exists.avif";
         var path = Path.Combine(_root, key.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllBytesAsync(path, [0xFF, 0xD8, 0xFF]); // fake JPEG header
+        await File.WriteAllBytesAsync(path, [0x00]);
         Assert.True(await _svc.ExistsAsync(key, default));
     }
 
     [Fact] public async Task View_url_returns_local_get_url()
     {
-        var url = await _svc.CreateViewUrlAsync("tenants/t1/events/e1/photo.jpg", default);
+        var url = await _svc.CreateViewUrlAsync("tenants/t1/batches/B1/2026-12-23/e1.avif", default);
         Assert.StartsWith("http://localhost:5050/v1/photos/local-view/", url);
     }
 

@@ -2,65 +2,137 @@ using Amazon;
 using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
+using ImageMagick;
 
 namespace Timely.Api.Photos;
 
 /// <summary>
-/// Photo storage abstraction. Production uses S3-compatible object storage
-/// (AWS, MinIO, Cloudflare R2). The dev/test path uses the local filesystem
-/// so the API can smoke-test without cloud credentials.
+/// Photo storage abstraction.
+///
+/// Upload flow (production + dev):
+///   1. Mobile POSTs raw JPEG/PNG/WebP body to POST /v1/photos/upload/{eventId}
+///   2. API converts to AVIF in memory (SixLabors.ImageSharp)
+///   3. API stores at:
+///        tenants/{tenantId}/batches/{batchCode}/{yyyy-MM-dd}/{eventId}.avif
+///      where the date is the event's server-day (IST).
+///   4. Returns the object key; caller patches AttendanceEvent.PhotoObjectKey.
+///
+/// View flow: GET /v1/photos/{eventId} → short-lived signed GET URL.
 /// </summary>
 public interface IPhotoService
 {
     /// <summary>
-    /// Returns a presigned PUT URL the mobile client can upload to directly.
-    /// The returned <c>objectKey</c> must be stored on the AttendanceEvent row.
+    /// Convert <paramref name="imageStream"/> to AVIF and store it.
+    /// Returns the permanent object key.
     /// </summary>
-    Task<PresignResult> CreateUploadUrlAsync(Guid tenantId, Guid eventId, string contentType, CancellationToken ct);
+    Task<string> StoreAsync(
+        Guid tenantId,
+        Guid eventId,
+        string batchCode,
+        DateOnly serverDay,
+        Stream imageStream,
+        CancellationToken ct);
 
-    /// <summary>Returns a short-lived GET URL for viewing a photo.</summary>
+    /// <summary>Returns a short-lived GET URL for viewing a stored photo.</summary>
     Task<string> CreateViewUrlAsync(string objectKey, CancellationToken ct);
 
-    /// <summary>Verifies the object exists (called after client confirms upload).</summary>
+    /// <summary>Verifies the object exists.</summary>
     Task<bool> ExistsAsync(string objectKey, CancellationToken ct);
 }
 
 public sealed record PresignResult(string UploadUrl, string ObjectKey, DateTime ExpiresAt);
 
+// ─── AVIF conversion helper ───────────────────────────────────────────────────
+
+internal static class AvifConverter
+{
+    // Quality 60 on AVIF ≈ JPEG 85 quality at 30–50 % the file size.
+    private const int Quality = 60;
+
+    /// <summary>
+    /// Reads any ImageMagick-supported format from <paramref name="source"/>,
+    /// encodes as AVIF into <paramref name="destination"/>.
+    /// </summary>
+    public static async Task ConvertAsync(Stream source, Stream destination, CancellationToken ct)
+    {
+        // Read fully into memory first — Magick.NET requires a seekable stream.
+        using var ms = new MemoryStream();
+        await source.CopyToAsync(ms, ct);
+        ms.Position = 0;
+
+        using var image = new MagickImage(ms);
+        image.Quality = Quality;
+        image.Format = MagickFormat.Avif;
+        // Strip EXIF/XMP to reduce size and avoid leaking device metadata.
+        image.Strip();
+
+        await image.WriteAsync(destination, MagickFormat.Avif, ct);
+    }
+}
+
+// ─── Object-key path builder ─────────────────────────────────────────────────
+
+internal static class PhotoKey
+{
+    /// <summary>
+    /// Canonical storage path:
+    ///   tenants/{tenantId}/batches/{batchCode}/{yyyy-MM-dd}/{eventId}.avif
+    ///
+    /// Keeping batch code in the path makes it trivial to list/export all
+    /// photos for a batch directly from the S3 console or a bulk-download script.
+    /// </summary>
+    public static string Build(Guid tenantId, string batchCode, DateOnly day, Guid eventId)
+    {
+        // Sanitise batch code so it is safe as a path segment.
+        var safeCode = string.Concat(batchCode
+            .ToUpperInvariant()
+            .Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '_'));
+
+        return $"tenants/{tenantId}/batches/{safeCode}/{day:yyyy-MM-dd}/{eventId}.avif";
+    }
+}
+
 // ─── S3 Implementation ───────────────────────────────────────────────────────
 
 public sealed class S3PhotoService(S3PhotoOptions options, ILogger<S3PhotoService> log) : IPhotoService
 {
-    private static readonly TimeSpan UploadTtl = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan ViewTtl = TimeSpan.FromMinutes(60);
 
     private AmazonS3Client CreateClient() => new(
         new BasicAWSCredentials(options.AccessKey, options.SecretKey),
         new AmazonS3Config
         {
-            ServiceURL = options.ServiceUrl,
+            ServiceURL = string.IsNullOrEmpty(options.ServiceUrl) ? null : options.ServiceUrl,
             RegionEndpoint = string.IsNullOrEmpty(options.ServiceUrl)
                 ? RegionEndpoint.GetBySystemName(options.Region)
                 : null,
             ForcePathStyle = options.ForcePathStyle,
         });
 
-    public async Task<PresignResult> CreateUploadUrlAsync(Guid tenantId, Guid eventId, string contentType, CancellationToken ct)
+    public async Task<string> StoreAsync(
+        Guid tenantId, Guid eventId, string batchCode, DateOnly serverDay,
+        Stream imageStream, CancellationToken ct)
     {
-        var key = $"tenants/{tenantId}/events/{eventId}/photo.jpg";
+        var key = PhotoKey.Build(tenantId, batchCode, serverDay, eventId);
+
+        await using var avifStream = new MemoryStream();
+        await AvifConverter.ConvertAsync(imageStream, avifStream, ct);
+        avifStream.Position = 0;
+
         using var client = CreateClient();
-        var req = new GetPreSignedUrlRequest
+        var req = new PutObjectRequest
         {
             BucketName = options.Bucket,
             Key = key,
-            Verb = HttpVerb.PUT,
-            Expires = DateTime.UtcNow.Add(UploadTtl),
-            ContentType = contentType,
+            InputStream = avifStream,
+            ContentType = "image/avif",
+            // Store the original event id as metadata for auditing.
+            Metadata = { ["x-amz-meta-event-id"] = eventId.ToString() },
         };
-        var url = client.GetPreSignedURL(req);
-        log.LogDebug("presigned upload url issued for {Key}", key);
-        await Task.CompletedTask;
-        return new PresignResult(url, key, DateTime.UtcNow.Add(UploadTtl));
+        await client.PutObjectAsync(req, ct);
+
+        log.LogInformation("stored photo {Key} ({Bytes} bytes avif)", key, avifStream.Length);
+        return key;
     }
 
     public async Task<string> CreateViewUrlAsync(string objectKey, CancellationToken ct)
@@ -96,25 +168,32 @@ public sealed class S3PhotoService(S3PhotoOptions options, ILogger<S3PhotoServic
 
 public sealed class LocalPhotoService(IConfiguration config) : IPhotoService
 {
-    private readonly string _root = config["Photos:LocalRoot"] ?? "/tmp/timely-photos";
+    private string Root => config["Photos:LocalRoot"] ?? "/tmp/timely-photos";
+    private string BaseUrl => config["Photos:LocalBaseUrl"] ?? "http://localhost:5050";
 
-    public Task<PresignResult> CreateUploadUrlAsync(Guid tenantId, Guid eventId, string contentType, CancellationToken ct)
+    public async Task<string> StoreAsync(
+        Guid tenantId, Guid eventId, string batchCode, DateOnly serverDay,
+        Stream imageStream, CancellationToken ct)
     {
-        var key = $"tenants/{tenantId}/events/{eventId}/photo.jpg";
-        // Use the key directly in the URL — the {**key} catchall route captures slashes natively.
-        var url = $"{config["Photos:LocalBaseUrl"] ?? "http://localhost:5050"}/v1/photos/local-upload/{key}";
-        return Task.FromResult(new PresignResult(url, key, DateTime.UtcNow.AddMinutes(10)));
+        var key = PhotoKey.Build(tenantId, batchCode, serverDay, eventId);
+        var path = Path.Combine(Root, key.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+
+        await using var avifStream = new MemoryStream();
+        await AvifConverter.ConvertAsync(imageStream, avifStream, ct);
+        avifStream.Position = 0;
+
+        await using var fs = File.OpenWrite(path);
+        await avifStream.CopyToAsync(fs, ct);
+        return key;
     }
 
-    public Task<string> CreateViewUrlAsync(string objectKey, CancellationToken ct)
-    {
-        var url = $"{config["Photos:LocalBaseUrl"] ?? "http://localhost:5050"}/v1/photos/local-view/{objectKey}";
-        return Task.FromResult(url);
-    }
+    public Task<string> CreateViewUrlAsync(string objectKey, CancellationToken ct) =>
+        Task.FromResult($"{BaseUrl}/v1/photos/local-view/{objectKey}");
 
     public Task<bool> ExistsAsync(string objectKey, CancellationToken ct)
     {
-        var path = Path.Combine(_root, objectKey.Replace('/', Path.DirectorySeparatorChar));
+        var path = Path.Combine(Root, objectKey.Replace('/', Path.DirectorySeparatorChar));
         return Task.FromResult(File.Exists(path));
     }
 }
@@ -127,6 +206,6 @@ public sealed class S3PhotoOptions
     public string AccessKey { get; set; } = "";
     public string SecretKey { get; set; } = "";
     public string Region { get; set; } = "ap-south-1";
-    public string ServiceUrl { get; set; } = ""; // empty = real AWS; set to MinIO/R2 endpoint
+    public string ServiceUrl { get; set; } = "";
     public bool ForcePathStyle { get; set; } = false;
 }

@@ -1,97 +1,185 @@
 using System.Security.Claims;
+using ImageMagick;
 using Microsoft.EntityFrameworkCore;
 using Timely.Api.Data;
 
 namespace Timely.Api.Photos;
 
-public sealed record PresignRequest(Guid EventId, string ContentType = "image/jpeg");
-public sealed record PresignResponse(string UploadUrl, string ObjectKey, DateTime ExpiresAt);
-public sealed record ConfirmRequest(Guid EventId, string ObjectKey);
-
 public static class PhotoEndpoints
 {
+    // Max body size for a photo upload: 15 MB (before AVIF conversion, raw JPEG/PNG).
+    private const long MaxUploadBytes = 15 * 1024 * 1024;
+
+    private static readonly HashSet<string> AllowedContentTypes =
+        new(["image/jpeg", "image/jpg", "image/png", "image/webp"], StringComparer.OrdinalIgnoreCase);
+
     public static void MapPhotoEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/v1/photos").RequireAuthorization().WithTags("photos");
 
-        // 1. Mobile requests a presigned upload URL.
-        group.MapPost("/presign", async (PresignRequest req, ClaimsPrincipal principal,
-            IPhotoService photos, CancellationToken ct) =>
+        // ── POST /v1/photos/upload/{eventId} ─────────────────────────────────
+        // Client streams the raw image body. The API converts to AVIF, stores
+        // at tenants/{tid}/batches/{batchCode}/{date}/{eventId}.avif, and patches
+        // the attendance_events row. Idempotent: re-uploading for the same event
+        // overwrites the stored file and updates the key.
+        group.MapPost("/upload/{eventId:guid}", async (
+            Guid eventId,
+            HttpRequest request,
+            ClaimsPrincipal principal,
+            AppDbContext db,
+            IPhotoService photos,
+            CancellationToken ct) =>
         {
-            var tenantId = GetTenantId(principal);
-            if (!IsValidContentType(req.ContentType))
-                return Results.BadRequest(new { error = "contentType must be image/jpeg or image/png" });
-            var result = await photos.CreateUploadUrlAsync(tenantId, req.EventId, req.ContentType, ct);
-            return Results.Ok(new PresignResponse(result.UploadUrl, result.ObjectKey, result.ExpiresAt));
+            // ── content-type guard ────────────────────────────────────────────
+            var contentType = request.ContentType ?? string.Empty;
+            if (!AllowedContentTypes.Contains(contentType.Split(';')[0].Trim()))
+                return Results.BadRequest(new { error = "Content-Type must be image/jpeg, image/png, or image/webp" });
+
+            // ── size guard ────────────────────────────────────────────────────
+            if (request.ContentLength > MaxUploadBytes)
+                return Results.StatusCode(413); // Payload Too Large
+
+            var (tenantId, _) = PrincipalIds(principal);
+
+            // ── load the event row to get batchCode + serverDay ───────────────
+            var row = await db.AttendanceEvents
+                .Where(e => e.TenantId == tenantId && e.Id == eventId)
+                .Select(e => new { e.BatchId, e.ServerDay })
+                .SingleOrDefaultAsync(ct);
+
+            if (row is null)
+                return Results.NotFound(new { error = "attendance event not found" });
+
+            // Resolve batch code (fall back to "UNKNOWN" if event has no BatchId).
+            string batchCode;
+            if (row.BatchId.HasValue)
+            {
+                batchCode = await db.Batches
+                    .Where(b => b.TenantId == tenantId && b.Id == row.BatchId.Value)
+                    .Select(b => b.Code)
+                    .SingleOrDefaultAsync(ct) ?? "UNKNOWN";
+            }
+            else
+            {
+                batchCode = "UNKNOWN";
+            }
+
+            // ── convert + store ───────────────────────────────────────────────
+            // Limit the stream so a rogue client cannot stream more than MaxUploadBytes.
+            var limitedBody = new LimitedStream(request.Body, MaxUploadBytes);
+            string objectKey;
+            try
+            {
+                objectKey = await photos.StoreAsync(
+                    tenantId, eventId, batchCode, row.ServerDay, limitedBody, ct);
+            }
+            catch (MagickException)
+            {
+                return Results.BadRequest(new { error = "uploaded file is not a recognised image format" });
+            }
+
+            // ── patch attendance_events row ───────────────────────────────────
+            await db.AttendanceEvents
+                .Where(e => e.TenantId == tenantId && e.Id == eventId)
+                .ExecuteUpdateAsync(s => s.SetProperty(e => e.PhotoObjectKey, objectKey), ct);
+
+            return Results.Ok(new { objectKey });
         });
 
-        // 2. After the mobile client uploads, it confirms with the object key.
-        //    We verify the object exists and patch the attendance event row.
-        group.MapPost("/confirm", async (ConfirmRequest req, ClaimsPrincipal principal,
-            AppDbContext db, IPhotoService photos, CancellationToken ct) =>
-        {
-            var tenantId = GetTenantId(principal);
-            if (!await photos.ExistsAsync(req.ObjectKey, ct))
-                return Results.UnprocessableEntity(new { error = "photo not found in object storage — upload before confirming" });
-
-            var evt = await db.AttendanceEvents.SingleOrDefaultAsync(
-                e => e.TenantId == tenantId && e.Id == req.EventId, ct);
-            if (evt is null) return Results.NotFound();
-            if (evt.PhotoObjectKey == req.ObjectKey)
-                return Results.Ok(new { message = "already confirmed" });
-
-            evt.PhotoObjectKey = req.ObjectKey;
-            await db.SaveChangesAsync(ct);
-            return Results.Ok(new { objectKey = req.ObjectKey });
-        });
-
-        // 3. Signed view URL for displaying a photo in the app or dashboard.
-        group.MapGet("/{eventId:guid}", async (Guid eventId, ClaimsPrincipal principal,
-            AppDbContext db, IPhotoService photos, CancellationToken ct) =>
+        // ── GET /v1/photos/{eventId} ──────────────────────────────────────────
+        // Returns a short-lived signed URL to view the stored AVIF.
+        group.MapGet("/{eventId:guid}", async (
+            Guid eventId,
+            ClaimsPrincipal principal,
+            AppDbContext db,
+            IPhotoService photos,
+            CancellationToken ct) =>
         {
             var tenantId = GetTenantId(principal);
             var key = await db.AttendanceEvents
                 .Where(e => e.TenantId == tenantId && e.Id == eventId)
                 .Select(e => e.PhotoObjectKey)
                 .SingleOrDefaultAsync(ct);
-            if (key is null) return Results.NotFound();
+
+            if (key is null)
+                return Results.NotFound(new { error = "no photo attached to this event" });
+
             var url = await photos.CreateViewUrlAsync(key, ct);
             return Results.Ok(new { viewUrl = url });
         });
 
-        // 4. Local-dev upload receiver (never registered in production).
-        app.MapPut("/v1/photos/local-upload/{**key}", async (string key, HttpRequest request,
+        // ── Local-dev view handler ────────────────────────────────────────────
+        app.MapGet("/v1/photos/local-view/{**key}", async (
+            string key,
             IConfiguration config) =>
         {
             var provider = config["Photos:Provider"] ?? "local";
             if (!provider.Equals("local", StringComparison.OrdinalIgnoreCase))
                 return Results.NotFound();
-            var root = config["Photos:LocalRoot"] ?? "/tmp/timely-photos";
-            var decoded = Uri.UnescapeDataString(key);
-            var path = Path.Combine(root, decoded.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await using var fs = File.OpenWrite(path);
-            await request.Body.CopyToAsync(fs);
-            return Results.Ok();
-        }).WithTags("photos");
 
-        // 5. Local-dev view handler.
-        app.MapGet("/v1/photos/local-view/{**key}", async (string key, IConfiguration config) =>
-        {
-            var provider = config["Photos:Provider"] ?? "local";
-            if (!provider.Equals("local", StringComparison.OrdinalIgnoreCase))
-                return Results.NotFound();
             var root = config["Photos:LocalRoot"] ?? "/tmp/timely-photos";
             var decoded = Uri.UnescapeDataString(key);
             var path = Path.Combine(root, decoded.Replace('/', Path.DirectorySeparatorChar));
+
             if (!File.Exists(path)) return Results.NotFound();
-            return Results.File(await File.ReadAllBytesAsync(path), "image/jpeg");
+            return Results.File(await File.ReadAllBytesAsync(path), "image/avif");
         }).WithTags("photos");
     }
+
+    // ── helpers ───────────────────────────────────────────────────────────────
 
     private static Guid GetTenantId(ClaimsPrincipal p) =>
         Guid.Parse(p.FindFirstValue("tenant") ?? throw new InvalidOperationException("missing tenant claim"));
 
-    private static bool IsValidContentType(string ct) =>
-        ct is "image/jpeg" or "image/png" or "image/webp";
+    private static (Guid tenantId, Guid userId) PrincipalIds(ClaimsPrincipal p)
+    {
+        var tenant = GetTenantId(p);
+        var user = Guid.Parse(
+            p.FindFirstValue(ClaimTypes.NameIdentifier)
+            ?? p.FindFirstValue("sub")
+            ?? throw new InvalidOperationException("missing sub claim"));
+        return (tenant, user);
+    }
+}
+
+// ─── LimitedStream ────────────────────────────────────────────────────────────
+// Wraps a stream and throws if the caller tries to read past the limit.
+// Prevents out-of-memory on oversized uploads that bypass Content-Length.
+
+internal sealed class LimitedStream(Stream inner, long limit) : Stream
+{
+    private long _read;
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        var allowed = (int)Math.Min(count, limit - _read);
+        if (allowed <= 0) throw new InvalidOperationException("Upload exceeds maximum allowed size.");
+        var n = inner.Read(buffer, offset, allowed);
+        _read += n;
+        return n;
+    }
+
+    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+    {
+        var allowed = (int)Math.Min(count, limit - _read);
+        if (allowed <= 0) throw new InvalidOperationException("Upload exceeds maximum allowed size.");
+        var n = await inner.ReadAsync(buffer, offset, allowed, ct);
+        _read += n;
+        return n;
+    }
+
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }
