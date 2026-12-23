@@ -114,12 +114,30 @@ class Session {
   async rotateRefreshToken(): Promise<void> {
     const refresh = this.state.refreshToken;
     if (!refresh) throw new Error('no-refresh-token');
-    const res = await fetch(`${API_BASE_URL}/v1/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken: refresh }),
-    });
+
+    // 10-second timeout — on a hanging mobile network fetch can block indefinitely
+    // and leave the app stuck retrying a 401 forever.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE_URL}/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: refresh }),
+        signal: controller.signal,
+      });
+    } catch {
+      // Network error or timeout — do NOT clear the session; the tokens are still
+      // valid and the next foreground/connectivity trigger will retry.
+      throw new Error('refresh-network-error');
+    } finally {
+      clearTimeout(timer);
+    }
+
     if (!res.ok) {
+      // 401/403 from the server means the refresh token is genuinely expired/revoked.
       await this.clear();
       throw new Error('refresh-rejected');
     }

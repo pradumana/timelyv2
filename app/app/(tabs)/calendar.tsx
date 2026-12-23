@@ -3,6 +3,7 @@ import { ActivityIndicator, FlatList, StyleSheet, Text, View } from 'react-nativ
 import type { DayRow, MemberDto, MemberStatus } from '../../src/api/types';
 import { loadDays } from '../../src/features/attendance/punch';
 import { loadCached } from '../../src/sync/reference';
+import { useSession } from '../../src/auth/useSession';
 import { formatIst, formatIstDay, istDayKey } from '../../src/lib/time';
 
 function istDaysAgo(n: number): string {
@@ -36,6 +37,7 @@ function memberStatusColor(s: MemberStatus): string {
 }
 
 export default function CalendarScreen() {
+  const { state } = useSession();
   const [rows, setRows] = useState<DayRow[]>([]);
   const [memberMap, setMemberMap] = useState<Record<string, MemberDto>>({});
   const [batchId, setBatchId] = useState<string | null>(null);
@@ -52,8 +54,13 @@ export default function CalendarScreen() {
         for (const m of cached.members) map[m.id] = m;
         setMemberMap(map);
       }
-      // Use the first locally-cached batch for the query scope.
-      const bid = cached?.batches[0]?.id ?? batchId;
+      // Use the first batch the trainer is assigned to, not just batches[0].
+      const assignedIds = state.user?.assignedBatchIds;
+      const bid = batchId ?? (
+        assignedIds == null
+          ? (cached?.batches[0]?.id ?? null)
+          : (cached?.batches.find((b) => assignedIds.includes(b.id))?.id ?? null)
+      );
       setBatchId(bid ?? null);
       if (!bid) { setRows([]); return; }
       setRows(await loadDays(bid, istDaysAgo(30), istDaysAgo(0)));
@@ -62,7 +69,7 @@ export default function CalendarScreen() {
     } finally {
       setLoading(false);
     }
-  }, [batchId]);
+  }, [batchId, state.user]);
 
   useEffect(() => { void load(); }, [load]);
 

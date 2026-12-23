@@ -57,6 +57,9 @@ const MIGRATIONS: string[] = [
      started_at_iso TEXT NOT NULL,
      PRIMARY KEY (batch_id, local_day)
    )`,
+  // Index for fast purgeSynced scans — without this, every drain does a full
+  // table scan of attendance_outbox to find old synced rows.
+  `CREATE INDEX IF NOT EXISTS ix_outbox_updated ON attendance_outbox (state, updated_at)`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;

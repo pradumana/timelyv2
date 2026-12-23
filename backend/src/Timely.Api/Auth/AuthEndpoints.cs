@@ -16,28 +16,31 @@ public static class AuthEndpoints
 
     // Simple in-process rate limiter: (employeeCode → list of attempt timestamps).
     // Caps at MaxAttempts failed logins per Window per employee code.
-    // A distributed cache would be needed for multi-instance deployments; this is
-    // adequate for the current single-process deployment model.
-    private static readonly ConcurrentDictionary<string, Queue<DateTime>> LoginAttempts = new();
+    // In-process only — resets on restart. Adequate for single-process deployment.
+    // Replace with a distributed cache (Redis, etc.) for multi-instance.
+    private static readonly ConcurrentDictionary<string, List<DateTime>> LoginAttempts = new();
     private const int MaxAttempts = 10;
     private static readonly TimeSpan Window = TimeSpan.FromMinutes(15);
 
     private static bool IsRateLimited(string employeeCode, DateTime now)
     {
-        var queue = LoginAttempts.GetOrAdd(employeeCode, _ => new Queue<DateTime>());
-        lock (queue)
+        // GetOrAdd is atomic; we lock the returned list for the read-modify-write
+        // so two concurrent requests don't both see Count < MaxAttempts and both proceed.
+        var list = LoginAttempts.GetOrAdd(employeeCode, _ => new List<DateTime>());
+        lock (list)
         {
-            // Evict attempts outside the sliding window.
-            while (queue.Count > 0 && now - queue.Peek() > Window)
-                queue.Dequeue();
-            if (queue.Count >= MaxAttempts) return true;
-            queue.Enqueue(now);
+            list.RemoveAll(t => now - t > Window);
+            if (list.Count >= MaxAttempts) return true;
+            list.Add(now);
             return false;
         }
     }
 
     private static void ClearAttempts(string employeeCode)
-        => LoginAttempts.TryRemove(employeeCode, out _);
+    {
+        if (LoginAttempts.TryGetValue(employeeCode, out var list))
+            lock (list) { list.Clear(); }
+    }
 
     public static void MapAuthEndpoints(this IEndpointRouteBuilder app)
     {

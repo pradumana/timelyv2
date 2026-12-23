@@ -137,12 +137,15 @@ public sealed class DayRollupWorker(
 
         await db.SaveChangesAsync(ct);
 
-        // Purge the processed rows from the queue.
+        // Delete exactly the IDs we processed — not a blind re-LIMIT which
+        // could delete freshly-inserted rows that were never processed.
+        // IDs are server-generated longs, not user input, but we use a
+        // parameterised ANY() to satisfy EF's SQL-injection analyser.
         try
         {
-            await db.Database.ExecuteSqlRawAsync(
-                $"DELETE FROM rollup_queue WHERE id IN (" +
-                $"SELECT id FROM rollup_queue ORDER BY id LIMIT {BatchSize})", ct);
+            var idArray = entries.Select(e => e.Id).ToArray();
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM rollup_queue WHERE id = ANY({idArray})", ct);
         }
         catch { /* best-effort */ }
 

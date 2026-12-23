@@ -208,8 +208,19 @@ export async function pendingCount(): Promise<number> {
 
 export async function purgeSynced(): Promise<void> {
   const db = await openDb();
-  await db.runAsync(`DELETE FROM attendance_outbox WHERE state = 'synced' AND updated_at < ?`,
-    [new Date(Date.now() - 7 * 24 * 3600_000).toISOString()]);
+  const cutoff = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
+  // Uses ix_outbox_updated (state, updated_at) — no full scan.
+  await db.runAsync(
+    `DELETE FROM attendance_outbox WHERE state = 'synced' AND updated_at < ?`,
+    [cutoff],
+  );
+  // Prune session_starts older than 30 days — one row per batch per day, low volume
+  // but accumulates indefinitely without this.
+  const monthAgo = new Date(Date.now() - 30 * 24 * 3600_000).toISOString().slice(0, 10);
+  await db.runAsync(
+    `DELETE FROM session_starts WHERE local_day < ?`,
+    [monthAgo],
+  );
 }
 
 // ─── Today's per-member punch state (read from local outbox) ─────────────────

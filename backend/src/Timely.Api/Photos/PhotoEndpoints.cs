@@ -145,6 +145,7 @@ public static class PhotoEndpoints
 // ─── LimitedStream ────────────────────────────────────────────────────────────
 // Wraps a stream and throws if the caller tries to read past the limit.
 // Prevents out-of-memory on oversized uploads that bypass Content-Length.
+// Both Read overloads are implemented so Kestrel's Memory<byte> path is covered.
 
 internal sealed class LimitedStream(Stream inner, long limit) : Stream
 {
@@ -160,20 +161,32 @@ internal sealed class LimitedStream(Stream inner, long limit) : Stream
         set => throw new NotSupportedException();
     }
 
+    private int Clamp(int requested)
+    {
+        var allowed = (int)Math.Min(requested, limit - _read);
+        if (allowed <= 0) throw new InvalidOperationException("Upload exceeds maximum allowed size.");
+        return allowed;
+    }
+
     public override int Read(byte[] buffer, int offset, int count)
     {
-        var allowed = (int)Math.Min(count, limit - _read);
-        if (allowed <= 0) throw new InvalidOperationException("Upload exceeds maximum allowed size.");
-        var n = inner.Read(buffer, offset, allowed);
+        var n = inner.Read(buffer, offset, Clamp(count));
         _read += n;
         return n;
     }
 
     public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
     {
-        var allowed = (int)Math.Min(count, limit - _read);
+        var n = await inner.ReadAsync(buffer, offset, Clamp(count), ct);
+        _read += n;
+        return n;
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+    {
+        var allowed = (int)Math.Min(buffer.Length, limit - _read);
         if (allowed <= 0) throw new InvalidOperationException("Upload exceeds maximum allowed size.");
-        var n = await inner.ReadAsync(buffer, offset, allowed, ct);
+        var n = await inner.ReadAsync(buffer[..allowed], ct);
         _read += n;
         return n;
     }
