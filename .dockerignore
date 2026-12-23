@@ -1,0 +1,21 @@
+# Keep the Docker build context (repo root) small and deterministic.
+.git
+.vercel
+backend/.vercel
+backend/supabase
+docs
+evidence
+scripts
+web
+app
+infra
+Timely.apk
+*.md
+**/bin
+**/obj
+backend/src/Timely.Api/.env
+backend/src/Timely.Api/.env.local
+backend/src/Timely.Api/timely-dev.db
+app/node_modules
+node_modules
+.DS_Store

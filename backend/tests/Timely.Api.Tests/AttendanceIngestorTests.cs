@@ -65,13 +65,15 @@ public sealed class AttendanceIngestorTests : IDisposable
         var tenantId = await SeedTenantUserAsync();
         var ingestor = new AttendanceIngestor(_db, _clock);
 
-        // Client claims a device clock three days in the past.
-        var evt = NewEvent() with { ClientTimestamp = _clock.UtcNow.AddDays(-3) };
+        // Client claims a device clock ~30h in the past — inside the ±48h
+        // tolerance (unlike AddDays(-3), which is rejected as clock skew) but
+        // on a different UTC date and IST day than the server timestamp.
+        var evt = NewEvent() with { ClientTimestamp = _clock.UtcNow.AddHours(-30) };
         await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
 
         var stored = await _db.AttendanceEvents.SingleAsync();
         Assert.Equal(DateOnly.FromDateTime(_clock.UtcNow), stored.ServerDay);
-        Assert.Equal(_clock.UtcNow.AddDays(-3), stored.ClientTimestamp); // device clock retained for audit only
+        Assert.Equal(_clock.UtcNow.AddHours(-30), stored.ClientTimestamp); // device clock retained for audit only
     }
 
     [Fact]

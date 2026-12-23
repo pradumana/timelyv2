@@ -41,3 +41,5 @@ web-build/
 Thumbs.db
 .vscode/settings.json
 .idea/
+backend/tests/*/bin/
+backend/tests/*/obj/
