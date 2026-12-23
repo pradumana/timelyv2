@@ -1,19 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, FlatList, RefreshControl, SectionList,
+  ActivityIndicator, RefreshControl, SectionList,
   StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
+import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto, MemberDto } from '../../src/api/types';
-import { captureBulkPunch, capturePunch } from '../../src/features/attendance/punch';
+import {
+  captureBulkPunchIn, captureBulkPunchOut, capturePunch, GRACE_MINUTES,
+} from '../../src/features/attendance/punch';
 import { loadCached, refreshReference } from '../../src/sync/reference';
-import { pendingCount } from '../../src/db/outbox';
+import {
+  pendingCount, todayPunchStates, getSessionStart,
+  type MemberPunchState,
+} from '../../src/db/outbox';
 import { drainOutbox } from '../../src/sync/engine';
 import { useSession } from '../../src/auth/useSession';
-import { formatIst, utcNowIso } from '../../src/lib/time';
+import { istDayKey, utcNowIso, formatIst } from '../../src/lib/time';
+
+// ─── Types ────────────────────────────────────────────────────────────────────
 
 type Cache = { batches: BatchDto[]; members: MemberDto[] };
 
-/** Members that can receive a new punch today. */
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
 function isActive(m: MemberDto) {
   return !m.status || m.status === 'active';
 }
@@ -29,12 +38,21 @@ function statusLabel(s: MemberDto['status']): string {
 
 function statusColor(s: MemberDto['status']): string {
   switch (s) {
-    case 'dropout':     return '#dc2626'; // red
-    case 'transferred': return '#d97706'; // amber
-    case 'completed':   return '#059669'; // green
+    case 'dropout':     return '#dc2626';
+    case 'transferred': return '#d97706';
+    case 'completed':   return '#059669';
     default:            return '#6b7280';
   }
 }
+
+/** Returns how many minutes late a punch_in reason string represents, or null. */
+function lateMinutes(reason: string | null | undefined): number | null {
+  if (!reason?.startsWith('late_')) return null;
+  const n = parseInt(reason.replace('late_', '').replace('min', ''), 10);
+  return isNaN(n) ? null : n;
+}
+
+// ─── Main screen ─────────────────────────────────────────────────────────────
 
 export default function HomeScreen() {
   const { state } = useSession();
@@ -42,69 +60,129 @@ export default function HomeScreen() {
   const [batchId, setBatchId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(0);
+  const [online, setOnline] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Batches the trainer token permits. null = admin (no restriction).
+  // Per-member punch state for today, keyed by memberId.
+  const [punchStates, setPunchStates] = useState<Map<string, MemberPunchState>>(new Map());
+
+  // Session start time for the active batch today (null = not started yet).
+  const [sessionStart, setSessionStart] = useState<string | null>(null);
+
+  // Grace window countdown — seconds remaining, null if not in grace window.
+  const [graceSecsLeft, setGraceSecsLeft] = useState<number | null>(null);
+
+  // ── Network indicator ──────────────────────────────────────────────────────
+  useEffect(() => {
+    const unsub = NetInfo.addEventListener((s) => {
+      setOnline(s.isConnected === true && s.isInternetReachable !== false);
+    });
+    return unsub;
+  }, []);
+
+  // ── Assigned batch guard ───────────────────────────────────────────────────
   const assignedBatchIds: Set<string> | null = useMemo(() => {
     const ids = state.user?.assignedBatchIds;
-    return ids === null || ids === undefined ? null : new Set(ids);
+    return ids == null ? null : new Set(ids);
   }, [state.user]);
 
-  // Filter the cached batch list to only what this trainer is allowed to see.
   const visibleBatches = useMemo(() =>
     assignedBatchIds === null
       ? cache.batches
       : cache.batches.filter((b) => assignedBatchIds.has(b.id)),
   [cache.batches, assignedBatchIds]);
 
+  // ── Auto-clear notice after 4 s ────────────────────────────────────────────
+  function flash(msg: string) {
+    setNotice(msg);
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    noticeTimer.current = setTimeout(() => setNotice(null), 4_000);
+  }
+
+  // ── Reload cache + punch states ────────────────────────────────────────────
+  const reloadPunchStates = useCallback(async (members: MemberDto[], batch: string | null) => {
+    if (!batch) return;
+    const today = istDayKey(utcNowIso());
+    const ids = members.filter((m) => m.batchId === batch).map((m) => m.id);
+    const states = await todayPunchStates(ids, today);
+    setPunchStates(states);
+
+    const start = await getSessionStart(batch, today);
+    setSessionStart(start);
+  }, []);
+
   const reload = useCallback(async () => {
     setBusy(true);
     try {
+      // Show cached data instantly — trainer sees the list before any network call.
       const cached = await loadCached();
       setCache({ batches: cached.batches, members: cached.members });
       setPending(await pendingCount());
 
-      // Pick a default batch from the assigned set only.
-      const firstAssigned = assignedBatchIds === null
+      const firstBatch = assignedBatchIds === null
         ? (cached.batches[0]?.id ?? null)
         : (cached.batches.find((b) => assignedBatchIds.has(b.id))?.id ?? null);
-      setBatchId((prev) => prev ?? firstAssigned);
 
-      // Batch-scoped delta — only fetches members for the first assigned batch.
-      // When the trainer switches batch via the pill, that batch's delta is
-      // triggered by the pill press handler below (not here).
-      await refreshReference(batchId ?? firstAssigned ?? undefined);
-      const fresh = await loadCached();
-      setCache({ batches: fresh.batches, members: fresh.members });
-      setBatchId((prev) => {
-        if (prev) return prev;
-        return assignedBatchIds === null
-          ? (fresh.batches[0]?.id ?? null)
-          : (fresh.batches.find((b) => assignedBatchIds.has(b.id))?.id ?? null);
-      });
-    } catch {
-      setNotice('Refresh failed — showing cached data.');
+      const activeBatch = batchId ?? firstBatch;
+      setBatchId((p) => p ?? firstBatch);
+      await reloadPunchStates(cached.members, activeBatch);
+
+      // Then silently refresh from server in background.
+      try {
+        await refreshReference(activeBatch ?? undefined);
+        const fresh = await loadCached();
+        setCache({ batches: fresh.batches, members: fresh.members });
+        setBatchId((p) => {
+          if (p) return p;
+          return assignedBatchIds === null
+            ? (fresh.batches[0]?.id ?? null)
+            : (fresh.batches.find((b) => assignedBatchIds.has(b.id))?.id ?? null);
+        });
+        await reloadPunchStates(fresh.members, activeBatch);
+      } catch {
+        flash('Showing cached data — could not reach server.');
+      }
     } finally {
       setBusy(false);
     }
-  }, [batchId, assignedBatchIds]);
+  }, [batchId, assignedBatchIds, reloadPunchStates]);
 
-  // When the trainer taps a batch pill, also fetch that batch's members.
+  useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Grace window countdown ticker ─────────────────────────────────────────
+  useEffect(() => {
+    if (!sessionStart) { setGraceSecsLeft(null); return; }
+    const graceMs = GRACE_MINUTES * 60_000;
+    function tick() {
+      const elapsed = Date.now() - new Date(sessionStart!).getTime();
+      const left = Math.max(0, graceMs - elapsed);
+      setGraceSecsLeft(left > 0 ? Math.ceil(left / 1_000) : null);
+    }
+    tick();
+    const id = setInterval(tick, 1_000);
+    return () => clearInterval(id);
+  }, [sessionStart]);
+
+  // ── Batch selection ────────────────────────────────────────────────────────
   const selectBatch = useCallback(async (id: string) => {
     setBatchId(id);
+    // Load cached members immediately so list appears at once.
+    const cached = await loadCached();
+    setCache({ batches: cached.batches, members: cached.members });
+    await reloadPunchStates(cached.members, id);
+    // Refresh from server in background.
     try {
       await refreshReference(id);
       const fresh = await loadCached();
       setCache({ batches: fresh.batches, members: fresh.members });
+      await reloadPunchStates(fresh.members, id);
     } catch {
-      setNotice('Could not refresh members for this batch.');
+      flash('Could not refresh — showing cache.');
     }
-  }, []);
+  }, [reloadPunchStates]);
 
-  useEffect(() => { void reload(); }, [reload]);
-
-  // Split members into active and non-active (dropout / transferred / completed).
-  // Both groups are shown; only active members receive "In / Out" buttons.
+  // ── Members for active batch ───────────────────────────────────────────────
   const { activeMembers, inactiveMembers } = useMemo(() => {
     const all = cache.members.filter((m) => m.batchId === batchId);
     return {
@@ -113,26 +191,82 @@ export default function HomeScreen() {
     };
   }, [cache.members, batchId]);
 
-  async function markAll(kind: 'punch_in' | 'punch_out') {
-    const batch = cache.batches.find((b) => b.id === batchId);
-    // Only mark ACTIVE members — dropouts / transferred are intentionally excluded.
+  const batch = useMemo(() =>
+    cache.batches.find((b) => b.id === batchId) ?? null,
+  [cache.batches, batchId]);
+
+  // ── Counts ─────────────────────────────────────────────────────────────────
+  const { inCount, outCount } = useMemo(() => {
+    let inC = 0; let outC = 0;
+    for (const m of activeMembers) {
+      const s = punchStates.get(m.id);
+      if (s?.punchedIn) inC++;
+      if (s?.punchedOut) outC++;
+    }
+    return { inCount: inC, outCount: outC };
+  }, [activeMembers, punchStates]);
+
+  // ── Actions ────────────────────────────────────────────────────────────────
+  async function markAllPresent() {
     if (!batch || activeMembers.length === 0) return;
-    const ids = await captureBulkPunch(activeMembers, batch, kind);
+    const unmarked = activeMembers.filter((m) => !punchStates.get(m.id)?.punchedIn);
+    if (unmarked.length === 0) { flash('All students already marked present.'); return; }
+    await captureBulkPunchIn(unmarked, batch);
     setPending(await pendingCount());
-    setNotice(`Queued ${ids.length} ${kind === 'punch_in' ? 'punch-ins' : 'punch-outs'} (${inactiveMembers.length} inactive skipped).`);
+    const today = istDayKey(utcNowIso());
+    const states = await todayPunchStates(activeMembers.map((m) => m.id), today);
+    setPunchStates(states);
+    const start = await getSessionStart(batch.id, today);
+    setSessionStart(start);
+    flash(`${unmarked.length} student${unmarked.length > 1 ? 's' : ''} marked present.`);
   }
 
-  async function selfPunch(kind: 'punch_in' | 'punch_out') {
-    const outcome = await capturePunch({ kind });
+  async function markAllLeft() {
+    if (!batch || activeMembers.length === 0) return;
+    const present = activeMembers.filter((m) => punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.punchedOut);
+    if (present.length === 0) { flash('No students to mark as left.'); return; }
+    await captureBulkPunchOut(present, batch);
+    setPending(await pendingCount());
+    const today = istDayKey(utcNowIso());
+    const states = await todayPunchStates(activeMembers.map((m) => m.id), today);
+    setPunchStates(states);
+    flash(`${present.length} student${present.length > 1 ? 's' : ''} marked left.`);
+  }
+
+  async function punchMember(member: MemberDto, kind: 'punch_in' | 'punch_out') {
+    if (!batch) return;
+    const outcome = await capturePunch({ kind, member, batch });
     setPending(outcome.pendingAfter);
-    setNotice(`${kind === 'punch_in' ? 'Punch-in' : 'Punch-out'} recorded — GPS/upload continue in background.`);
+    const today = istDayKey(utcNowIso());
+    const states = await todayPunchStates(activeMembers.map((m) => m.id), today);
+    setPunchStates(states);
+    if (kind === 'punch_in') {
+      const start = await getSessionStart(batch.id, today);
+      setSessionStart(start);
+    }
   }
 
+  // ── Member row ─────────────────────────────────────────────────────────────
   function punchRow(item: MemberDto) {
-    const batch = cache.batches.find((b) => b.id === item.batchId);
     const active = isActive(item);
+    const ps = punchStates.get(item.id);
+    const punchedIn = ps?.punchedIn ?? false;
+    const punchedOut = ps?.punchedOut ?? false;
+
+    // Determine latecomer label from outbox reason.
+    // We store reason in the payload; we surface it via punchInTime heuristic
+    // by comparing punchInTime to sessionStart.
+    let lateLabel: string | null = null;
+    if (punchedIn && sessionStart && ps?.punchInTime) {
+      const diffMin = (new Date(ps.punchInTime).getTime() - new Date(sessionStart).getTime()) / 60_000;
+      if (diffMin > GRACE_MINUTES) {
+        lateLabel = `${Math.round(diffMin - GRACE_MINUTES)}m late`;
+      }
+    }
+
     return (
       <View style={[styles.row, !active && styles.rowInactive]}>
+        {/* Left: name + code */}
         <View style={{ flex: 1 }}>
           <View style={styles.nameRow}>
             <Text style={[styles.name, !active && styles.nameInactive]}>
@@ -143,26 +277,57 @@ export default function HomeScreen() {
                 <Text style={styles.statusBadgeText}>{statusLabel(item.status)}</Text>
               </View>
             )}
+            {lateLabel && (
+              <View style={styles.lateBadge}>
+                <Text style={styles.lateBadgeText}>{lateLabel}</Text>
+              </View>
+            )}
           </View>
           <Text style={styles.code}>{item.code}</Text>
+          {/* punch time line */}
+          {(punchedIn || punchedOut) && (
+            <Text style={styles.timeNote}>
+              {punchedIn ? `In ${formatIst(ps?.punchInTime)}` : ''}
+              {punchedIn && punchedOut ? '  ·  ' : ''}
+              {punchedOut ? `Out ${formatIst(ps?.punchOutTime)}` : ''}
+            </Text>
+          )}
         </View>
+
+        {/* Right: action buttons */}
         {active ? (
-          <>
+          <View style={styles.btnGroup}>
+            {/* In button — green if done, outline if not */}
             <TouchableOpacity
-              style={styles.smallBtn}
-              onPress={() => void capturePunch({ kind: 'punch_in', member: item, batch }).then((o) => setPending(o.pendingAfter))}
+              style={[styles.smallBtn, punchedIn && styles.smallBtnDone]}
+              onPress={() => { if (!punchedIn) void punchMember(item, 'punch_in'); }}
+              disabled={punchedIn}
             >
-              <Text style={styles.smallBtnText}>In</Text>
+              <Text style={[styles.smallBtnText, punchedIn && styles.smallBtnTextDone]}>
+                {punchedIn ? '✓ In' : 'In'}
+              </Text>
             </TouchableOpacity>
+
+            {/* Out button — only enabled if already punched in */}
             <TouchableOpacity
-              style={styles.smallBtn}
-              onPress={() => void capturePunch({ kind: 'punch_out', member: item, batch }).then((o) => setPending(o.pendingAfter))}
+              style={[
+                styles.smallBtn,
+                !punchedIn && styles.smallBtnDisabled,
+                punchedOut && styles.smallBtnDone,
+              ]}
+              onPress={() => { if (punchedIn && !punchedOut) void punchMember(item, 'punch_out'); }}
+              disabled={!punchedIn || punchedOut}
             >
-              <Text style={styles.smallBtnText}>Out</Text>
+              <Text style={[
+                styles.smallBtnText,
+                !punchedIn && styles.smallBtnTextDisabled,
+                punchedOut && styles.smallBtnTextDone,
+              ]}>
+                {punchedOut ? '✓ Out' : 'Out'}
+              </Text>
             </TouchableOpacity>
-          </>
+          </View>
         ) : (
-          // Dropout / transferred row: no punch buttons, shows last-known status
           <Text style={[styles.inactiveNote, { color: statusColor(item.status) }]}>
             {statusLabel(item.status)}
           </Text>
@@ -171,66 +336,115 @@ export default function HomeScreen() {
     );
   }
 
-  // Combine into one list with a visual divider before the inactive section.
+  // ── Sections ───────────────────────────────────────────────────────────────
   const sections = useMemo(() => {
     const s: Array<{ title: string; data: MemberDto[] }> = [];
     if (activeMembers.length > 0)
-      s.push({ title: `Active (${activeMembers.length})`, data: activeMembers });
+      s.push({ title: `Students (${activeMembers.length})`, data: activeMembers });
     if (inactiveMembers.length > 0)
       s.push({ title: `Inactive (${inactiveMembers.length})`, data: inactiveMembers });
     return s;
   }, [activeMembers, inactiveMembers]);
 
+  // ─── Render ────────────────────────────────────────────────────────────────
   return (
     <View style={styles.root}>
-      {/* No-assignment warning — trainer logged in but has no batches yet */}
-      {assignedBatchIds !== null && assignedBatchIds.size === 0 && (
-        <View style={styles.warnBanner}>
-          <Text style={styles.warnText}>
-            You have no batch assigned. Contact your admin to get assigned to a batch.
-          </Text>
+
+      {/* Offline banner */}
+      {!online && (
+        <View style={styles.offlineBanner}>
+          <Text style={styles.offlineText}>Offline — attendance saved, will sync when connected</Text>
         </View>
       )}
 
-      {/* sync status bar */}
+      {/* No assignment warning */}
+      {assignedBatchIds !== null && assignedBatchIds.size === 0 && (
+        <View style={styles.warnBanner}>
+          <Text style={styles.warnText}>No batch assigned — contact your admin.</Text>
+        </View>
+      )}
+
+      {/* Sync status bar */}
       <View style={styles.statusRow}>
-        <Text style={styles.pending}>
-          {pending > 0 ? `${pending} pending sync` : 'All attendance synced'}
+        <Text style={pending > 0 ? styles.pendingWarn : styles.pendingOk}>
+          {pending > 0 ? `${pending} pending sync` : '✓ All synced'}
         </Text>
-        <TouchableOpacity onPress={() => void drainOutbox().then((r) => setNotice(`Uploaded ${r.uploaded}, failed ${r.failed}`))}>
+        <TouchableOpacity onPress={() =>
+          void drainOutbox().then((r) => flash(`Uploaded ${r.uploaded}${r.failed > 0 ? `, ${r.failed} failed` : ''}`))
+        }>
           <Text style={styles.link}>Sync now</Text>
         </TouchableOpacity>
       </View>
 
-      {/* batch selector pills — only assigned batches shown */}
-      <View style={styles.pillRow}>
-        {visibleBatches.map((b) => (
+      {/* Batch selector pills */}
+      {visibleBatches.length > 1 && (
+        <View style={styles.pillRow}>
+          {visibleBatches.map((b) => (
+            <TouchableOpacity
+              key={b.id}
+              style={[styles.pill, batchId === b.id && styles.pillActive]}
+              onPress={() => void selectBatch(b.id)}
+            >
+              <Text style={[styles.pillText, batchId === b.id && styles.pillTextActive]}>{b.code}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      )}
+
+      {/* Session header — attendance summary + grace countdown */}
+      {batchId && (
+        <View style={styles.sessionHeader}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.batchName}>{batch?.name ?? batch?.code ?? ''}</Text>
+            <Text style={styles.sessionStat}>
+              {inCount}/{activeMembers.length} present · {outCount} left
+              {inactiveMembers.length > 0 ? ` · ${inactiveMembers.length} inactive` : ''}
+            </Text>
+          </View>
+          {graceSecsLeft !== null && graceSecsLeft > 0 && (
+            <View style={styles.graceBadge}>
+              <Text style={styles.graceText}>
+                Grace {Math.ceil(graceSecsLeft / 60)}m {graceSecsLeft % 60}s
+              </Text>
+            </View>
+          )}
+          {sessionStart && graceSecsLeft === null && (
+            <View style={[styles.graceBadge, styles.graceClosed]}>
+              <Text style={styles.graceText}>Grace closed</Text>
+            </View>
+          )}
+        </View>
+      )}
+
+      {/* Primary action buttons */}
+      {batchId && (
+        <View style={styles.actionRow}>
           <TouchableOpacity
-            key={b.id}
-            style={[styles.pill, batchId === b.id && styles.pillActive]}
-            onPress={() => void selectBatch(b.id)}
+            style={[styles.primary, (busy || !batchId) && styles.btnDisabled]}
+            onPress={() => void markAllPresent()}
+            disabled={busy || !batchId}
           >
-            <Text style={[styles.pillText, batchId === b.id && styles.pillTextActive]}>{b.code}</Text>
+            <Text style={styles.primaryText}>
+              {inCount === activeMembers.length && activeMembers.length > 0
+                ? '✓ All Present'
+                : 'Mark All Present'}
+            </Text>
           </TouchableOpacity>
-        ))}
-      </View>
+          <TouchableOpacity
+            style={[styles.secondary, (busy || !batchId || inCount === 0) && styles.btnDisabled]}
+            onPress={() => void markAllLeft()}
+            disabled={busy || !batchId || inCount === 0}
+          >
+            <Text style={styles.secondaryText}>
+              {outCount === inCount && inCount > 0
+                ? '✓ All Left'
+                : 'Mark All Left'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
-      {/* batch size info */}
-      <Text style={styles.batchInfo}>
-        {activeMembers.length} active · {inactiveMembers.length} inactive · {activeMembers.length + inactiveMembers.length} total
-      </Text>
-
-      {/* bulk action row — only affects active members */}
-      <View style={styles.actionRow}>
-        <TouchableOpacity style={styles.primary} onPress={() => void markAll('punch_in')} disabled={busy || !batchId}>
-          <Text style={styles.primaryText}>Mark all in</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.secondary} onPress={() => void markAll('punch_out')} disabled={busy || !batchId}>
-          <Text style={styles.secondaryText}>Mark all out</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* member list with active / inactive sections */}
+      {/* Member list */}
       <SectionList
         sections={sections}
         keyExtractor={(m) => m.id}
@@ -242,66 +456,98 @@ export default function HomeScreen() {
         )}
         renderItem={({ item }) => punchRow(item)}
         ListEmptyComponent={
-          busy ? (
-            <ActivityIndicator style={{ marginTop: 24 }} />
-          ) : batchId ? (
-            <Text style={styles.empty}>No members cached.</Text>
-          ) : (
-            <Text style={styles.empty}>Select a batch above.</Text>
-          )
+          busy
+            ? <ActivityIndicator style={{ marginTop: 24 }} />
+            : batchId
+              ? <Text style={styles.empty}>No students cached. Pull to refresh.</Text>
+              : <Text style={styles.empty}>Select a batch above.</Text>
         }
+        // Keep list fast on large batches.
+        initialNumToRender={30}
+        maxToRenderPerBatch={30}
+        windowSize={10}
+        removeClippedSubviews
       />
 
-      <TouchableOpacity style={styles.selfBtn} onPress={() => void selfPunch('punch_in')}>
-        <Text style={styles.primaryText}>Punch myself in</Text>
-      </TouchableOpacity>
-      {notice ? <Text style={styles.notice}>{notice}</Text> : null}
-      {state.user ? <Text style={styles.footer}>Signed in as {state.user.employeeCode}</Text> : null}
+      {/* Notice toast */}
+      {notice ? (
+        <View style={styles.toastBox}>
+          <Text style={styles.toastText}>{notice}</Text>
+        </View>
+      ) : null}
+
     </View>
   );
 }
 
+// ─── Styles ───────────────────────────────────────────────────────────────────
+
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: '#fff', padding: 12 },
+  root: { flex: 1, backgroundColor: '#fff', paddingHorizontal: 12, paddingTop: 8 },
 
-  statusRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
-  pending: { color: '#b45309', fontWeight: '600' },
-  link: { color: '#2563eb', fontWeight: '600' },
+  offlineBanner: { backgroundColor: '#1f2937', borderRadius: 8, padding: 8, marginBottom: 6 },
+  offlineText: { color: '#fff', fontSize: 12, textAlign: 'center' },
 
-  pillRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 6 },
-  pill: { borderWidth: 1, borderColor: '#2563eb', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 6 },
+  warnBanner: { backgroundColor: '#fef3c7', borderRadius: 8, padding: 10, marginBottom: 6 },
+  warnText: { color: '#92400e', fontSize: 13, textAlign: 'center' },
+
+  statusRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  pendingWarn: { color: '#b45309', fontWeight: '600', fontSize: 13 },
+  pendingOk: { color: '#059669', fontWeight: '600', fontSize: 13 },
+  link: { color: '#2563eb', fontWeight: '600', fontSize: 13 },
+
+  pillRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8 },
+  pill: { borderWidth: 1, borderColor: '#2563eb', borderRadius: 999, paddingHorizontal: 14, paddingVertical: 6 },
   pillActive: { backgroundColor: '#2563eb' },
-  pillText: { color: '#2563eb' },
-  pillTextActive: { color: '#fff' },
+  pillText: { color: '#2563eb', fontWeight: '600' },
+  pillTextActive: { color: '#fff', fontWeight: '600' },
 
-  batchInfo: { fontSize: 12, color: '#6b7280', marginBottom: 8 },
+  sessionHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
+  batchName: { fontWeight: '700', fontSize: 15, color: '#111' },
+  sessionStat: { fontSize: 12, color: '#6b7280', marginTop: 1 },
+  graceBadge: { backgroundColor: '#059669', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 4 },
+  graceClosed: { backgroundColor: '#6b7280' },
+  graceText: { color: '#fff', fontWeight: '700', fontSize: 12 },
 
   actionRow: { flexDirection: 'row', gap: 8, marginBottom: 8 },
-  primary: { flex: 1, backgroundColor: '#2563eb', borderRadius: 10, padding: 14, alignItems: 'center' },
-  primaryText: { color: '#fff', fontWeight: '700' },
-  secondary: { flex: 1, borderWidth: 1, borderColor: '#2563eb', borderRadius: 10, padding: 14, alignItems: 'center' },
-  secondaryText: { color: '#2563eb', fontWeight: '700' },
+  primary: { flex: 1, backgroundColor: '#2563eb', borderRadius: 10, paddingVertical: 14, alignItems: 'center' },
+  primaryText: { color: '#fff', fontWeight: '700', fontSize: 15 },
+  secondary: { flex: 1, borderWidth: 2, borderColor: '#2563eb', borderRadius: 10, paddingVertical: 14, alignItems: 'center' },
+  secondaryText: { color: '#2563eb', fontWeight: '700', fontSize: 15 },
+  btnDisabled: { opacity: 0.4 },
 
   sectionHeader: { backgroundColor: '#f3f4f6', paddingHorizontal: 4, paddingVertical: 4, marginTop: 4 },
   sectionTitle: { fontSize: 12, fontWeight: '600', color: '#374151' },
 
   row: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#eee', gap: 8 },
-  rowInactive: { opacity: 0.65 },
+  rowInactive: { opacity: 0.6 },
   nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-  name: { fontWeight: '600' },
+  name: { fontWeight: '600', fontSize: 14, color: '#111' },
   nameInactive: { color: '#6b7280' },
+  code: { color: '#9ca3af', fontSize: 12, marginTop: 1 },
+  timeNote: { color: '#6b7280', fontSize: 11, marginTop: 2 },
+
   statusBadge: { borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
   statusBadgeText: { color: '#fff', fontSize: 10, fontWeight: '700' },
-  code: { color: '#777', fontSize: 12 },
+
+  lateBadge: { backgroundColor: '#fef3c7', borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
+  lateBadgeText: { color: '#b45309', fontSize: 10, fontWeight: '700' },
+
   inactiveNote: { fontSize: 12, fontWeight: '600' },
 
-  smallBtn: { borderWidth: 1, borderColor: '#2563eb', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 },
-  smallBtnText: { color: '#2563eb' },
+  btnGroup: { flexDirection: 'row', gap: 6 },
+  smallBtn: { borderWidth: 1.5, borderColor: '#2563eb', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6, minWidth: 48, alignItems: 'center' },
+  smallBtnText: { color: '#2563eb', fontWeight: '600', fontSize: 13 },
+  smallBtnDone: { backgroundColor: '#059669', borderColor: '#059669' },
+  smallBtnTextDone: { color: '#fff' },
+  smallBtnDisabled: { borderColor: '#d1d5db' },
+  smallBtnTextDisabled: { color: '#d1d5db' },
 
-  empty: { color: '#999', textAlign: 'center', marginTop: 24 },
-  selfBtn: { backgroundColor: '#059669', borderRadius: 10, padding: 14, alignItems: 'center', marginTop: 8 },
-  notice: { color: '#555', fontSize: 12, textAlign: 'center', marginTop: 6 },
-  footer: { color: '#999', fontSize: 12, textAlign: 'center', marginTop: 6 },
-  warnBanner: { backgroundColor: '#fef3c7', borderRadius: 8, padding: 10, marginBottom: 8 },
-  warnText: { color: '#92400e', fontSize: 13, textAlign: 'center' },
+  empty: { color: '#9ca3af', textAlign: 'center', marginTop: 32, fontSize: 14 },
+
+  toastBox: {
+    position: 'absolute', bottom: 16, left: 16, right: 16,
+    backgroundColor: '#1f2937', borderRadius: 10, padding: 12,
+  },
+  toastText: { color: '#fff', textAlign: 'center', fontSize: 13 },
 });

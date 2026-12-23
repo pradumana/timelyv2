@@ -211,3 +211,96 @@ export async function purgeSynced(): Promise<void> {
   await db.runAsync(`DELETE FROM attendance_outbox WHERE state = 'synced' AND updated_at < ?`,
     [new Date(Date.now() - 7 * 24 * 3600_000).toISOString()]);
 }
+
+// ─── Today's per-member punch state (read from local outbox) ─────────────────
+
+export interface MemberPunchState {
+  memberId: string;
+  punchedIn: boolean;
+  punchedOut: boolean;
+  punchInTime: string | null;   // ISO UTC of the punch_in event
+  punchOutTime: string | null;
+}
+
+/**
+ * Returns the punch state for every member of a batch for today (IST day).
+ * Reads only from the local outbox — instant, no network.
+ * Covers queued, uploading, synced, and failed rows (not quarantined —
+ * a quarantined event means the server rejected it, so it did not land).
+ */
+export async function todayPunchStates(
+  memberIds: string[],
+  istDay: string,
+): Promise<Map<string, MemberPunchState>> {
+  if (memberIds.length === 0) return new Map();
+  const db = await openDb();
+  const placeholders = memberIds.map(() => '?').join(',');
+  const rows = await db.getAllAsync<{
+    member_id: string;
+    kind: string;
+    created_at: string;
+  }>(
+    `SELECT member_id, kind, created_at
+       FROM attendance_outbox
+      WHERE member_id IN (${placeholders})
+        AND local_day = ?
+        AND state != 'quarantined'
+      ORDER BY created_at ASC`,
+    [...memberIds, istDay],
+  );
+
+  const result = new Map<string, MemberPunchState>(
+    memberIds.map((id) => [id, {
+      memberId: id,
+      punchedIn: false,
+      punchedOut: false,
+      punchInTime: null,
+      punchOutTime: null,
+    }]),
+  );
+
+  for (const row of rows) {
+    const state = result.get(row.member_id);
+    if (!state) continue;
+    if (row.kind === 'punch_in' && !state.punchedIn) {
+      state.punchedIn = true;
+      state.punchInTime = row.created_at;
+    }
+    if (row.kind === 'punch_out') {
+      state.punchedOut = true;
+      state.punchOutTime = row.created_at;
+    }
+  }
+
+  return result;
+}
+
+// ─── Session start tracking ───────────────────────────────────────────────────
+
+/**
+ * Records the moment the trainer tapped "Mark all present" for a batch.
+ * Used to compute grace / late status for individual latecomers.
+ * Idempotent — only records the FIRST start of the day.
+ */
+export async function recordSessionStart(batchId: string, istDay: string): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `INSERT INTO session_starts (batch_id, local_day, started_at_iso)
+       VALUES (?, ?, ?)
+       ON CONFLICT (batch_id, local_day) DO NOTHING`,
+    [batchId, istDay, new Date().toISOString()],
+  );
+}
+
+/**
+ * Returns the session start ISO timestamp for a batch on a given IST day,
+ * or null if the trainer hasn't started the session yet.
+ */
+export async function getSessionStart(batchId: string, istDay: string): Promise<string | null> {
+  const db = await openDb();
+  const rows = await db.getAllAsync<{ started_at_iso: string }>(
+    `SELECT started_at_iso FROM session_starts WHERE batch_id = ? AND local_day = ?`,
+    [batchId, istDay],
+  );
+  return rows[0]?.started_at_iso ?? null;
+}

@@ -47,9 +47,16 @@ const MIGRATIONS: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_outbox_member_day_kind
      ON attendance_outbox (member_id, local_day, kind) WHERE kind = 'punch_in'`,
   // Duplicate-prevention index: one punch_out per member per local day.
-  // Prevents double-taps from enqueuing two punch_out events for the same member.
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_outbox_member_day_punchout
      ON attendance_outbox (member_id, local_day, kind) WHERE kind = 'punch_out'`,
+  // Tracks when the trainer started a session (tapped Mark all present).
+  // Used to compute on_time / grace / late for individual latecomers.
+  `CREATE TABLE IF NOT EXISTS session_starts (
+     batch_id TEXT NOT NULL,
+     local_day TEXT NOT NULL,
+     started_at_iso TEXT NOT NULL,
+     PRIMARY KEY (batch_id, local_day)
+   )`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;

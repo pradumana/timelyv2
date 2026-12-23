@@ -1,18 +1,44 @@
 import * as Location from 'expo-location';
 import { api } from '../../api/client';
-import { attachEnrichment, enqueuePunch, enqueuePunches, pendingCount } from '../../db/outbox';
+import {
+  attachEnrichment, enqueuePunch, enqueuePunches, pendingCount,
+  recordSessionStart, getSessionStart,
+} from '../../db/outbox';
 import type { AttendanceEventIn, BatchDto, MemberDto, PunchKind } from '../../api/types';
 import { uuid, idempotencyKeyFor } from '../../lib/ulid';
-import { utcNowIso } from '../../lib/time';
+import { utcNowIso, istDayKey } from '../../lib/time';
 import { drainOutbox } from '../../sync/engine';
 
 const GPS_TIMEOUT_MS = 10_000;
 const GPS_ACCURACY_M = 50;
-// A last-known position older than this is considered too stale to attach.
-const GPS_MAX_AGE_MS = 5 * 60_000; // 5 minutes
+const GPS_MAX_AGE_MS = 5 * 60_000;
 
-function newEvent(kind: PunchKind, member?: MemberDto | null, batch?: BatchDto | null,
-  centerId?: string | null, reason?: string | null): AttendanceEventIn {
+// Grace window: 15 minutes after session start.
+export const GRACE_MINUTES = 15;
+
+/**
+ * Compute attendance reason for a punch_in based on when the session started.
+ *
+ * on_time  — within grace window (≤ 15 min after session start)
+ * grace    — arriving during the last minute of the grace window (14–15 min)
+ * late     — after grace window closed; reason includes how many minutes late
+ * early    — session not started yet (trainer tapping individual before bulk)
+ */
+function punchInReason(sessionStartIso: string | null, nowIso: string): string {
+  if (!sessionStartIso) return 'early';
+  const diffMin = (new Date(nowIso).getTime() - new Date(sessionStartIso).getTime()) / 60_000;
+  if (diffMin <= GRACE_MINUTES) return 'on_time';
+  const lateMin = Math.round(diffMin - GRACE_MINUTES);
+  return `late_${lateMin}min`;
+}
+
+function newEvent(
+  kind: PunchKind,
+  member?: MemberDto | null,
+  batch?: BatchDto | null,
+  centerId?: string | null,
+  reason?: string | null,
+): AttendanceEventIn {
   const eventId = uuid();
   return {
     id: eventId,
@@ -32,59 +58,77 @@ function newEvent(kind: PunchKind, member?: MemberDto | null, batch?: BatchDto |
   };
 }
 
-export interface PunchOutcome { eventId: string; pendingAfter: number; gpsAttached: boolean }
+export interface PunchOutcome { eventId: string; pendingAfter: number }
 
 /**
- * Intent-first punch: the event is durably enqueued before any GPS/camera work
- * and the caller returns immediately — enrichment and upload continue in the
- * background, so a slow GPS fix never delays the user's "punched in" feedback.
+ * Single-member punch — used for latecomers / individual corrections.
+ * Computes reason (on_time / late_Xmin) based on today's session start.
  */
 export async function capturePunch(params: {
   kind: PunchKind;
   member?: MemberDto | null;
   batch?: BatchDto | null;
   centerId?: string | null;
-  reason?: string | null;
 }): Promise<PunchOutcome> {
-  const event = newEvent(params.kind, params.member, params.batch, params.centerId, params.reason);
+  const now = utcNowIso();
+  const istDay = istDayKey(now);
+
+  let reason: string | null = null;
+  if (params.kind === 'punch_in' && params.batch) {
+    const sessionStart = await getSessionStart(params.batch.id, istDay);
+    reason = punchInReason(sessionStart, now);
+  }
+
+  const event = newEvent(params.kind, params.member, params.batch, params.centerId, reason);
   await enqueuePunch(event);
   void enrichThenSync(event.id);
-  return { eventId: event.id, pendingAfter: await pendingCount(), gpsAttached: false };
+  return { eventId: event.id, pendingAfter: await pendingCount() };
 }
 
 /**
- * Bulk marking: one event per member, each independently idempotent, written in
- * one transaction. GPS enrichment runs in parallel with the drain — the outbox
- * transaction + attachEnrichment guard ensures each event gets enrichment data
- * if a fix arrives before the drain uploads it.
+ * Bulk punch-in ("Mark all present") — the common morning action.
+ *
+ * Records session start time on first call of the day so latecomers
+ * marked individually afterwards get the correct reason computed.
+ * All events get reason = 'on_time' because this IS the session start.
  */
-export async function captureBulkPunch(
+export async function captureBulkPunchIn(
   members: MemberDto[],
   batch: BatchDto,
-  kind: PunchKind,
 ): Promise<string[]> {
-  const events = members.map((m) => newEvent(kind, m, batch));
+  const now = utcNowIso();
+  const istDay = istDayKey(now);
+
+  // Record session start — idempotent, only saves the first call of the day.
+  await recordSessionStart(batch.id, istDay);
+
+  const events = members.map((m) => newEvent('punch_in', m, batch, null, 'on_time'));
   await enqueuePunches(events);
-
-  // Run GPS enrichment for all events before draining, same as single punch.
-  // Fire-and-forget: errors must never surface to the caller.
   void enrichBulkThenSync(events.map((e) => e.id)).catch(() => undefined);
-
   return events.map((e) => e.id);
 }
 
+/**
+ * Bulk punch-out ("Mark all left") — end of session.
+ * No reason needed for punch_out.
+ */
+export async function captureBulkPunchOut(
+  members: MemberDto[],
+  batch: BatchDto,
+): Promise<string[]> {
+  const events = members.map((m) => newEvent('punch_out', m, batch));
+  await enqueuePunches(events);
+  void enrichBulkThenSync(events.map((e) => e.id)).catch(() => undefined);
+  return events.map((e) => e.id);
+}
+
+// ─── GPS enrichment ───────────────────────────────────────────────────────────
+
 async function enrichThenSync(eventId: string): Promise<void> {
-  // Attach best-effort GPS enrichment first, then upload, so the wire payload
-  // carries coordinates whenever a fix was obtainable within the timeout.
   await attachLocation(eventId).catch(() => false);
   await drainOutbox().catch(() => undefined);
 }
 
-/**
- * For bulk punches: obtain one GPS fix and apply it to all events in the batch,
- * then drain. One fix per batch is sufficient — all members are marked at the
- * same location by the same trainer at effectively the same instant.
- */
 async function enrichBulkThenSync(eventIds: string[]): Promise<void> {
   const loc = await getBestLocation().catch(() => null);
   if (loc) {
@@ -101,24 +145,15 @@ async function enrichBulkThenSync(eventIds: string[]): Promise<void> {
 
 interface LocResult { latitude: number; longitude: number; accuracy: number | null }
 
-/**
- * Returns the best available location within the timeout.
- * Falls back to last-known only if it is fresh enough to be meaningful
- * (within GPS_MAX_AGE_MS). A stale cached fix with an unknown timestamp is
- * not attached — it is better to have null GPS than a misleading old coordinate.
- */
 async function getBestLocation(): Promise<LocResult | null> {
   const { status } = await Location.requestForegroundPermissionsAsync();
   if (status !== Location.PermissionStatus.GRANTED) return null;
-
   const started = Date.now();
-
   while (Date.now() - started < GPS_TIMEOUT_MS) {
     const pos = await Promise.race([
       Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000)),
     ]);
-
     if (pos && (pos.coords.accuracy ?? 1e9) <= GPS_ACCURACY_M) {
       return {
         latitude: pos.coords.latitude,
@@ -126,18 +161,10 @@ async function getBestLocation(): Promise<LocResult | null> {
         accuracy: pos.coords.accuracy ?? null,
       };
     }
-
-    // Do NOT fall back to last-known inside the loop — keep trying for a fresh
-    // fix until the timeout expires.
   }
-
-  // Timeout reached: accept last-known only if it is recent enough.
   const last = await Location.getLastKnownPositionAsync().catch(() => null);
   if (!last) return null;
-
-  const ageMs = Date.now() - last.timestamp;
-  if (ageMs > GPS_MAX_AGE_MS) return null; // too stale — skip
-
+  if (Date.now() - last.timestamp > GPS_MAX_AGE_MS) return null;
   return {
     latitude: last.coords.latitude,
     longitude: last.coords.longitude,
@@ -156,7 +183,7 @@ async function attachLocation(eventId: string): Promise<boolean> {
   return true;
 }
 
-/** Calendar data is always server-authoritative, scoped to one batch. */
+/** Calendar data is always server-authoritative. */
 export async function loadDays(batchId: string, from: string, to: string) {
   return api.days(batchId, from, to);
 }
