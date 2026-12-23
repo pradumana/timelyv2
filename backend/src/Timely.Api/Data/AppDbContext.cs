@@ -19,6 +19,25 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
 
     protected override void OnModelCreating(ModelBuilder b)
     {
+        // Map PascalCase entity/property names to the snake_case table/column
+        // names created by backend/db/schema.sql (Postgres convention).
+        // Must run before individual entity configs so their index names are
+        // also snake_cased.
+        foreach (var entity in b.Model.GetEntityTypes())
+        {
+            entity.SetTableName(ToSnakeCase(entity.GetTableName()!));
+            foreach (var prop in entity.GetProperties())
+                prop.SetColumnName(ToSnakeCase(prop.GetColumnName()));
+            foreach (var key in entity.GetKeys())
+                key.SetName(ToSnakeCase(key.GetName()!));
+            foreach (var fk in entity.GetForeignKeys())
+                if (fk.GetConstraintName() is { } fkName)
+                    fk.SetConstraintName(ToSnakeCase(fkName));
+            foreach (var idx in entity.GetIndexes())
+                if (idx.GetDatabaseName() is { } idxName)
+                    idx.SetDatabaseName(ToSnakeCase(idxName));
+        }
+
         b.Entity<Tenant>().HasIndex(t => t.Name).IsUnique();
 
         b.Entity<User>(e =>
@@ -57,10 +76,10 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         b.Entity<TrainerBatch>(e =>
         {
             // A trainer may only be actively assigned to a batch once at a time.
-            // RemovedAt IS NULL means active; allow re-assignment after removal.
+            // removed_at IS NULL = active; allow re-assignment after removal.
             e.HasIndex(x => new { x.TenantId, x.TrainerId, x.BatchId }).IsUnique()
-                .HasFilter("\"RemovedAt\" IS NULL");   // partial index: Postgres syntax
-            e.HasIndex(x => new { x.TenantId, x.TrainerId }); // fast lookup of all batches for a trainer
+                .HasFilter("removed_at IS NULL");  // snake_case column in partial index
+            e.HasIndex(x => new { x.TenantId, x.TrainerId });
             e.HasOne<User>().WithMany().HasForeignKey(x => x.TrainerId);
             e.HasOne<Batch>().WithMany().HasForeignKey(x => x.BatchId);
         });
@@ -88,5 +107,20 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.HasIndex(d => new { d.TenantId, d.UserId });
             e.Property(d => d.Platform).HasMaxLength(8);
         });
+    }
+
+    // Converts PascalCase / camelCase to snake_case.
+    // e.g. "AttendanceEvents" -> "attendance_events", "TenantId" -> "tenant_id"
+    private static string ToSnakeCase(string name)
+    {
+        var sb = new System.Text.StringBuilder(name.Length + 4);
+        for (var i = 0; i < name.Length; i++)
+        {
+            var c = name[i];
+            if (char.IsUpper(c) && i > 0)
+                sb.Append('_');
+            sb.Append(char.ToLowerInvariant(c));
+        }
+        return sb.ToString();
     }
 }
