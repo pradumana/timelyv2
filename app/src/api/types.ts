@@ -31,6 +31,8 @@ export interface MemberDto {
   batchId: string;
   /** active | dropout | transferred | completed — may be null for legacy rows */
   status: MemberStatus;
+  /** Attendance percentage from CMIS — null until CMIS integration is live */
+  attendancePercentage?: number | null;
   updatedAt: string;
 }
 export interface ReferenceResponse {

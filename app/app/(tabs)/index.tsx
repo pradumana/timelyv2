@@ -285,8 +285,10 @@ export default function HomeScreen() {
   }
 
   // ── Member row renderer ────────────────────────────────────────────────────
+  // ── Member row renderer ────────────────────────────────────────────────────
   function punchRow(item: MemberDto) {
     const active = isActive(item);
+    const isDropout = item.status === 'dropout';
     const ps = punchStates.get(item.id);
     const punchedIn  = ps?.punchedIn  ?? false;
     const punchedOut = ps?.punchedOut ?? false;
@@ -300,14 +302,28 @@ export default function HomeScreen() {
       }
     }
 
+    // Attendance % colour: green ≥75, amber 50–74, red <50.
+    const pct = item.attendancePercentage ?? null;
+    const pctColor = pct == null ? '#9ca3af'
+      : pct >= 75 ? '#059669'
+      : pct >= 50 ? '#d97706'
+      : '#dc2626';
+
     return (
       <View style={[styles.row, !active && styles.rowInactive]}>
+        {/* Left: student details */}
         <View style={{ flex: 1 }}>
+          {/* Row 1: name + status badges + late badge */}
           <View style={styles.nameRow}>
-            <Text style={[styles.name, !active && styles.nameInactive]}>
+            <Text style={[styles.name, isDropout && styles.nameDropout]}>
               {item.firstName} {item.lastName ?? ''}
             </Text>
-            {!active && (
+            {isDropout && (
+              <View style={styles.dropoutBadge}>
+                <Text style={styles.dropoutBadgeText}>Dropout</Text>
+              </View>
+            )}
+            {!isDropout && item.status && item.status !== 'active' && (
               <View style={[styles.statusBadge, { backgroundColor: statusColor(item.status) }]}>
                 <Text style={styles.statusBadgeText}>{statusLabel(item.status)}</Text>
               </View>
@@ -318,7 +334,16 @@ export default function HomeScreen() {
               </View>
             )}
           </View>
-          <Text style={styles.code}>{item.code}</Text>
+
+          {/* Row 2: AFID · attendance % */}
+          <View style={styles.metaRow}>
+            <Text style={styles.afid}>AFID: {item.code}</Text>
+            {pct !== null && (
+              <Text style={[styles.pct, { color: pctColor }]}>{pct.toFixed(0)}% att.</Text>
+            )}
+          </View>
+
+          {/* Row 3: punch times */}
           {(punchedIn || punchedOut) && (
             <Text style={styles.timeNote}>
               {punchedIn  ? `In ${formatIst(ps?.punchInTime)}`   : ''}
@@ -328,6 +353,7 @@ export default function HomeScreen() {
           )}
         </View>
 
+        {/* Right: punch buttons (active students only) */}
         {active ? (
           <View style={styles.btnGroup}>
             <TouchableOpacity
@@ -358,9 +384,11 @@ export default function HomeScreen() {
             </TouchableOpacity>
           </View>
         ) : (
-          <Text style={[styles.inactiveNote, { color: statusColor(item.status) }]}>
-            {statusLabel(item.status)}
-          </Text>
+          !isDropout && (
+            <Text style={[styles.inactiveNote, { color: statusColor(item.status) }]}>
+              {statusLabel(item.status)}
+            </Text>
+          )
         )}
       </View>
     );
@@ -542,10 +570,15 @@ const styles = StyleSheet.create({
   nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
   name: { fontWeight: '600', fontSize: 14, color: '#111' },
   nameInactive: { color: '#6b7280' },
-  code: { color: '#9ca3af', fontSize: 12, marginTop: 1 },
+  nameDropout: { color: '#dc2626', fontWeight: '700' },
+  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 2 },
+  afid: { color: '#6b7280', fontSize: 12 },
+  pct: { fontSize: 12, fontWeight: '700' },
   timeNote: { color: '#6b7280', fontSize: 11, marginTop: 2 },
   statusBadge: { borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
   statusBadgeText: { color: '#fff', fontSize: 10, fontWeight: '700' },
+  dropoutBadge: { backgroundColor: '#dc2626', borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
+  dropoutBadgeText: { color: '#fff', fontSize: 10, fontWeight: '700' },
   lateBadge: { backgroundColor: '#fef3c7', borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
   lateBadgeText: { color: '#b45309', fontSize: 10, fontWeight: '700' },
   inactiveNote: { fontSize: 12, fontWeight: '600' },

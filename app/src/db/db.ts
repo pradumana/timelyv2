@@ -26,7 +26,9 @@ const MIGRATIONS: string[] = [
      id TEXT PRIMARY KEY NOT NULL,
      batch_id TEXT NOT NULL,
      code TEXT NOT NULL, first_name TEXT NOT NULL, last_name TEXT,
-     status TEXT, updated_at TEXT NOT NULL
+     status TEXT,
+     attendance_percentage REAL,
+     updated_at TEXT NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS attendance_outbox (
      event_id TEXT PRIMARY KEY NOT NULL,
@@ -60,6 +62,11 @@ const MIGRATIONS: string[] = [
   // Index for fast purgeSynced scans — without this, every drain does a full
   // table scan of attendance_outbox to find old synced rows.
   `CREATE INDEX IF NOT EXISTS ix_outbox_updated ON attendance_outbox (state, updated_at)`,
+  // Add attendance_percentage to members for existing installs (new installs
+  // already have it from the CREATE TABLE above). ADD COLUMN is a no-op if the
+  // column already exists on a fresh install — SQLite will error, so we wrap
+  // this in a try/catch in the migration runner rather than here.
+  `ALTER TABLE members ADD COLUMN attendance_percentage REAL`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -69,10 +76,17 @@ export function openDb(): Promise<SQLite.SQLiteDatabase> {
     try {
       const db = await SQLite.openDatabaseAsync('timelyv2.db');
       await db.execAsync(`PRAGMA journal_mode = WAL;`);
-      for (const sql of MIGRATIONS) await db.execAsync(sql);
+      for (const sql of MIGRATIONS) {
+        try {
+          await db.execAsync(sql);
+        } catch (e) {
+          // ALTER TABLE ADD COLUMN fails if the column already exists on a
+          // fresh install. Any other error is real and must propagate.
+          if (!(e instanceof Error) || !e.message.includes('duplicate column name')) throw e;
+        }
+      }
       return db;
     } catch (e) {
-      // Never cache a rejected promise: the next openDb() must be able to retry.
       dbPromise = null;
       throw e;
     }
