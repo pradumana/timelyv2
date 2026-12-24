@@ -199,6 +199,29 @@ export async function applyAcks(
   });
 }
 
+/**
+ * Void a punch_in that has NOT yet been uploaded (state = queued | failed).
+ * Returns true if the row was voided, false if it was already uploading/synced
+ * (caller should send a corrective punch_out instead).
+ */
+export async function voidPunchIn(memberId: string, istDay: string): Promise<boolean> {
+  const db = await openDb();
+  const rows = await db.getAllAsync<{ event_id: string; state: string }>(
+    `SELECT event_id, state FROM attendance_outbox
+      WHERE member_id = ? AND local_day = ? AND kind = 'punch_in'
+      ORDER BY created_at DESC LIMIT 1`,
+    [memberId, istDay],
+  );
+  const row = rows[0];
+  if (!row) return false;
+  if (row.state !== 'queued' && row.state !== 'failed') return false; // already uploading/synced
+  await db.runAsync(
+    `UPDATE attendance_outbox SET state = 'voided', updated_at = ? WHERE event_id = ?`,
+    [utcNowIso(), row.event_id],
+  );
+  return true;
+}
+
 export async function pendingCount(): Promise<number> {
   const db = await openDb();
   const rows = await db.getAllAsync<{ n: number }>(
@@ -229,8 +252,11 @@ export interface MemberPunchState {
   memberId: string;
   punchedIn: boolean;
   punchedOut: boolean;
-  punchInTime: string | null;   // ISO UTC of the punch_in event
+  punchInTime: string | null;
   punchOutTime: string | null;
+  /** event_id of the punch_in if it is still queued/failed (can be voided). Null if already uploading/synced. */
+  punchInEventId: string | null;
+  punchInSynced: boolean; // true = already uploaded, uncheck must send corrective punch_out
 }
 
 /**
@@ -250,12 +276,14 @@ export async function todayPunchStates(
     member_id: string;
     kind: string;
     created_at: string;
+    event_id: string;
+    state: string;
   }>(
-    `SELECT member_id, kind, created_at
+    `SELECT member_id, kind, created_at, event_id, state
        FROM attendance_outbox
       WHERE member_id IN (${placeholders})
         AND local_day = ?
-        AND state != 'quarantined'
+        AND state NOT IN ('quarantined', 'voided')
       ORDER BY created_at ASC`,
     [...memberIds, istDay],
   );
@@ -267,6 +295,8 @@ export async function todayPunchStates(
       punchedOut: false,
       punchInTime: null,
       punchOutTime: null,
+      punchInEventId: null,
+      punchInSynced: false,
     }]),
   );
 
@@ -276,6 +306,8 @@ export async function todayPunchStates(
     if (row.kind === 'punch_in' && !state.punchedIn) {
       state.punchedIn = true;
       state.punchInTime = row.created_at;
+      state.punchInEventId = row.state === 'queued' || row.state === 'failed' ? row.event_id : null;
+      state.punchInSynced = row.state === 'synced' || row.state === 'uploading';
     }
     if (row.kind === 'punch_out') {
       state.punchedOut = true;
