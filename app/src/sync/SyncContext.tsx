@@ -1,0 +1,143 @@
+/**
+ * SyncContext — single, app-wide sync state.
+ *
+ * One provider mounted in the root layout owns everything sync-related:
+ * pending count, drain state, and the one status message the user sees.
+ * Screens no longer each ship their own "Sync now" button and toast; they
+ * subscribe to this context and re-read local SQLite whenever `syncEpoch`
+ * changes (any drain — manual tap, punch-triggered, foreground or
+ * connectivity-triggered — bumps the epoch after the pending count moves).
+ */
+import {
+  createContext, useCallback, useContext, useEffect, useRef, useState,
+  type ReactNode,
+} from 'react';
+import { AppState, type AppStateStatus } from 'react-native';
+import NetInfo from '@react-native-community/netinfo';
+import { pendingCount } from '../db/outbox';
+import { drainOutbox, type DrainReport } from './engine';
+
+export type SyncState = 'idle' | 'syncing' | 'ok' | 'failed' | 'auth_error';
+
+export interface SyncStatusValue {
+  pending: number;
+  syncState: SyncState;
+  lastMessage: string | null;
+  online: boolean;
+  /** Increments whenever the outbox pending count changes — screens re-read local data on change. */
+  syncEpoch: number;
+  triggerSync(): Promise<void>;
+  refreshPending(): Promise<void>;
+}
+
+const SyncContext = createContext<SyncStatusValue | null>(null);
+
+const MESSAGE_TTL_MS = 4_500;
+
+function messageFor(report: DrainReport, pendingAfter: number): { text: string; state: SyncState } {
+  if (report.uploaded > 0) {
+    return {
+      text: `Synced ${report.uploaded} event${report.uploaded !== 1 ? 's' : ''}`,
+      state: 'ok',
+    };
+  }
+  if (report.failed > 0) {
+    return {
+      text: `${report.failed} event${report.failed !== 1 ? 's' : ''} failed — will retry automatically`,
+      state: 'failed',
+    };
+  }
+  if (pendingAfter > 0) {
+    // Uploaded 0 / failed 0 with rows still pending is the auth-failure path
+    // in the drain engine (markAuthFailed keeps events queued).
+    return {
+      text: `${pendingAfter} record${pendingAfter !== 1 ? 's' : ''} pending — sign-in issue, will retry`,
+      state: 'auth_error',
+    };
+  }
+  return { text: 'All records synced', state: 'ok' };
+}
+
+export function SyncProvider({ children }: { children: ReactNode }) {
+  const [pending,    setPending]    = useState(0);
+  const [syncState,  setSyncState]  = useState<SyncState>('idle');
+  const [lastMessage, setLastMessage] = useState<string | null>(null);
+  const [online,     setOnline]     = useState(true);
+  const [syncEpoch,  setSyncEpoch]  = useState(0);
+
+  const pendingRef    = useRef(0);
+  const drainingRef   = useRef(false);
+  const messageTimer  = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flashMessage = useCallback((text: string) => {
+    setLastMessage(text);
+    if (messageTimer.current) clearTimeout(messageTimer.current);
+    messageTimer.current = setTimeout(() => setLastMessage(null), MESSAGE_TTL_MS);
+  }, []);
+
+  const refreshPending = useCallback(async () => {
+    const n = await pendingCount();
+    if (n !== pendingRef.current) {
+      pendingRef.current = n;
+      setPending(n);
+      // Any change in the outbox — manual drain, punch enqueue, background
+      // drain — signals screens to rebuild their local-data views.
+      setSyncEpoch((e) => e + 1);
+    }
+  }, []);
+
+  const triggerSync = useCallback(async () => {
+    if (drainingRef.current) return;
+    drainingRef.current = true;
+    setSyncState('syncing');
+    try {
+      const report = await drainOutbox();
+      await refreshPending();
+      const { text, state } = messageFor(report, pendingRef.current);
+      setSyncState(state);
+      flashMessage(text);
+    } catch {
+      setSyncState('failed');
+      flashMessage('Sync error — will retry automatically');
+    } finally {
+      drainingRef.current = false;
+    }
+  }, [flashMessage, refreshPending]);
+
+  // Initial count + light polling so silent drains (scheduler, post-punch)
+  // keep the global status bar and every screen's pending count accurate.
+  useEffect(() => { void refreshPending(); }, [refreshPending]);
+  useEffect(() => {
+    const id = setInterval(() => { void refreshPending(); }, 15_000);
+    return () => clearInterval(id);
+  }, [refreshPending]);
+
+  useEffect(() => {
+    const onNet = NetInfo.addEventListener((s) => {
+      const reachable = s.isConnected === true && s.isInternetReachable !== false;
+      setOnline((prev) => {
+        if (prev && !reachable) return false;
+        return reachable;
+      });
+    });
+    const onAppState = (status: AppStateStatus) => {
+      if (status === 'active') void refreshPending();
+    };
+    const appSub = AppState.addEventListener('change', onAppState);
+    return () => { onNet(); appSub.remove(); };
+  }, [refreshPending]);
+
+  return (
+    <SyncContext.Provider
+      value={{ pending, syncState, lastMessage, online, syncEpoch, triggerSync, refreshPending }}
+    >
+      {children}
+    </SyncContext.Provider>
+  );
+}
+
+export function useSyncStatus(): SyncStatusValue {
+  const ctx = useContext(SyncContext);
+  if (!ctx) throw new Error('useSyncStatus must be used inside <SyncProvider>');
+  return ctx;
+}

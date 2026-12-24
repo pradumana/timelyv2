@@ -14,20 +14,20 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Animated, FlatList, RefreshControl, StyleSheet, Text, View,
+  Alert, Animated, FlatList, RefreshControl, StyleSheet, Text, View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import NetInfo from '@react-native-community/netinfo';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import type { BatchDto, MemberDto } from '../../src/api/types';
 import {
   captureBulkPunchIn, captureBulkPunchOut, capturePunch, GRACE_MINUTES,
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
-  pendingCount, todayPunchStates, getSessionStart, voidPunchIn,
+  todayPunchStates, getSessionStart, voidPunchIn,
   type MemberPunchState,
 } from '../../src/db/outbox';
-import { drainOutbox } from '../../src/sync/engine';
+import { useSyncStatus } from '../../src/sync/SyncContext';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
 import { captureAndUploadPhoto } from '../../src/features/photos/photoCapture';
 import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
@@ -194,12 +194,12 @@ export default function SessionScreen() {
   const [sessionStart,  setSessionStart]  = useState<string | null>(null);
   const [sessionEnd,    setSessionEnd]    = useState<string | null>(null);
   const [graceSecsLeft, setGraceSecsLeft] = useState<number | null>(null);
-  const [syncing,       setSyncing]       = useState(false);
-  const [pending,       setPending]       = useState(0);
   const [busy,          setBusy]          = useState(false);
-  const [online,        setOnline]        = useState(true);
   const [notice,        setNotice]        = useState<{ text: string; type: 'info'|'warn'|'ok' } | null>(null);
   const [query,         setQuery]         = useState('');
+  // Sync is global: the SyncBar owns draining/messaging; this screen just
+  // calls triggerSync after each punch so the outbox drains automatically.
+  const { triggerSync, refreshPending } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
   const inFlight        = useRef<Set<string>>(new Set());
@@ -211,12 +211,6 @@ export default function SessionScreen() {
     Animated.timing(bannerOpacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
   }, [bannerOpacity]);
 
-  // ── Network ────────────────────────────────────────────────────────────────
-  useEffect(() => {
-    const unsub = NetInfo.addEventListener((s) =>
-      setOnline(s.isConnected === true && s.isInternetReachable !== false));
-    return unsub;
-  }, []);
 
   // ── Toast ──────────────────────────────────────────────────────────────────
   function flash(text: string, type: 'info'|'warn'|'ok' = 'info') {
@@ -259,14 +253,12 @@ export default function SessionScreen() {
       setBatch(cached.batches.find((x) => x.id === batchId) ?? null);
       setMembers(cached.members.filter((m) => m.batchId === batchId));
       await refreshStates(cached.members);
-      setPending(await pendingCount());
       try {
         await refreshReference(batchId);
         const fresh = await loadCached();
         setBatch(fresh.batches.find((x) => x.id === batchId) ?? null);
         setMembers(fresh.members.filter((m) => m.batchId === batchId));
         await refreshStates(fresh.members);
-        setPending(await pendingCount());
       } catch {
         flash('Showing cached data — could not reach server.', 'warn');
       }
@@ -275,7 +267,7 @@ export default function SessionScreen() {
     }
   }, [batchId, refreshStates]);
 
-  useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void reload(); }, [syncEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Grace countdown ────────────────────────────────────────────────────────
   useEffect(() => {
@@ -319,29 +311,7 @@ export default function SessionScreen() {
     return { lateMin, pct: Math.max(0, Math.round(((SESSION_DURATION_MIN - lateMin) / SESSION_DURATION_MIN) * 100)) };
   }
 
-  // ── Sync ───────────────────────────────────────────────────────────────────
-  async function syncNow() {
-    if (syncing) return;
-    setSyncing(true);
-    try {
-      const r = await drainOutbox();
-      setPending(await pendingCount());
-      flash(
-        r.uploaded > 0
-          ? `Synced ${r.uploaded} event${r.uploaded !== 1 ? 's' : ''}`
-          : r.failed > 0
-            ? `${r.failed} events failed — will retry`
-            : 'Already up to date',
-        r.failed > 0 ? 'warn' : 'ok',
-      );
-    } catch {
-      flash('Sync error — will retry automatically', 'warn');
-    } finally {
-      setSyncing(false);
-    }
-  }
-
-  // ── Start session ──────────────────────────────────────────────────────────
+  // ── Session actions ───────────────────────────────────────────────────────
   async function startSession() {
     if (bulkBusy.current || !batch) return;
     const freshCache  = await loadCached();
@@ -361,7 +331,8 @@ export default function SessionScreen() {
       setSessionStart(start);
       setSessionEnd(null);
       await refreshStates(freshCache.members);
-      setPending(await pendingCount());
+      refreshPending();
+      triggerSync();
       flash(`${unmarked.length || freshActive.length} students checked present — grace window open`, 'ok');
     } finally {
       bulkBusy.current = false;
@@ -393,7 +364,7 @@ export default function SessionScreen() {
               if (present.length) await captureBulkPunchOut(present, batch);
               setSessionEnd(utcNowIso());
               await refreshStates(freshCache.members);
-              setPending(await pendingCount());
+              refreshPending();
               flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
             } finally {
               bulkBusy.current = false;
@@ -416,7 +387,8 @@ export default function SessionScreen() {
     try {
       if (!ps?.punchedIn) {
         const outcome = await capturePunch({ kind: 'punch_in', member, batch });
-        setPending(outcome.pendingAfter);
+        refreshPending();
+        triggerSync();
         void captureAndUploadPhoto(outcome.eventId).catch(() => null);
         const freshCache = await loadCached();
         await refreshStates(freshCache.members);
@@ -429,7 +401,7 @@ export default function SessionScreen() {
       } else if (!ps.anyPunchOut) {
         const voided = await voidPunchIn(member.id, today);
         if (voided) {
-          setPending(await pendingCount());
+          refreshPending();
           const freshCache = await loadCached();
           await refreshStates(freshCache.members);
           flash(`${member.firstName} unchecked — marked absent`, 'info');
@@ -444,7 +416,7 @@ export default function SessionScreen() {
                 style: 'destructive',
                 onPress: async () => {
                   const outcome = await capturePunch({ kind: 'punch_out', member, batch });
-                  setPending(outcome.pendingAfter);
+                  refreshPending();
                   const freshCache = await loadCached();
                   await refreshStates(freshCache.members);
                   flash(`${member.firstName} corrected — marked absent`, 'warn');
@@ -515,7 +487,7 @@ export default function SessionScreen() {
     };
 
     pushSection(absentLabel, absent);
-    pushSection(`Present ✓ (${present.length})`, present);
+    pushSection(`Present (${present.length})`, present);
     pushSection(`Left (${leftList.length})`, leftList);
     return { rows: out, stickyHeaderIndices: sticky };
   }, [members, punchStates, query, sessionOpen, sessionEnded, sessionStart]);
@@ -553,7 +525,7 @@ export default function SessionScreen() {
     if (sessionEnded)
       return `Started ${fmtTime(sessionStart)}  ·  Ended ${fmtTime(sessionEnd)}`;
     if (graceOpen)
-      return `Started ${fmtTime(sessionStart)}  ·  Arrivals within grace → full attendance`;
+      return `Started ${fmtTime(sessionStart)}  ·  Arrivals within grace get full attendance`;
     if (sessionOpen)
       return `Started ${fmtTime(sessionStart)}  ·  Check a student to record late arrival`;
     return 'All enrolled students will be checked present automatically';
@@ -572,35 +544,17 @@ export default function SessionScreen() {
           hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
           scaleTo={0.94}
         >
-          <Text style={styles.backTxt}>← Back</Text>
+          <View style={styles.backRow}>
+            <Ionicons name="chevron-back" size={18} color={colors.primary} />
+            <Text style={styles.backTxt}>Back</Text>
+          </View>
         </AnimatedPressable>
         <View style={{ flex: 1, marginHorizontal: 8 }}>
           <Text style={styles.heading} numberOfLines={1}>{batch?.name ?? 'Loading…'}</Text>
           <Text style={styles.subheading}>{batch?.code ?? ''}</Text>
         </View>
-        <AnimatedPressable
-          onPress={() => void syncNow()}
-          disabled={syncing}
-          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          scaleTo={0.94}
-        >
-          {syncing
-            ? <ActivityIndicator size="small" color={colors.primary} />
-            : <View style={[styles.syncPill, pending > 0 && styles.syncPillWarn]}>
-                <Text style={[styles.syncTxt, pending > 0 && styles.syncTxtWarn]}>
-                  {pending > 0 ? `↑ ${pending}` : '✓ Synced'}
-                </Text>
-              </View>
-          }
-        </AnimatedPressable>
       </View>
 
-      {/* Offline strip */}
-      {!online && (
-        <View style={styles.offlineBanner}>
-          <Text style={styles.offlineTxt}>Offline — punches saved locally, will sync when connected</Text>
-        </View>
-      )}
 
       {/* Session banner */}
       <Animated.View
@@ -647,13 +601,24 @@ export default function SessionScreen() {
             disabled={busy}
             scaleTo={0.97}
           >
-            <Text style={styles.primaryBtnTxt}>
-              {!sessionOpen
-                ? '▶  Start Session  (checks all)'
-                : presentTotal === activeMembers.length && activeMembers.length > 0
-                  ? '✓  All Present'
-                  : `Check ${absentCount} Remaining`}
-            </Text>
+            <View style={styles.btnRow}>
+              <Ionicons
+                name={!sessionOpen
+                  ? 'play'
+                  : presentTotal === activeMembers.length && activeMembers.length > 0
+                    ? 'checkmark-done'
+                    : 'checkbox-outline'}
+                size={16}
+                color="#ffffff"
+              />
+              <Text style={styles.primaryBtnTxt}>
+                {!sessionOpen
+                  ? 'Start Session  (checks all)'
+                  : presentTotal === activeMembers.length && activeMembers.length > 0
+                    ? 'All Present'
+                    : `Check ${absentCount} Remaining`}
+              </Text>
+            </View>
           </AnimatedPressable>
         ) : (
           <AnimatedPressable
@@ -662,7 +627,10 @@ export default function SessionScreen() {
             disabled={busy}
             scaleTo={0.97}
           >
-            <Text style={styles.primaryBtnTxt}>↺  Re-open Session</Text>
+            <View style={styles.btnRow}>
+              <Ionicons name="refresh" size={16} color="#ffffff" />
+              <Text style={styles.primaryBtnTxt}>Re-open Session</Text>
+            </View>
           </AnimatedPressable>
         )}
 
@@ -675,9 +643,16 @@ export default function SessionScreen() {
           disabled={sessionEnded || (!sessionOpen && presentTotal === 0)}
           scaleTo={0.97}
         >
-          <Text style={[styles.endBtnTxt, sessionEnded && { color: colors.neutral }]}>
-            {sessionEnded ? '■  Ended' : '■  End Session'}
-          </Text>
+          <View style={styles.btnRow}>
+            <Ionicons
+              name="stop"
+              size={15}
+              color={sessionEnded ? colors.neutral : colors.danger}
+            />
+            <Text style={[styles.endBtnTxt, sessionEnded && { color: colors.neutral }]}>
+              {sessionEnded ? 'Ended' : 'End Session'}
+            </Text>
+          </View>
         </AnimatedPressable>
       </View>
 
@@ -712,16 +687,11 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1, borderBottomColor: colors.border,
   },
   backTxt:    { color: colors.primary, fontWeight: weight.heading, fontSize: 15 },
+  backRow:    { flexDirection: 'row', alignItems: 'center' },
   heading:    { fontWeight: weight.heading, fontSize: 15, color: colors.text },
   subheading: { fontSize: 11, color: colors.textMuted, marginTop: 1 },
 
-  syncPill:    { borderWidth: 1.5, borderColor: colors.success, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 },
-  syncPillWarn:{ borderColor: colors.warning, backgroundColor: colors.warningSoft },
-  syncTxt:     { color: colors.success, fontWeight: weight.heading, fontSize: 12 },
-  syncTxtWarn: { color: '#b45309' },
 
-  offlineBanner: { backgroundColor: '#1f2937', padding: 7 },
-  offlineTxt:    { color: '#ffffff', fontSize: 12, textAlign: 'center' },
 
   banner:          { flexDirection: 'row', alignItems: 'stretch', borderRadius: radius.card, marginHorizontal: spacing.h, marginTop: spacing.v, overflow: 'hidden', ...shadow.pill },
   bannerAccentBar: { width: 5, alignItems: 'center', justifyContent: 'center' },
@@ -742,6 +712,7 @@ const styles = StyleSheet.create({
   primaryBtn:     { flex: 2, backgroundColor: colors.primary, borderRadius: radius.button, paddingVertical: 13, alignItems: 'center' },
   primaryBtnDone: { backgroundColor: colors.success },
   primaryBtnTxt:  { color: '#ffffff', fontWeight: weight.heading, fontSize: 14 },
+  btnRow:         { flexDirection: 'row', alignItems: 'center', gap: 6 },
   endBtn:         { flex: 1, borderWidth: 2, borderColor: colors.danger, borderRadius: radius.button, paddingVertical: 13, alignItems: 'center' },
   endBtnOff:      { borderColor: '#d1d5db', opacity: 0.45 },
   endBtnTxt:      { color: colors.danger, fontWeight: weight.heading, fontSize: 14 },

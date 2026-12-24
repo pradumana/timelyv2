@@ -8,14 +8,14 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Animated, FlatList, RefreshControl, StyleSheet, Text, View,
+  Animated, FlatList, RefreshControl, StyleSheet, Text, View,
 } from 'react-native';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useRouter } from 'expo-router';
-import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto } from '../../src/api/types';
 import { loadCached, refreshReference } from '../../src/sync/reference';
-import { pendingCount, todayPunchStates, getSessionStart } from '../../src/db/outbox';
-import { drainOutbox } from '../../src/sync/engine';
+import { todayPunchStates, getSessionStart } from '../../src/db/outbox';
+import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso, formatIst } from '../../src/lib/time';
 import { GRACE_MINUTES } from '../../src/features/attendance/punch';
@@ -145,7 +145,10 @@ const BatchCardRow = memo(function BatchCardRow({
         <Text style={styles.sessionStatus}>
           {card.sessionStart ? `Started ${formatIst(card.sessionStart)}` : 'Not started'}
         </Text>
-        <Text style={styles.tapHint}>Tap to mark →</Text>
+        <View style={styles.tapHintRow}>
+          <Text style={styles.tapHint}>Tap to mark</Text>
+          <Ionicons name="arrow-forward" size={12} color={colors.primary} />
+        </View>
       </View>
     </AnimatedPressable>
   );
@@ -159,12 +162,11 @@ export default function DashboardScreen() {
 
   const [cards,   setCards]   = useState<BatchCard[]>([]);
   const [busy,    setBusy]    = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const [pending, setPending] = useState(0);
   const [online,  setOnline]  = useState(true);
   const [notice,  setNotice]  = useState<{ text: string; ok: boolean } | null>(null);
   const [nowMs,   setNowMs]   = useState(Date.now());
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { pending, triggerSync } = useSyncStatus();
 
   // Header fade-in
   const headerOpacity = useRef(new Animated.Value(0)).current;
@@ -173,11 +175,6 @@ export default function DashboardScreen() {
   }, [headerOpacity]);
 
   useEffect(() => { const id = setInterval(() => setNowMs(Date.now()), 1_000); return () => clearInterval(id); }, []);
-  useEffect(() => {
-    const unsub = NetInfo.addEventListener((s) =>
-      setOnline(s.isConnected === true && s.isInternetReachable !== false));
-    return unsub;
-  }, []);
 
   const assignedBatchIds = useMemo((): Set<string> | null => {
     const ids = state.user?.assignedBatchIds;
@@ -217,7 +214,6 @@ export default function DashboardScreen() {
       result.push({ batch, totalEnrolled: allMembers.length, presentCount, leftCount, sessionStart, graceOpen, graceSecsLeft });
     }
     setCards(result);
-    setPending(await pendingCount());
   }, [assignedBatchIds]);
 
   const reload = useCallback(async () => {
@@ -240,28 +236,6 @@ export default function DashboardScreen() {
     return { ...c, graceOpen, graceSecsLeft };
   }), [cards, nowMs]);
 
-  async function syncNow() {
-    if (syncing) return;
-    setSyncing(true);
-    try {
-      const r = await drainOutbox();
-      setPending(await pendingCount());
-      await buildCards();
-      flash(
-        r.uploaded > 0
-          ? `Synced ${r.uploaded} event${r.uploaded !== 1 ? 's' : ''}`
-          : r.failed > 0
-            ? `${r.failed} events failed — will retry`
-            : 'Already up to date',
-        r.failed === 0,
-      );
-    } catch {
-      flash('Sync error — will retry automatically', false);
-    } finally {
-      setSyncing(false);
-    }
-  }
-
   const openBatch = useCallback(
     (batchId: string) => { router.push(`/session/${batchId}` as never); },
     [router],
@@ -278,35 +252,8 @@ export default function DashboardScreen() {
 
   const header = (
     <Animated.View style={[{ backgroundColor: colors.bg }, { opacity: headerOpacity }]}>
-      {/* Status bar */}
-      <View style={styles.statusRow}>
-        {!online && <View style={styles.offlineDot} />}
-        <View style={[styles.pendingPill, pending > 0 && styles.pendingPillWarn]}>
-          <Text style={[styles.pendingTxt, pending > 0 && styles.pendingWarn]}>
-            {pending > 0 ? `${pending} pending sync` : '✓ All synced'}
-          </Text>
-        </View>
-        <View style={{ flex: 1 }} />
-        <AnimatedPressable
-          onPress={() => void syncNow()}
-          disabled={syncing}
-          scaleTo={0.96}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        >
-          <View style={styles.syncBtn}>
-            {syncing
-              ? <ActivityIndicator size="small" color={colors.primary} />
-              : <Text style={styles.syncTxt}>Sync now</Text>}
-          </View>
-        </AnimatedPressable>
-      </View>
-
-      {!online && (
-        <View style={styles.offlineBanner}>
-          <Text style={styles.offlineText}>Offline — attendance saved, will sync when connected</Text>
-        </View>
-      )}
-
+      {/* Sync status + offline notice live in the global SyncBar at the top of
+          the app — nothing per-page here anymore. */}
       {assignedBatchIds !== null && assignedBatchIds.size === 0 && (
         <View style={styles.warnBanner}>
           <Text style={styles.warnText}>No batch assigned — contact your admin.</Text>
@@ -340,18 +287,6 @@ export default function DashboardScreen() {
 // ── Styles ────────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
-
-  statusRow:   { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: spacing.h, paddingTop: spacing.v, paddingBottom: 4 },
-  offlineDot:  { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.danger },
-  pendingPill:   { borderRadius: radius.pill, backgroundColor: colors.successSoft, paddingHorizontal: 10, paddingVertical: 4 },
-  pendingPillWarn:{ backgroundColor: colors.warningSoft },
-  pendingTxt:    { color: colors.success, fontWeight: weight.label, fontSize: 12 },
-  pendingWarn:   { color: '#b45309' },
-  syncBtn:     { borderRadius: radius.button, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 12, paddingVertical: 6, minWidth: 76, alignItems: 'center' },
-  syncTxt:     { color: colors.primary, fontWeight: weight.label, fontSize: 13 },
-
-  offlineBanner: { backgroundColor: '#1f2937', marginHorizontal: spacing.h, borderRadius: radius.button, padding: 8, marginBottom: 4 },
-  offlineText: { color: '#ffffff', fontSize: 12, textAlign: 'center' },
   warnBanner:  { backgroundColor: colors.warningSoft, marginHorizontal: spacing.h, borderRadius: radius.button, padding: 10, marginBottom: 4 },
   warnText:    { color: '#92400e', fontSize: 13, textAlign: 'center' },
   sectionLabel:{ fontSize: 12, fontWeight: weight.heading, color: colors.textMuted, textTransform: 'uppercase', letterSpacing: 0.5, paddingHorizontal: spacing.h, paddingTop: spacing.v, paddingBottom: 8 },
@@ -380,6 +315,7 @@ const styles = StyleSheet.create({
   cardFooter:  { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.bg, paddingTop: 8, paddingBottom: spacing.v, paddingHorizontal: spacing.h },
   sessionStatus: { fontSize: 12, color: colors.textMuted },
   tapHint:     { fontSize: 12, color: colors.primary, fontWeight: weight.label },
+  tapHintRow:  { flexDirection: 'row', alignItems: 'center', gap: 3 },
 
   empty:       { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 15, paddingHorizontal: spacing.h },
 });
