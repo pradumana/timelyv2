@@ -14,31 +14,33 @@ public static class AuthEndpoints
     // Burned on unknown logins so response timing does not reveal account existence.
     private static readonly string DummyHash = new Pbkdf2PasswordHasher().Hash("no-such-user");
 
-    // Simple in-process rate limiter: (employeeCode → list of attempt timestamps).
-    // Caps at MaxAttempts failed logins per Window per employee code.
+    // Simple in-process rate limiter: (employeeCode → list of FAILED attempt timestamps).
+    // Only failed logins are counted — a successful login clears the counter.
     // In-process only — resets on restart. Adequate for single-process deployment.
     // Replace with a distributed cache (Redis, etc.) for multi-instance.
-    private static readonly ConcurrentDictionary<string, List<DateTime>> LoginAttempts = new();
-    private const int MaxAttempts = 10;
+    private static readonly ConcurrentDictionary<string, List<DateTime>> FailedAttempts = new();
+    private const int MaxAttempts = 20;
     private static readonly TimeSpan Window = TimeSpan.FromMinutes(15);
 
     private static bool IsRateLimited(string employeeCode, DateTime now)
     {
-        // GetOrAdd is atomic; we lock the returned list for the read-modify-write
-        // so two concurrent requests don't both see Count < MaxAttempts and both proceed.
-        var list = LoginAttempts.GetOrAdd(employeeCode, _ => new List<DateTime>());
+        var list = FailedAttempts.GetOrAdd(employeeCode, _ => new List<DateTime>());
         lock (list)
         {
             list.RemoveAll(t => now - t > Window);
-            if (list.Count >= MaxAttempts) return true;
-            list.Add(now);
-            return false;
+            return list.Count >= MaxAttempts;
         }
+    }
+
+    private static void RecordFailure(string employeeCode, DateTime now)
+    {
+        var list = FailedAttempts.GetOrAdd(employeeCode, _ => new List<DateTime>());
+        lock (list) { list.Add(now); }
     }
 
     private static void ClearAttempts(string employeeCode)
     {
-        if (LoginAttempts.TryGetValue(employeeCode, out var list))
+        if (FailedAttempts.TryGetValue(employeeCode, out var list))
             lock (list) { list.Clear(); }
     }
 
@@ -63,6 +65,7 @@ public static class AuthEndpoints
             if (user is null || !hasher.Verify(password, user.PasswordHash))
             {
                 _ = hasher.Verify(password, DummyHash);
+                RecordFailure(req.EmployeeCode ?? string.Empty, now);
                 return Results.Unauthorized();
             }
 

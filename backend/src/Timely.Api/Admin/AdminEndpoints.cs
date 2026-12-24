@@ -18,6 +18,24 @@ public static class AdminEndpoints
 {
     public static void MapAdminEndpoints(this IEndpointRouteBuilder app)
     {
+        // ── One-time reseed (no JWT — works before any users exist) ─────────────
+        // Protected by X-Reseed-Key header matching Seed:ReseedKey config value.
+        // Hit once to create TRAINER01 + seeded data, then remove the env var.
+        app.MapPost("/v1/admin/reseed", async (HttpRequest request, AppDbContext db,
+            IPasswordHasher hasher, IConfiguration config, CancellationToken ct) =>
+        {
+            var expectedKey = config["Seed:ReseedKey"];
+            if (string.IsNullOrWhiteSpace(expectedKey))
+                return Results.NotFound(); // endpoint disabled when key not configured
+
+            var providedKey = request.Headers["X-Reseed-Key"].FirstOrDefault();
+            if (providedKey != expectedKey)
+                return Results.Unauthorized();
+
+            await Seed.RunAsync(db, hasher, config, ct);
+            return Results.Ok(new { message = "Seed complete. TRAINER01 is ready." });
+        }).WithTags("admin");
+
         // All admin routes require "admin" role.
         var group = app.MapGroup("/v1/admin")
             .RequireAuthorization(policy => policy.RequireClaim("role", "admin"))

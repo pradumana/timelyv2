@@ -58,6 +58,8 @@ services:
         value: "true"
       - key: Seed__TrainerPassword
         sync: false              # password for the seeded TRAINER01 login
+      - key: Seed__ReseedKey
+        sync: false              # secret for POST /v1/admin/reseed — remove after first use
       # ── push (optional; leave empty to run NoOpPushService) ─────────────────
       - key: Push__Fcm__CredentialJson
         sync: false
