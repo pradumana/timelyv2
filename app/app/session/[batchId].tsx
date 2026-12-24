@@ -181,17 +181,16 @@ export default function SessionScreen() {
 
   const { checkedCount, leftCount } = useMemo(() => {
     let checked = 0, left = 0;
-    for (const m of activeMembers) {
+    for (const m of members) {  // ALL members, not just active
       const s = punchStates.get(m.id);
       if (s?.punchedIn && !s.punchedOut) checked++;
       if (s?.punchedOut) left++;
     }
     return { checkedCount: checked, leftCount: left };
-  }, [activeMembers, punchStates]);
+  }, [members, punchStates]);
 
-  // Total present = checked (still in) + those who already left
   const presentTotal = checkedCount + leftCount;
-  const absentCount  = activeMembers.length - presentTotal;
+  const absentCount  = members.length - presentTotal;
 
   const sessionOpen  = sessionStart !== null;
   const graceOpen    = graceSecsLeft !== null;
@@ -224,10 +223,9 @@ export default function SessionScreen() {
   async function startSession() {
     if (bulkBusy.current || !batch) return;
     const freshCache  = await loadCached();
-    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id && isActive(m));
+    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id); // ALL including dropout
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(freshActive.map((m) => m.id), today);
-    // Only mark students who are not already checked (idempotent re-start)
     const unmarked    = freshActive.filter((m) => !freshStates.get(m.id)?.punchedIn);
 
     if (unmarked.length === 0 && sessionOpen) {
@@ -242,20 +240,16 @@ export default function SessionScreen() {
       setSessionEnd(null);
       await refreshStates(freshCache.members);
       setPending(await pendingCount());
-      flash(
-        `${unmarked.length || freshActive.length} students checked present — grace window open`,
-        'ok',
-      );
+      flash(`${unmarked.length || freshActive.length} students checked present — grace window open`, 'ok');
     } finally {
       bulkBusy.current = false;
     }
   }
 
-  // ── End session + punch-out all present ───────────────────────────────────
   async function endSession() {
     if (bulkBusy.current || !batch) return;
     const freshCache  = await loadCached();
-    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id && isActive(m));
+    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id); // ALL including dropout
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(freshActive.map((m) => m.id), today);
     const present     = freshActive.filter(
@@ -374,25 +368,23 @@ export default function SessionScreen() {
     const histColor  = histPct == null ? '#9ca3af'
       : histPct >= 75 ? '#059669' : histPct >= 50 ? '#d97706' : '#dc2626';
 
-    // Checkbox visual state
-    const cbState: 'checked' | 'unchecked' | 'left' | 'disabled' =
-      isDropout ? 'disabled' :
-      left      ? 'left'     :
-      checked   ? 'checked'  : 'unchecked';
+    // Checkbox visual state — dropouts get a checkbox too (they can still attend)
+    const cbState: 'checked' | 'unchecked' | 'left' =
+      left    ? 'left'    :
+      checked ? 'checked' : 'unchecked';
 
     return (
       <TouchableOpacity
         style={[styles.row, !active && styles.rowInactive]}
-        onPress={() => !isDropout && !left && void toggleMember(item)}
-        activeOpacity={isDropout || left || sessionEnded ? 1 : 0.6}
-        disabled={isDropout || left || sessionEnded}
+        onPress={() => !left && void toggleMember(item)}
+        activeOpacity={left || sessionEnded ? 1 : 0.6}
+        disabled={left || sessionEnded}
       >
         {/* Checkbox */}
         <View style={[
           styles.checkbox,
           cbState === 'checked' && styles.cbChecked,
           cbState === 'left'    && styles.cbLeft,
-          cbState === 'disabled'&& styles.cbDisabled,
         ]}>
           {cbState === 'checked' && <Text style={styles.cbTick}>✓</Text>}
           {cbState === 'left'    && <Text style={styles.cbTick}>→</Text>}
@@ -458,9 +450,10 @@ export default function SessionScreen() {
   // ── Sections ───────────────────────────────────────────────────────────────
   // Order: Absent/Unmarked first (action needed) → Present → Left → Inactive
   const sections = useMemo(() => {
-    const absent   = activeMembers.filter((m) => !punchStates.get(m.id)?.punchedIn);
-    const present  = activeMembers.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.punchedOut);
-    const leftList = activeMembers.filter((m) =>  punchStates.get(m.id)?.punchedOut);
+    // ALL members regardless of status — dropouts can still be marked
+    const absent   = members.filter((m) => !punchStates.get(m.id)?.punchedIn);
+    const present  = members.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.punchedOut);
+    const leftList = members.filter((m) =>  punchStates.get(m.id)?.punchedOut);
 
     const absentLabel = !sessionOpen
       ? `Unmarked (${absent.length})`
@@ -469,12 +462,11 @@ export default function SessionScreen() {
         : `Unchecked / Absent (${absent.length})`;
 
     const s: { title: string; data: MemberDto[] }[] = [];
-    if (absent.length)              s.push({ title: absentLabel,                              data: absent });
-    if (present.length)             s.push({ title: `Present ✓ (${present.length})`,         data: present });
-    if (leftList.length)            s.push({ title: `Left (${leftList.length})`,             data: leftList });
-    if (inactiveMembers.length)     s.push({ title: `Inactive (${inactiveMembers.length})`, data: inactiveMembers });
+    if (absent.length)   s.push({ title: absentLabel,                              data: absent });
+    if (present.length)  s.push({ title: `Present ✓ (${present.length})`,         data: present });
+    if (leftList.length) s.push({ title: `Left (${leftList.length})`,             data: leftList });
     return s;
-  }, [activeMembers, inactiveMembers, punchStates, sessionOpen, sessionEnded]);
+  }, [members, punchStates, sessionOpen, sessionEnded]);
 
   // ── Banner ─────────────────────────────────────────────────────────────────
   const graceDisplay = graceSecsLeft !== null
@@ -555,7 +547,7 @@ export default function SessionScreen() {
       {/* Stats bar */}
       <View style={styles.statsBar}>
         {[
-          { label: 'Enrolled', value: activeMembers.length,  color: '#111'    },
+          { label: 'Enrolled', value: members.length,  color: '#111'    },
           { label: 'Present',  value: presentTotal,          color: '#059669' },
           { label: 'Absent',   value: absentCount,           color: '#dc2626' },
           { label: 'Left',     value: leftCount,             color: '#6b7280' },
@@ -573,7 +565,7 @@ export default function SessionScreen() {
           <TouchableOpacity
             style={[
               styles.primaryBtn,
-              presentTotal === activeMembers.length && activeMembers.length > 0 && styles.primaryBtnDone,
+              presentTotal === members.length && members.length > 0 && styles.primaryBtnDone,
             ]}
             onPress={() => void startSession()}
             disabled={busy}
