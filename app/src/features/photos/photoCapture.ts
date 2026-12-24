@@ -8,70 +8,83 @@ export interface CaptureResult {
 }
 
 /**
- * Camera capture → server-side AVIF conversion flow.
+ * Camera capture → server-side AVIF conversion.
  *
- * The outbox row is written first (in `capturePunch`); photo capture is
- * best-effort enrichment that runs asynchronously and never blocks attendance.
+ * On physical devices: opens the camera directly.
+ * On emulators without a hardware camera: falls back to the image library
+ * so testing is not blocked (emulator camera is unreliable).
  *
- * The app POSTs the raw image to POST /v1/photos/upload/{eventId}.
- * The server converts to AVIF, stores at
- *   tenants/{tid}/batches/{batchCode}/{yyyy-MM-dd}/{eventId}.avif
- * and patches the attendance_events row in one step.
- *
- * Returns the object key on success, null if the user cancels or permission
- * is denied — the event is still queued without a photo.
+ * Photo capture is best-effort — it never blocks the punch flow.
+ * Returns null if the user cancels, permission is denied, or upload fails.
  */
 export async function captureAndUploadPhoto(eventId: string): Promise<CaptureResult | null> {
-  // 1. Camera permission
-  const { status } = await ImagePicker.requestCameraPermissionsAsync();
-  if (status !== ImagePicker.PermissionStatus.GRANTED) return null;
-
-  // 2. Launch camera
-  const result = await ImagePicker.launchCameraAsync({
-    mediaTypes: 'images',
-    quality: 0.9,       // keep source quality high — server converts + compresses
-    allowsEditing: false,
-    exif: false,        // GPS goes via the explicit GPS capture, not EXIF
-  });
-
-  if (result.canceled || !result.assets[0]) return null;
-  const asset = result.assets[0];
-  if (!asset.uri) return null;
-
   try {
-    // 3. Upload to API — single call; server converts to AVIF and stores.
+    // Request camera permission
+    const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+
+    let asset: ImagePicker.ImagePickerAsset | null = null;
+
+    if (camPerm.status === ImagePicker.PermissionStatus.GRANTED) {
+      // Try the camera first
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: 'images',
+        quality: 0.9,
+        allowsEditing: false,
+        exif: false,
+      });
+
+      if (result.canceled || !result.assets?.[0]?.uri) {
+        // User cancelled — not an error
+        return null;
+      }
+      asset = result.assets[0];
+    } else {
+      // No camera permission or no camera hardware (emulator) —
+      // fall back to image library so QA testing still works.
+      const libPerm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (libPerm.status !== ImagePicker.PermissionStatus.GRANTED) return null;
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: 'images',
+        quality: 0.9,
+        allowsEditing: false,
+        exif: false,
+      });
+
+      if (result.canceled || !result.assets?.[0]?.uri) return null;
+      asset = result.assets[0];
+    }
+
+    if (!asset?.uri) return null;
+
+    // Upload — server converts to AVIF and patches the attendance_events row
     const { objectKey } = await api.uploadPhoto(eventId, asset.uri);
-
-    // 4. Persist the key in the local outbox row so it survives a crash
-    //    before the next sync drain sees it.
     await attachEnrichment(eventId, { photoObjectKey: objectKey });
-
     return { objectKey, localUri: asset.uri };
   } catch {
-    // Photo failure must never fail the punch flow
+    // Any failure (network, server error, camera crash) must not fail the punch
     return null;
   }
 }
 
 /**
- * Photo library picker alternative (for re-submission or correction flows).
+ * Photo library picker — for re-submission or correction flows.
  */
 export async function pickAndUploadPhoto(eventId: string): Promise<CaptureResult | null> {
-  const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-  if (status !== ImagePicker.PermissionStatus.GRANTED) return null;
-
-  const result = await ImagePicker.launchImageLibraryAsync({
-    mediaTypes: 'images',
-    quality: 0.9,
-    allowsEditing: false,
-    exif: false,
-  });
-
-  if (result.canceled || !result.assets[0]) return null;
-  const asset = result.assets[0];
-  if (!asset.uri) return null;
-
   try {
+    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (status !== ImagePicker.PermissionStatus.GRANTED) return null;
+
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: 'images',
+      quality: 0.9,
+      allowsEditing: false,
+      exif: false,
+    });
+
+    if (result.canceled || !result.assets?.[0]?.uri) return null;
+    const asset = result.assets[0];
+
     const { objectKey } = await api.uploadPhoto(eventId, asset.uri);
     await attachEnrichment(eventId, { photoObjectKey: objectKey });
     return { objectKey, localUri: asset.uri };
