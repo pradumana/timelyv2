@@ -114,7 +114,9 @@ export default function SessionScreen() {
   function deriveSessionEnd(states: Map<string, MemberPunchState>): string | null {
     let latest: string | null = null;
     for (const s of states.values()) {
-      if (s.punchOutTime && (!latest || s.punchOutTime > latest)) latest = s.punchOutTime;
+      // Only count genuine departures (not corrective punch_outs) as session end
+      if (s.punchedOut && s.punchOutTime && (!latest || s.punchOutTime > latest))
+        latest = s.punchOutTime;
     }
     return latest;
   }
@@ -181,10 +183,10 @@ export default function SessionScreen() {
 
   const { checkedCount, leftCount } = useMemo(() => {
     let checked = 0, left = 0;
-    for (const m of members) {  // ALL members, not just active
+    for (const m of members) {
       const s = punchStates.get(m.id);
-      if (s?.punchedIn && !s.punchedOut) checked++;
-      if (s?.punchedOut) left++;
+      if (s?.punchedIn && !s.anyPunchOut) checked++;   // present and still in
+      if (s?.punchedOut) left++;                         // genuinely left (> 60s gap)
     }
     return { checkedCount: checked, leftCount: left };
   }, [members, punchStates]);
@@ -253,7 +255,7 @@ export default function SessionScreen() {
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(freshActive.map((m) => m.id), today);
     const present     = freshActive.filter(
-      (m) => freshStates.get(m.id)?.punchedIn && !freshStates.get(m.id)?.punchedOut,
+      (m) => freshStates.get(m.id)?.punchedIn && !freshStates.get(m.id)?.anyPunchOut,
     );
 
     Alert.alert(
@@ -309,7 +311,7 @@ export default function SessionScreen() {
           const est     = Math.max(0, Math.round(((SESSION_DURATION_MIN - lateMin) / SESSION_DURATION_MIN) * 100));
           flash(`${member.firstName} checked in — ${lateMin}m late · ~${est}% attendance`, 'warn');
         }
-      } else if (!ps.punchedOut) {
+      } else if (!ps.anyPunchOut) {
         // ── UNCHECK: void or corrective punch_out ──────────────────────────
         const voided = await voidPunchIn(member.id, today);
 
@@ -362,7 +364,7 @@ export default function SessionScreen() {
     const isDropout  = item.status === 'dropout';
     const ps         = punchStates.get(item.id);
     const checked    = ps?.punchedIn  ?? false;
-    const left       = ps?.punchedOut ?? false;
+    const left       = ps?.punchedOut ?? false;  // genuinely left (> 60s gap)
     const late       = checked && ps?.punchInTime ? lateEstimate(ps.punchInTime) : null;
     const histPct    = item.attendancePercentage ?? null;
     const histColor  = histPct == null ? '#9ca3af'
@@ -452,8 +454,8 @@ export default function SessionScreen() {
   const sections = useMemo(() => {
     // ALL members regardless of status — dropouts can still be marked
     const absent   = members.filter((m) => !punchStates.get(m.id)?.punchedIn);
-    const present  = members.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.punchedOut);
-    const leftList = members.filter((m) =>  punchStates.get(m.id)?.punchedOut);
+    const present  = members.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.anyPunchOut);
+    const leftList = members.filter((m) =>  punchStates.get(m.id)?.punchedOut); // genuinely left
 
     const absentLabel = !sessionOpen
       ? `Unmarked (${absent.length})`

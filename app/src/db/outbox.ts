@@ -251,12 +251,14 @@ export async function purgeSynced(): Promise<void> {
 export interface MemberPunchState {
   memberId: string;
   punchedIn: boolean;
+  /** true only if punch_out was recorded > 60s after punch_in (genuine departure, not a correction) */
   punchedOut: boolean;
+  /** true if any punch_out exists, including corrective ones — used internally */
+  anyPunchOut: boolean;
   punchInTime: string | null;
   punchOutTime: string | null;
-  /** event_id of the punch_in if it is still queued/failed (can be voided). Null if already uploading/synced. */
   punchInEventId: string | null;
-  punchInSynced: boolean; // true = already uploaded, uncheck must send corrective punch_out
+  punchInSynced: boolean;
 }
 
 /**
@@ -293,6 +295,7 @@ export async function todayPunchStates(
       memberId: id,
       punchedIn: false,
       punchedOut: false,
+      anyPunchOut: false,
       punchInTime: null,
       punchOutTime: null,
       punchInEventId: null,
@@ -301,17 +304,23 @@ export async function todayPunchStates(
   );
 
   for (const row of rows) {
-    const state = result.get(row.member_id);
-    if (!state) continue;
-    if (row.kind === 'punch_in' && !state.punchedIn) {
-      state.punchedIn = true;
-      state.punchInTime = row.created_at;
-      state.punchInEventId = row.state === 'queued' || row.state === 'failed' ? row.event_id : null;
-      state.punchInSynced = row.state === 'synced' || row.state === 'uploading';
+    const s = result.get(row.member_id);
+    if (!s) continue;
+    if (row.kind === 'punch_in' && !s.punchedIn) {
+      s.punchedIn = true;
+      s.punchInTime = row.created_at;
+      s.punchInEventId = row.state === 'queued' || row.state === 'failed' ? row.event_id : null;
+      s.punchInSynced  = row.state === 'synced' || row.state === 'uploading';
     }
     if (row.kind === 'punch_out') {
-      state.punchedOut = true;
-      state.punchOutTime = row.created_at;
+      s.anyPunchOut   = true;
+      s.punchOutTime  = row.created_at;
+      // "Genuinely left" = punch_out came at least 60 seconds after punch_in.
+      // A corrective punch_out (absence correction) arrives within a few seconds.
+      const genuineLeave = s.punchInTime
+        ? (new Date(row.created_at).getTime() - new Date(s.punchInTime).getTime()) > 60_000
+        : false;
+      s.punchedOut = genuineLeave;
     }
   }
 

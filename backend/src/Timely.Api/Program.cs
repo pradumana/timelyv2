@@ -108,14 +108,14 @@ app.MapDeviceTokenEndpoints();
 app.MapAdminEndpoints();
 app.MapHealthChecks("/health");
 
-// Local dev bootstrap: create schema + seed a trainer/center/batch/members.
-if (app.Environment.IsDevelopment() || builder.Configuration.GetValue<bool>("Seed:Enabled"))
+// Auto-seed: always runs on startup but Seed.RunAsync is idempotent —
+// it checks for existing data before inserting anything, so this is safe
+// on every restart. Removes the need to set Seed:Enabled in production.
 {
     using var scope = app.Services.CreateScope();
-    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var db     = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
     await Seed.RunAsync(db, hasher, builder.Configuration, default);
 }
 
-// Production parity DDL lives at backend/db/schema.sql; EnsureCreated covers dev only.
 app.Run();

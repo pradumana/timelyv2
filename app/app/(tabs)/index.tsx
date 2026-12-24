@@ -72,8 +72,8 @@ export default function DashboardScreen() {
       ]);
       let presentCount = 0, leftCount = 0;
       for (const s of states.values()) {
-        if (s.punchedIn)  presentCount++;
-        if (s.punchedOut) leftCount++;
+        if (s.punchedIn && !s.anyPunchOut) presentCount++;  // checked in, not left
+        if (s.punchedOut) leftCount++;                       // genuinely left
       }
       const graceMs      = GRACE_MINUTES * 60_000;
       const elapsed      = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
