@@ -39,7 +39,6 @@ const config: ExpoConfig = {
   plugins: [
     'expo-router',
     'expo-sqlite',
-    'react-native-reanimated',
     ['expo-camera', { cameraPermission: 'Allow Timely to use the camera for attendance photos.', recordAudioAndroid: false }],
     ['expo-location', { locationWhenInUsePermission: 'Timely attaches your location to attendance punches.' }],
     ['expo-notifications', { defaultChannel: 'attendance-sync' }],

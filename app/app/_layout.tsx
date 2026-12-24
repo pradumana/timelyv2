@@ -41,10 +41,9 @@ export default function RootLayout() {
       <StatusBar style="auto" />
       <FadeInView>
         <Stack screenOptions={{ headerShown: false }} initialRouteName={session.snapshot.accessToken ? '(tabs)' : 'login'}>
-          <Stack.Screen name="index" />
           <Stack.Screen name="login" />
           <Stack.Screen name="(tabs)" />
-          <Stack.Screen name="session/[batchId]" />
+          <Stack.Screen name="session/[batchId]" options={{ presentation: 'card' }} />
         </Stack>
       </FadeInView>
     </>
