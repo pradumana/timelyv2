@@ -24,7 +24,7 @@ public static class Seed
             {
                 TenantId = tenant.Id,
                 EmployeeCode = "TRAINER01",
-                FullName = "Seeded Trainer",
+                FullName = "Ravi Kumar",
                 Role = "trainer",
                 PasswordHash = hasher.Hash(config["Seed:TrainerPassword"] ?? "Trainer#123"),
                 CreatedAt = DateTime.UtcNow,
@@ -34,37 +34,62 @@ public static class Seed
 
             var center = new Center
             {
-                TenantId = tenant.Id, Code = "CTR-01", Name = "Seeded Center",
+                TenantId = tenant.Id, Code = "CTR-01", Name = "Anudip Bangalore",
                 Latitude = 12.9716, Longitude = 77.5946, GeofenceRadiusMeters = 250,
                 UpdatedAt = DateTime.UtcNow,
             };
             db.Centers.Add(center);
             await db.SaveChangesAsync(ct);
 
-            var batch = new Batch
+            // ── 3 batches ──────────────────────────────────────────────────────
+            var batchDefs = new[]
             {
-                TenantId = tenant.Id, Code = "BT-2026A", Name = "Seeded Batch",
-                CenterId = center.Id, StartsOn = DateOnly.FromDateTime(DateTime.UtcNow), UpdatedAt = DateTime.UtcNow,
+                (Code: "BT-2026A", Name: "Web Development 2026 A", StartOffset: -60),
+                (Code: "BT-2026B", Name: "Data Analytics 2026 B",  StartOffset: -30),
+                (Code: "BT-2026C", Name: "Digital Marketing 2026 C", StartOffset: -10),
             };
-            db.Batches.Add(batch);
-            await db.SaveChangesAsync(ct);
 
-            db.Members.AddRange(Enumerable.Range(1, 5).Select(i => new Member
-            {
-                TenantId = tenant.Id,
-                Code = $"MEM-{i:000}",
-                FirstName = "Student",
-                LastName = i.ToString(),
-                BatchId = batch.Id,
-                Status = "active",
-                UpdatedAt = DateTime.UtcNow,
-            }));
-            await db.SaveChangesAsync(ct);
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
 
-            // Assign the seeded trainer to the seeded batch so the trainer
-            // JWT contains the batch ID and all scope checks pass on first run.
-            if (!await db.TrainerBatches.AnyAsync(tb => tb.TrainerId == trainer.Id && tb.BatchId == batch.Id, ct))
+            // Student first/last names for realistic dummy data
+            string[] firstNames = ["Aarav", "Priya", "Rohit", "Sneha", "Arjun",
+                                    "Deepika", "Vikram", "Anjali", "Rahul", "Meena"];
+            string[] lastNames  = ["Sharma", "Patel", "Singh", "Reddy", "Nair",
+                                    "Iyer",   "Gupta", "Verma", "Joshi", "Pillai"];
+
+            int memberSeq = 1;
+            foreach (var (Code, Name, StartOffset) in batchDefs)
             {
+                var batch = new Batch
+                {
+                    TenantId = tenant.Id,
+                    Code = Code,
+                    Name = Name,
+                    CenterId = center.Id,
+                    StartsOn = today.AddDays(StartOffset),
+                    UpdatedAt = DateTime.UtcNow,
+                };
+                db.Batches.Add(batch);
+                await db.SaveChangesAsync(ct);
+
+                // 10 members per batch
+                for (int i = 0; i < 10; i++)
+                {
+                    db.Members.Add(new Member
+                    {
+                        TenantId = tenant.Id,
+                        Code = $"STU-{memberSeq:000}",
+                        FirstName = firstNames[i],
+                        LastName = lastNames[i],
+                        BatchId = batch.Id,
+                        Status = "active",
+                        UpdatedAt = DateTime.UtcNow,
+                    });
+                    memberSeq++;
+                }
+                await db.SaveChangesAsync(ct);
+
+                // Assign trainer to every batch
                 db.TrainerBatches.Add(new TrainerBatch
                 {
                     TenantId = tenant.Id,
@@ -72,8 +97,8 @@ public static class Seed
                     BatchId = batch.Id,
                     AssignedAt = DateTime.UtcNow,
                 });
-                await db.SaveChangesAsync(ct);
             }
+            await db.SaveChangesAsync(ct);
         }
     }
 }
