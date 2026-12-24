@@ -1,13 +1,10 @@
 /**
- * Reanimated checkbox — scale-pop plus animated fill/border color.
+ * Checkbox with scale-pop animation using React Native's built-in Animated API.
  * Used by the session screen for every attendance row.
  */
 
-import { useEffect } from 'react';
-import { StyleSheet } from 'react-native';
-import Animated, {
-  interpolateColor, useAnimatedStyle, useSharedValue, withSequence, withSpring, withTiming,
-} from 'react-native-reanimated';
+import { useEffect, useRef } from 'react';
+import { Animated, StyleSheet } from 'react-native';
 import { colors } from './theme';
 
 export type CheckboxState = 'checked' | 'unchecked' | 'left';
@@ -19,50 +16,59 @@ export default function AnimatedCheckbox({
   state: CheckboxState;
   size?: number;
 }) {
-  const fill = useSharedValue(0);   // 0 = empty box, 1 = filled box
-  const pop = useSharedValue(1);    // scale pop on state change
-  const tick = useSharedValue(0);   // tick glyph scale
+  const scale    = useRef(new Animated.Value(1)).current;
+  const tickOpacity = useRef(new Animated.Value(state !== 'unchecked' ? 1 : 0)).current;
+  const tickScale   = useRef(new Animated.Value(state !== 'unchecked' ? 1 : 0)).current;
+
+  const prevState = useRef(state);
 
   useEffect(() => {
-    const filled = state !== 'unchecked' ? 1 : 0;
-    fill.value = withTiming(filled, { duration: 160 });
-    tick.value = withSpring(filled, { stiffness: 320, damping: 18 });
-    pop.value = withSequence(
-      withSpring(filled ? 1.18 : 0.9, { stiffness: 400, damping: 14 }),
-      withSpring(1, { stiffness: 400, damping: 16 }),
-    );
-  }, [state, fill, pop, tick]);
+    if (prevState.current === state) return;
+    prevState.current = state;
 
-  const animatedBox = useAnimatedStyle(() => {
-    'worklet';
-    const fillHex = state === 'left' ? colors.neutral : colors.success;
-    return {
-      backgroundColor: interpolateColor(fill.value, [0, 1], ['#ffffff', fillHex]),
-      borderColor: interpolateColor(fill.value, [0, 1], ['#d1d5db', fillHex]),
-      transform: [{ scale: pop.value }],
-    };
-  });
+    const filled = state !== 'unchecked';
 
-  const animatedTick = useAnimatedStyle(() => ({
-    transform: [{ scale: tick.value }],
-    opacity: tick.value,
-  }));
+    // Pop scale
+    Animated.sequence([
+      Animated.spring(scale, { toValue: filled ? 1.18 : 0.9, useNativeDriver: true, speed: 40, bounciness: 8 }),
+      Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 6 }),
+    ]).start();
+
+    // Tick appear/disappear
+    Animated.parallel([
+      Animated.spring(tickScale,   { toValue: filled ? 1 : 0, useNativeDriver: true, speed: 30, bounciness: 4 }),
+      Animated.timing(tickOpacity, { toValue: filled ? 1 : 0, duration: 160, useNativeDriver: true }),
+    ]).start();
+  }, [state, scale, tickOpacity, tickScale]);
+
+  const fillHex   = state === 'left' ? colors.neutral : colors.success;
+  const filled    = state !== 'unchecked';
+  const bgColor   = filled ? fillHex : '#ffffff';
+  const borderColor = filled ? fillHex : '#d1d5db';
+  const tickChar  = state === 'left' ? '→' : '✓';
 
   return (
-    <Animated.View style={[styles.box, { width: size, height: size, borderRadius: size * 0.24 }, animatedBox]}>
-      <Animated.Text style={[styles.tick, animatedTick]}>
-        {state === 'left' ? '→' : '✓'}
+    <Animated.View
+      style={[
+        styles.box,
+        { width: size, height: size, borderRadius: size * 0.24, backgroundColor: bgColor, borderColor },
+        { transform: [{ scale }] },
+      ]}
+    >
+      <Animated.Text
+        style={[styles.tick, { opacity: tickOpacity, transform: [{ scale: tickScale }] }]}
+      >
+        {tickChar}
       </Animated.Text>
     </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
-  box:  {
+  box: {
     borderWidth: 2,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#ffffff',
   },
   tick: { color: '#ffffff', fontWeight: '900', fontSize: 14, lineHeight: 16 },
 });

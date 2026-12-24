@@ -3,14 +3,11 @@
  * Auth flow (api.login → session.apply → router.replace) is unchanged.
  */
 
-import { memo, useCallback, useState } from 'react';
+import { memo, useCallback, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, Alert, Animated, KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import Animated, {
-  interpolateColor, useAnimatedStyle, useSharedValue, withSpring, withTiming,
-} from 'react-native-reanimated';
 import { api } from '../src/api/client';
 import { session } from '../src/auth/session';
 import { colors, radius, shadow, spacing, weight } from '../src/components/theme';
@@ -28,23 +25,28 @@ const Field = memo(function Field({
   editable?: boolean;
   placeholder: string;
 }) {
-  const focus = useSharedValue(0);
-  const onFocus = useCallback(() => { focus.value = withTiming(1, { duration: 150 }); }, []);
-  const onBlur  = useCallback(() => { focus.value = withTiming(0, { duration: 150 }); }, []);
+  const focused = useRef(new Animated.Value(0)).current;
 
-  const frameStyle = useAnimatedStyle(() => {
-    'worklet';
-    return {
-      borderColor: interpolateColor(focus.value, [0, 1], [colors.border, colors.primary]),
-      backgroundColor: interpolateColor(focus.value, [0, 1], ['#ffffff', '#f8fbff']),
-      transform: [{ scale: 1 + focus.value * 0.01 }],
-    };
+  const onFocus = useCallback(() => {
+    Animated.timing(focused, { toValue: 1, duration: 150, useNativeDriver: false }).start();
+  }, [focused]);
+  const onBlur = useCallback(() => {
+    Animated.timing(focused, { toValue: 0, duration: 150, useNativeDriver: false }).start();
+  }, [focused]);
+
+  const borderColor = focused.interpolate({
+    inputRange: [0, 1],
+    outputRange: [colors.border, colors.primary],
+  });
+  const backgroundColor = focused.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['#ffffff', '#f8fbff'],
   });
 
   return (
     <View style={styles.fieldWrap}>
       <Text style={styles.fieldLabel}>{label}</Text>
-      <Animated.View style={[styles.fieldFrame, frameStyle]}>
+      <Animated.View style={[styles.fieldFrame, { borderColor, backgroundColor }]}>
         <TextInput
           style={styles.input}
           placeholder={placeholder}
@@ -68,8 +70,7 @@ export default function LoginScreen() {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const btnScale = useSharedValue(1);
-  const btnStyle = useAnimatedStyle(() => ({ transform: [{ scale: btnScale.value }] }));
+  const btnScale = useRef(new Animated.Value(1)).current;
 
   async function submit() {
     if (!code.trim() || !password) return;
@@ -80,9 +81,10 @@ export default function LoginScreen() {
       router.replace('/(tabs)');
     } catch (e) {
       const message = e instanceof Error ? e.message : 'login failed';
-      btnScale.value = withSpring(0.97, { stiffness: 400, damping: 12 }, () => {
-        btnScale.value = withSpring(1, { stiffness: 300, damping: 16 });
-      });
+      Animated.sequence([
+        Animated.spring(btnScale, { toValue: 0.97, useNativeDriver: true, speed: 40, bounciness: 8 }),
+        Animated.spring(btnScale, { toValue: 1,    useNativeDriver: true, speed: 30, bounciness: 6 }),
+      ]).start();
       Alert.alert('Login failed', message);
     } finally {
       setBusy(false);
@@ -120,7 +122,7 @@ export default function LoginScreen() {
         />
 
         <AnimatedPressable style={styles.button} onPress={submit} disabled={busy} scaleTo={0.97}>
-          <Animated.View style={[styles.buttonInner, btnStyle]}>
+          <Animated.View style={[styles.buttonInner, { transform: [{ scale: btnScale }] }]}>
             {busy
               ? <>
                 <ActivityIndicator color="#ffffff" style={{ marginRight: 8 }} />
@@ -148,7 +150,7 @@ const styles = StyleSheet.create({
 
   fieldWrap:  { gap: 6 },
   fieldLabel: { fontSize: 11, fontWeight: weight.label, color: colors.textMuted, letterSpacing: 0.6 },
-  fieldFrame: { borderWidth: 1.5, borderRadius: radius.field, backgroundColor: '#ffffff', paddingHorizontal: spacing.h - 4 },
+  fieldFrame: { borderWidth: 1.5, borderRadius: radius.field, paddingHorizontal: spacing.h - 4 },
   input:      { paddingVertical: 14, fontSize: 16, color: colors.text, fontWeight: weight.body },
 
   button:     { backgroundColor: colors.primary, borderRadius: radius.button, marginTop: spacing.v, ...shadow.card },

@@ -1,14 +1,10 @@
 /**
- * Loosely typed FlashList alias.
- *
- * FlashList v2 removed `estimatedItemSize` from its prop typings (items are
- * auto-measured now) but still accepts legacy prop names like
- * `stickyHeaderIndices` at runtime. Screens keep passing them — harmless for
- * v2, forward-compatible if the prop returns — so this alias only relaxes
- * prop typing, not behavior.
+ * FlashListX — re-exports React Native's FlatList so callers that previously
+ * imported FlashListX continue to compile without changes to their import line.
+ * The `estimatedItemSize` prop is intentionally ignored (not a FlatList prop).
  */
 
 import type { ComponentType } from 'react';
-import { FlashList } from '@shopify/flash-list';
+import { FlatList } from 'react-native';
 
-export const FlashListX = FlashList as unknown as ComponentType<Record<string, unknown>>;
+export const FlashListX = FlatList as unknown as ComponentType<Record<string, unknown>>;

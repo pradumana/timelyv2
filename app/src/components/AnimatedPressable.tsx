@@ -1,13 +1,10 @@
 /**
- * TouchableOpacity with a subtle press-down scale (0.98) animated by Reanimated.
- * Drop-in replacement for card / button roots across the app.
+ * TouchableOpacity with a subtle press-down scale animated by React Native's
+ * built-in Animated API. Drop-in replacement for card / button roots.
  */
 
-import { useCallback, type ReactNode } from 'react';
-import { StyleSheet, TouchableOpacity, type TouchableOpacityProps } from 'react-native';
-import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
-
-const AnimatedTouchable = Animated.createAnimatedComponent(TouchableOpacity);
+import { useCallback, useRef, type ReactNode } from 'react';
+import { Animated, StyleSheet, TouchableOpacity, type TouchableOpacityProps } from 'react-native';
 
 export default function AnimatedPressable({
   children,
@@ -15,28 +12,28 @@ export default function AnimatedPressable({
   style,
   ...rest
 }: TouchableOpacityProps & { children?: ReactNode; scaleTo?: number }) {
-  const scale = useSharedValue(1);
+  const scale = useRef(new Animated.Value(1)).current;
 
   const pressIn = useCallback(() => {
-    scale.value = withTiming(scaleTo, { duration: 90 });
+    Animated.spring(scale, { toValue: scaleTo, useNativeDriver: true, speed: 50, bounciness: 0 }).start();
   }, [scale, scaleTo]);
+
   const pressOut = useCallback(() => {
-    scale.value = withSpring(1, { stiffness: 380, damping: 22 });
+    Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 4 }).start();
   }, [scale]);
 
-  const animated = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }],
-  }));
-
   return (
-    <AnimatedTouchable
+    <TouchableOpacity
       {...rest}
       onPressIn={pressIn}
       onPressOut={pressOut}
-      style={[styles.reset, animated, style]}
+      activeOpacity={1}
+      style={styles.reset}
     >
-      {children}
-    </AnimatedTouchable>
+      <Animated.View style={[{ transform: [{ scale }] }, style]}>
+        {children}
+      </Animated.View>
+    </TouchableOpacity>
   );
 }
 

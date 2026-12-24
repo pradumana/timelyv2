@@ -1,13 +1,20 @@
-import { useEffect } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef } from 'react';
+import { Animated, StyleSheet, Text, View } from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import Animated, { FadeIn } from 'react-native-reanimated';
 import { session } from '../src/auth/session';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
 import { useSession } from '../src/auth/useSession';
 import { colors, spacing, weight } from '../src/components/theme';
 import SkeletonLoader from '../src/components/SkeletonLoader';
+
+function FadeInView({ children }: { children: React.ReactNode }) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(opacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
+  }, [opacity]);
+  return <Animated.View style={[{ flex: 1 }, { opacity }]}>{children}</Animated.View>;
+}
 
 export default function RootLayout() {
   const { ready } = useSession();
@@ -32,14 +39,14 @@ export default function RootLayout() {
   return (
     <>
       <StatusBar style="auto" />
-      <Animated.View entering={FadeIn.duration(180)} style={{ flex: 1 }}>
+      <FadeInView>
         <Stack screenOptions={{ headerShown: false }} initialRouteName={session.snapshot.accessToken ? '(tabs)' : 'login'}>
           <Stack.Screen name="index" />
           <Stack.Screen name="login" />
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="session/[batchId]" />
         </Stack>
-      </Animated.View>
+      </FadeInView>
     </>
   );
 }

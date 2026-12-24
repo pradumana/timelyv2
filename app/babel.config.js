@@ -1,4 +1,7 @@
 module.exports = function babel(api) {
   api.cache(true);
-  return { presets: [['babel-preset-expo', { jsxRuntime: 'automatic' }]] };
+  return {
+    presets: [['babel-preset-expo', { jsxRuntime: 'automatic' }]],
+    plugins: [],
+  };
 };

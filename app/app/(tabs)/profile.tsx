@@ -4,9 +4,8 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Animated, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import Animated, { FadeIn } from 'react-native-reanimated';
 import { session } from '../../src/auth/session';
 import { api } from '../../src/api/client';
 import { pendingCount } from '../../src/db/outbox';
@@ -16,6 +15,14 @@ import { useSession } from '../../src/auth/useSession';
 import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
 import Toast from '../../src/components/Toast';
+
+function FadeInView({ children }: { children: React.ReactNode }) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(opacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
+  }, [opacity]);
+  return <Animated.View style={[styles.root, { opacity }]}>{children}</Animated.View>;
+}
 
 export default function ProfileScreen() {
   const router  = useRouter();
@@ -94,7 +101,7 @@ export default function ProfileScreen() {
   }
 
   return (
-    <Animated.View entering={FadeIn.duration(180)} style={styles.root}>
+    <FadeInView>
 
       {/* Avatar + name */}
       <View style={styles.avatarBlock}>
@@ -168,7 +175,7 @@ export default function ProfileScreen() {
         <Text style={styles.logoutTxt}>Log out</Text>
       </AnimatedPressable>
 
-    </Animated.View>
+    </FadeInView>
   );
 }
 

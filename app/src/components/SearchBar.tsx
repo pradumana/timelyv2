@@ -1,11 +1,10 @@
 /**
  * Controlled search bar with animated focus ring and a clear button.
- * Built for the 10k-member roster: typing filters the FlashList instantly.
+ * Uses React Native's built-in Animated API.
  */
 
-import { useCallback } from 'react';
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
-import Animated, { interpolateColor, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import { useCallback, useRef } from 'react';
+import { Animated, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { colors, radius, spacing } from './theme';
 
 export default function SearchBar({
@@ -17,22 +16,28 @@ export default function SearchBar({
   onChange: (text: string) => void;
   placeholder?: string;
 }) {
-  const focus = useSharedValue(0);
-
-  const onFocus = useCallback(() => { focus.value = withTiming(1, { duration: 140 }); }, [focus]);
-  const onBlur  = useCallback(() => { focus.value = withTiming(0, { duration: 140 }); }, [focus]);
+  const focused = useRef(new Animated.Value(0)).current;
   const clear   = useCallback(() => onChange(''), [onChange]);
 
-  const frameStyle = useAnimatedStyle(() => {
-    'worklet';
-    return {
-      borderColor: interpolateColor(focus.value, [0, 1], [colors.border, colors.primary]),
-      backgroundColor: interpolateColor(focus.value, [0, 1], ['#ffffff', colors.primarySoft]),
-    };
+  const onFocus = useCallback(() => {
+    Animated.timing(focused, { toValue: 1, duration: 140, useNativeDriver: false }).start();
+  }, [focused]);
+  const onBlur = useCallback(() => {
+    Animated.timing(focused, { toValue: 0, duration: 140, useNativeDriver: false }).start();
+  }, [focused]);
+
+  const borderColor = focused.interpolate({
+    inputRange:  [0, 1],
+    outputRange: [colors.border, colors.primary],
+  });
+
+  const backgroundColor = focused.interpolate({
+    inputRange:  [0, 1],
+    outputRange: ['#ffffff', colors.primarySoft],
   });
 
   return (
-    <Animated.View style={[styles.frame, frameStyle]}>
+    <Animated.View style={[styles.frame, { borderColor, backgroundColor }]}>
       <Text style={styles.glass}>⌕</Text>
       <TextInput
         style={styles.input}
@@ -66,7 +71,6 @@ const styles = StyleSheet.create({
     borderRadius: radius.field,
     paddingHorizontal: 12,
     paddingVertical: 2,
-    backgroundColor: '#ffffff',
   },
   glass:    { fontSize: 16, color: colors.textMuted, fontWeight: '700' },
   input:    { flex: 1, fontSize: 15, color: colors.text, paddingVertical: 10, paddingHorizontal: spacing.h / 2 },

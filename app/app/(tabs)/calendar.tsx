@@ -3,25 +3,14 @@
  *
  * Two tabs:
  *   TODAY  — built entirely from the local SQLite outbox. Works offline,
- *             reflects every mark made this session instantly. Shows each
- *             student's status, check-in time, check-out time, late badge.
- *   HISTORY — 30-day attendance from the server, grouped by date with sticky
- *             date headers. Falls back to a friendly message when offline.
- *
- * Data sources (unchanged):
- *   • Today: todayPunchStates() + loadCached() — zero network calls.
- *   • History: GET /v1/attendance/days — requires auth + connectivity.
- *
- * Rendering: both tabs use FlashList with memoized rows so a 10k-member roster
- * scrolls at 60fps.
+ *             reflects every mark made this session instantly.
+ *   HISTORY — 30-day attendance from the server, grouped by date.
  */
 
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  RefreshControl, StyleSheet, Text, TouchableOpacity, View,
+  Animated, FlatList, RefreshControl, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
-import Animated, { FadeIn } from 'react-native-reanimated';
-import { FlashListX as FlashList } from '../../src/components/FlashListX';
 import { useSession } from '../../src/auth/useSession';
 import { loadCached } from '../../src/sync/reference';
 import { todayPunchStates } from '../../src/db/outbox';
@@ -181,6 +170,16 @@ const HistRowItem = memo(function HistRowItem({ item }: { item: Extract<HistItem
   );
 });
 
+// ─── Fade-in wrapper ──────────────────────────────────────────────────────────
+function FadeInView({ children, tabKey }: { children: React.ReactNode; tabKey: string }) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    opacity.setValue(0);
+    Animated.timing(opacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
+  }, [tabKey, opacity]);
+  return <Animated.View style={[{ flex: 1 }, { opacity }]}>{children}</Animated.View>;
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 export default function CalendarScreen() {
   const { state } = useSession();
@@ -237,7 +236,6 @@ export default function CalendarScreen() {
         return { member: m, status, punchInTime: inTime, punchOutTime: ps?.punchOutTime ?? null, lateMin };
       });
 
-      // Sort: present first, then left, then absent
       rows.sort((a, b) => {
         const order = { present: 0, left: 1, absent: 2 };
         return order[a.status] - order[b.status];
@@ -281,11 +279,11 @@ export default function CalendarScreen() {
   const { presentN, leftN, absentN } = useMemo(() => ({
     presentN: todayRows.filter((r) => r.status === 'present').length,
     leftN:    todayRows.filter((r) => r.status === 'left').length,
-    absentN: todayRows.filter((r) => r.status === 'absent').length,
+    absentN:  todayRows.filter((r) => r.status === 'absent').length,
   }), [todayRows]);
 
-  // ── History grouped by date (memoized; drives the FlashList) ───────────────
-  const { histItems, stickyHeaderIndices } = useMemo(() => {
+  // ── History grouped by date ───────────────────────────────────────────────
+  const histItems = useMemo(() => {
     const rowsByDay = new Map<string, DayRow[]>();
     for (const r of histRows) {
       const list = rowsByDay.get(r.day) ?? [];
@@ -295,9 +293,7 @@ export default function CalendarScreen() {
     const days = [...rowsByDay.keys()].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
 
     const items: HistItem[] = [];
-    const sticky: number[] = [];
     for (const day of days) {
-      sticky.push(items.length);
       const dayRows = rowsByDay.get(day) ?? [];
       items.push({ kind: 'header', key: `h-${day}`, label: dayHeaderLabel(day), count: dayRows.length });
       for (const r of dayRows) {
@@ -318,7 +314,7 @@ export default function CalendarScreen() {
         });
       }
     }
-    return { histItems: items, stickyHeaderIndices: sticky };
+    return items;
   }, [histRows, memberMap]);
 
   const renderHistItem = useCallback(({ item }: { item: HistItem }) =>
@@ -353,7 +349,7 @@ export default function CalendarScreen() {
 
       {/* ── TODAY tab ── */}
       {tab === 'today' && (
-        <Animated.View key="today" entering={FadeIn.duration(180)} style={{ flex: 1 }}>
+        <FadeInView tabKey="today">
           {/* Batch + session info */}
           <View style={styles.sessionBar}>
             <View style={{ flex: 1 }}>
@@ -390,22 +386,21 @@ export default function CalendarScreen() {
             : todayRows.length === 0
               ? <Text style={styles.empty}>No attendance marked today yet.</Text>
               : (
-                <FlashList
+                <FlatList
                   data={todayRows}
                   renderItem={renderTodayItem}
                   keyExtractor={todayKeyExtractor}
-                  estimatedItemSize={72}
                   refreshControl={<RefreshControl refreshing={todayBusy} onRefresh={loadToday} tintColor={colors.primary} />}
                   contentContainerStyle={{ paddingBottom: 24 }}
                 />
               )
           }
-        </Animated.View>
+        </FadeInView>
       )}
 
       {/* ── HISTORY tab ── */}
       {tab === 'history' && (
-        <Animated.View key="history" entering={FadeIn.duration(180)} style={{ flex: 1 }}>
+        <FadeInView tabKey="history">
           {histBusy && histItems.length === 0
             ? <SkeletonLoader rows={6} />
             : histError
@@ -420,18 +415,16 @@ export default function CalendarScreen() {
               : histItems.length === 0
                 ? <Text style={styles.empty}>No history yet — attendance syncs here after session.</Text>
                 : (
-                  <FlashList
+                  <FlatList
                     data={histItems}
                     renderItem={renderHistItem}
                     keyExtractor={histKeyExtractor}
-                    estimatedItemSize={64}
-                    stickyHeaderIndices={stickyHeaderIndices}
                     refreshControl={<RefreshControl refreshing={histBusy} onRefresh={loadHistory} tintColor={colors.primary} />}
                     contentContainerStyle={{ paddingBottom: 24 }}
                   />
                 )
           }
-        </Animated.View>
+        </FadeInView>
       )}
     </View>
   );

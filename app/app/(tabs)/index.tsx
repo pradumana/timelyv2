@@ -2,20 +2,16 @@
  * Dashboard — today's sessions.
  *
  * Visual layer only: data flow (cached reference → local outbox punch states)
- * is unchanged. Lists render through FlashList; every row is memoized so a
+ * is unchanged. Lists render through FlatList; every row is memoized so a
  * 10k-member tenant only re-renders the cards whose numbers changed.
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, RefreshControl, StyleSheet, Text, View,
+  ActivityIndicator, Animated, FlatList, RefreshControl, StyleSheet, Text, View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
-import { FlashListX as FlashList } from '../../src/components/FlashListX';
-import Animated, {
-  Easing, FadeIn, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withTiming,
-} from 'react-native-reanimated';
 import type { BatchDto } from '../../src/api/types';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import { pendingCount, todayPunchStates, getSessionStart } from '../../src/db/outbox';
@@ -30,7 +26,7 @@ import Toast from '../../src/components/Toast';
 
 interface BatchCard {
   batch: BatchDto;
-  totalEnrolled: number; // ALL members (active + inactive + dropout)
+  totalEnrolled: number;
   presentCount: number;
   leftCount: number;
   sessionStart: string | null;
@@ -40,22 +36,26 @@ interface BatchCard {
 
 // ── Animated pieces ───────────────────────────────────────────────────────────
 
-/** Attendance progress bar — fills with a spring-driven scaleX sweep. */
+/** Attendance progress bar — fills with an Animated.timing sweep. */
 function ProgressBar({ pct, color }: { pct: number; color: string }) {
-  const progress = useSharedValue(0);
+  const progress = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    progress.value = withTiming(Math.max(pct, 0.02) / 100, { duration: 450, easing: Easing.out(Easing.quad) });
+    Animated.timing(progress, {
+      toValue: Math.max(pct, 2) / 100,
+      duration: 450,
+      useNativeDriver: true,
+    }).start();
   }, [pct, progress]);
-
-  const fillStyle = useAnimatedStyle(() => ({
-    transform: [{ scaleX: progress.value }],
-  }));
 
   return (
     <View style={styles.progressTrack}>
       <Animated.View
-        style={[styles.progressFill, { backgroundColor: color }, fillStyle]}
+        style={[
+          styles.progressFill,
+          { backgroundColor: color },
+          { transform: [{ scaleX: progress }] },
+        ]}
       />
     </View>
   );
@@ -63,23 +63,19 @@ function ProgressBar({ pct, color }: { pct: number; color: string }) {
 
 /** Pulsing green grace pill — heartbeat while the grace window is open. */
 function GracePill({ label }: { label: string }) {
-  const pulse = useSharedValue(1);
+  const scale = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    pulse.value = withRepeat(
-      withSequence(
-        withTiming(1.07, { duration: 550, easing: Easing.inOut(Easing.quad) }),
-        withTiming(1,    { duration: 550, easing: Easing.inOut(Easing.quad) }),
-      ),
-      -1,
-      false,
-    );
-  }, [pulse]);
-
-  const pulseStyle = useAnimatedStyle(() => ({ transform: [{ scale: pulse.value }] }));
+    Animated.loop(
+      Animated.sequence([
+        Animated.timing(scale, { toValue: 1.07, duration: 550, useNativeDriver: true }),
+        Animated.timing(scale, { toValue: 1,    duration: 550, useNativeDriver: true }),
+      ])
+    ).start();
+  }, [scale]);
 
   return (
-    <Animated.View style={[styles.gracePill, pulseStyle]}>
+    <Animated.View style={[styles.gracePill, { transform: [{ scale }] }]}>
       <View style={styles.graceDot} />
       <Text style={styles.gracePillTxt}>{label}</Text>
     </Animated.View>
@@ -110,7 +106,7 @@ const BatchCardRow = memo(function BatchCardRow({
       onPress={() => onPress(card.batch.id)}
       activeOpacity={0.9}
     >
-      {/* Solid-color header band — reads like a gradient accent on the card */}
+      {/* Solid-color header band */}
       <View style={styles.cardAccentRow}>
         <View style={[styles.cardAccent, { backgroundColor: colors.primary }]} />
         <View style={[styles.cardAccent, { backgroundColor: pctClr }]} />
@@ -170,6 +166,12 @@ export default function DashboardScreen() {
   const [nowMs,   setNowMs]   = useState(Date.now());
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Header fade-in
+  const headerOpacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(headerOpacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
+  }, [headerOpacity]);
+
   useEffect(() => { const id = setInterval(() => setNowMs(Date.now()), 1_000); return () => clearInterval(id); }, []);
   useEffect(() => {
     const unsub = NetInfo.addEventListener((s) =>
@@ -197,7 +199,6 @@ export default function DashboardScreen() {
 
     const result: BatchCard[] = [];
     for (const batch of visible) {
-      // Count ALL members (including dropout/transferred) — they can be marked
       const allMembers = cached.members.filter((m) => m.batchId === batch.id);
       const memberIds  = allMembers.map((m) => m.id);
       const [states, sessionStart] = await Promise.all([
@@ -206,8 +207,8 @@ export default function DashboardScreen() {
       ]);
       let presentCount = 0, leftCount = 0;
       for (const s of states.values()) {
-        if (s.punchedIn && !s.anyPunchOut) presentCount++;  // checked in, not left
-        if (s.punchedOut) leftCount++;                       // genuinely left
+        if (s.punchedIn && !s.anyPunchOut) presentCount++;
+        if (s.punchedOut) leftCount++;
       }
       const graceMs      = GRACE_MINUTES * 60_000;
       const elapsed      = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
@@ -245,7 +246,7 @@ export default function DashboardScreen() {
     try {
       const r = await drainOutbox();
       setPending(await pendingCount());
-      await buildCards(); // refresh present counts
+      await buildCards();
       flash(
         r.uploaded > 0
           ? `Synced ${r.uploaded} event${r.uploaded !== 1 ? 's' : ''}`
@@ -276,7 +277,7 @@ export default function DashboardScreen() {
   }).format(new Date()), []);
 
   const header = (
-    <Animated.View entering={FadeIn.duration(180)} style={{ backgroundColor: colors.bg }}>
+    <Animated.View style={[{ backgroundColor: colors.bg }, { opacity: headerOpacity }]}>
       {/* Status bar */}
       <View style={styles.statusRow}>
         {!online && <View style={styles.offlineDot} />}
@@ -318,11 +319,10 @@ export default function DashboardScreen() {
 
   return (
     <View style={styles.root}>
-      <FlashList
+      <FlatList
         data={liveCards}
         renderItem={renderCard}
         keyExtractor={(item: BatchCard) => item.batch.id}
-        estimatedItemSize={176}
         ListHeaderComponent={header}
         ListEmptyComponent={
           busy

@@ -1,40 +1,28 @@
 /**
  * Animated shimmer skeleton — replaces blocking ActivityIndicators while
  * reference data / punch states load from SQLite.
+ * Uses React Native's built-in Animated API.
  */
 
-import { useEffect } from 'react';
-import { StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
-import Animated, {
-  Easing, interpolate, useAnimatedStyle, useSharedValue, withRepeat, withTiming,
-} from 'react-native-reanimated';
+import { useEffect, useRef } from 'react';
+import { Animated, StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
 import { colors, radius, spacing } from './theme';
-
-const AnimatedView = Animated.View;
 
 /** One shimmering placeholder block. Give it width/height via `style`. */
 export function SkeletonBlock({ style }: { style: StyleProp<ViewStyle> }) {
-  const shimmer = useSharedValue(0);
+  const opacity = useRef(new Animated.Value(0.3)).current;
 
   useEffect(() => {
-    shimmer.value = withRepeat(
-      withTiming(1, { duration: 1_150, easing: Easing.inOut(Easing.quad) }),
-      -1,
-      false,
-    );
-  }, [shimmer]);
-
-  const bandStyle = useAnimatedStyle(() => {
-    'worklet';
-    // Sweeps a highlight band across the block, left → right, forever.
-    const translate = interpolate(shimmer.value, [0, 1], [-110, 260]);
-    return { transform: [{ translateX: `${translate}%` }] };
-  });
+    Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, { toValue: 1,   duration: 800, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0.3, duration: 800, useNativeDriver: true }),
+      ])
+    ).start();
+  }, [opacity]);
 
   return (
-    <View style={[styles.block, style]}>
-      <AnimatedView style={[styles.band, bandStyle]} />
-    </View>
+    <Animated.View style={[styles.block, { opacity }, style]} />
   );
 }
 
@@ -84,12 +72,5 @@ const styles = StyleSheet.create({
     backgroundColor: colors.neutralSoft,
     borderRadius: 6,
     overflow: 'hidden',
-  },
-  band: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: '40%',
-    backgroundColor: 'rgba(255,255,255,0.65)',
   },
 });

@@ -9,30 +9,15 @@
  *   3. Trainer can re-check a student who arrives late → new punch_in with late reason.
  *   4. "End Session" → punch_out for all currently-checked students.
  *
- * Grace / late rules (unchanged):
- *   • Within 15 min of session start → check = on_time (full attendance).
- *   • After grace closes → check = late_Xmin, attendance docked proportionally.
- *   • Before session starts → checking an individual starts the session for them (early).
- *
- * Edge cases (unchanged): void-before-sync, corrective punch_out after sync,
- * dropout/transferred/completed badges, session lock, offline outbox ops,
- * double-tap guard, bulk re-mark.
- *
- * Rendering: FlashList (estimatedItemSize 72) with precomputed row data and
- * memoized rows, so a 10,000-member roster scrolls smoothly and only rows whose
- * punch state changed re-render. Sticky section headers + live search filter.
+ * Uses React Native's built-in Animated API and FlatList.
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, RefreshControl, StyleSheet, Text, View,
+  ActivityIndicator, Alert, Animated, FlatList, RefreshControl, StyleSheet, Text, View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
-import { FlashListX as FlashList } from '../../src/components/FlashListX';
-import Animated, {
-  Easing, FadeIn, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withTiming,
-} from 'react-native-reanimated';
 import type { BatchDto, MemberDto } from '../../src/api/types';
 import {
   captureBulkPunchIn, captureBulkPunchOut, capturePunch, GRACE_MINUTES,
@@ -79,9 +64,9 @@ function fmtTime(iso: string | null): string {
   }).format(new Date(iso));
 }
 
-const SESSION_DURATION_MIN = 420; // 7-hour session for late-attendance estimate
+const SESSION_DURATION_MIN = 420;
 
-// ─── List row model (precomputed primitives → cheap memo compares) ────────────
+// ─── List row model ───────────────────────────────────────────────────────────
 type SessionRow =
   | { kind: 'header'; key: string; title: string }
   | {
@@ -97,19 +82,22 @@ type SessionRow =
 
 /** Heartbeat dot used in the live grace banner. */
 function PulseDot({ color }: { color: string }) {
-  const pulse = useSharedValue(1);
+  const scale = useRef(new Animated.Value(1)).current;
+
   useEffect(() => {
-    pulse.value = withRepeat(
-      withSequence(
-        withTiming(1.35, { duration: 500, easing: Easing.inOut(Easing.quad) }),
-        withTiming(1,    { duration: 500, easing: Easing.inOut(Easing.quad) }),
-      ),
-      -1,
-      false,
-    );
-  }, [pulse]);
-  const style = useAnimatedStyle(() => ({ transform: [{ scale: pulse.value }] }));
-  return <Animated.View style={[styles.pulseDot, { backgroundColor: color }, style]} />;
+    Animated.loop(
+      Animated.sequence([
+        Animated.timing(scale, { toValue: 1.35, duration: 500, useNativeDriver: true }),
+        Animated.timing(scale, { toValue: 1,    duration: 500, useNativeDriver: true }),
+      ])
+    ).start();
+  }, [scale]);
+
+  return (
+    <Animated.View
+      style={[styles.pulseDot, { backgroundColor: color, transform: [{ scale }] }]}
+    />
+  );
 }
 
 // ─── Memoized rows ────────────────────────────────────────────────────────────
@@ -182,7 +170,6 @@ const MemberRow = memo(function MemberRow({
           )}
         </View>
 
-        {/* Punch times */}
         {item.timeLabel && <Text style={styles.timeNote}>{item.timeLabel}</Text>}
       </View>
 
@@ -218,6 +205,12 @@ export default function SessionScreen() {
   const inFlight        = useRef<Set<string>>(new Set());
   const noticeTimer     = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Banner fade-in
+  const bannerOpacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(bannerOpacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
+  }, [bannerOpacity]);
+
   // ── Network ────────────────────────────────────────────────────────────────
   useEffect(() => {
     const unsub = NetInfo.addEventListener((s) =>
@@ -236,7 +229,6 @@ export default function SessionScreen() {
   function deriveSessionEnd(states: Map<string, MemberPunchState>): string | null {
     let latest: string | null = null;
     for (const s of states.values()) {
-      // Only count genuine departures (not corrective punch_outs) as session end
       if (s.punchedOut && s.punchOutTime && (!latest || s.punchOutTime > latest))
         latest = s.punchOutTime;
     }
@@ -285,7 +277,7 @@ export default function SessionScreen() {
 
   useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Grace countdown — stops once session ended ─────────────────────────────
+  // ── Grace countdown ────────────────────────────────────────────────────────
   useEffect(() => {
     if (!sessionStart || sessionEnd) { setGraceSecsLeft(null); return; }
     function tick() {
@@ -304,8 +296,8 @@ export default function SessionScreen() {
     let checked = 0, left = 0;
     for (const m of members) {
       const s = punchStates.get(m.id);
-      if (s?.punchedIn && !s.anyPunchOut) checked++;   // present and still in
-      if (s?.punchedOut) left++;                         // genuinely left (> 60s gap)
+      if (s?.punchedIn && !s.anyPunchOut) checked++;
+      if (s?.punchedOut) left++;
     }
     return { checkedCount: checked, leftCount: left };
   }, [members, punchStates]);
@@ -316,7 +308,7 @@ export default function SessionScreen() {
   const sessionOpen  = sessionStart !== null;
   const graceOpen    = graceSecsLeft !== null;
   const graceClosed  = sessionOpen && !graceOpen;
-  const sessionEnded  = sessionEnd !== null;
+  const sessionEnded = sessionEnd !== null;
 
   // ── Late attendance estimate ───────────────────────────────────────────────
   function lateEstimate(punchInIso: string): { lateMin: number; pct: number } | null {
@@ -349,11 +341,11 @@ export default function SessionScreen() {
     }
   }
 
-  // ── Start session + check all ──────────────────────────────────────────────
+  // ── Start session ──────────────────────────────────────────────────────────
   async function startSession() {
     if (bulkBusy.current || !batch) return;
     const freshCache  = await loadCached();
-    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id); // ALL including dropout
+    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id);
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(freshActive.map((m) => m.id), today);
     const unmarked    = freshActive.filter((m) => !freshStates.get(m.id)?.punchedIn);
@@ -379,7 +371,7 @@ export default function SessionScreen() {
   async function endSession() {
     if (bulkBusy.current || !batch) return;
     const freshCache  = await loadCached();
-    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id); // ALL including dropout
+    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id);
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(freshActive.map((m) => m.id), today);
     const present     = freshActive.filter(
@@ -423,16 +415,11 @@ export default function SessionScreen() {
 
     try {
       if (!ps?.punchedIn) {
-        // ── CHECK: punch_in ────────────────────────────────────────────────
         const outcome = await capturePunch({ kind: 'punch_in', member, batch });
         setPending(outcome.pendingAfter);
-
-        // Best-effort photo
         void captureAndUploadPhoto(outcome.eventId).catch(() => null);
-
         const freshCache = await loadCached();
         await refreshStates(freshCache.members);
-
         if (graceClosed && sessionStart) {
           const diffMin = (Date.now() - new Date(sessionStart).getTime()) / 60_000;
           const lateMin = Math.round(diffMin - GRACE_MINUTES);
@@ -440,17 +427,13 @@ export default function SessionScreen() {
           flash(`${member.firstName} checked in — ${lateMin}m late · ~${est}% attendance`, 'warn');
         }
       } else if (!ps.anyPunchOut) {
-        // ── UNCHECK: void or corrective punch_out ──────────────────────────
         const voided = await voidPunchIn(member.id, today);
-
         if (voided) {
-          // Not yet synced — simply removed from outbox
           setPending(await pendingCount());
           const freshCache = await loadCached();
           await refreshStates(freshCache.members);
           flash(`${member.firstName} unchecked — marked absent`, 'info');
         } else {
-          // Already synced — send corrective punch_out immediately
           Alert.alert(
             'Mark Absent',
             `${member.firstName} ${member.lastName ?? ''} has already been synced to the server. Send a correction to mark them absent?`,
@@ -471,7 +454,6 @@ export default function SessionScreen() {
           );
         }
       }
-      // If already punched_out (left), tapping does nothing — session ended for them
     } finally {
       inFlight.current.delete(key);
     }
@@ -481,9 +463,7 @@ export default function SessionScreen() {
     batch, sessionEnded, punchStates, graceClosed, sessionStart,
   ]);
 
-  // ── Rows + sticky section headers (search-aware) ──────────────────────────
-  // Order: Unmarked/Absent first (action needed) → Present → Left. ALL members
-  // regardless of lifecycle status — dropouts can still be marked present.
+  // ── Rows + section headers ────────────────────────────────────────────────
   const { rows, stickyHeaderIndices } = useMemo(() => {
     const q = query.trim().toLowerCase();
     const scoped = q
@@ -494,7 +474,7 @@ export default function SessionScreen() {
 
     const absent   = scoped.filter((m) => !punchStates.get(m.id)?.punchedIn);
     const present  = scoped.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.anyPunchOut);
-    const leftList = scoped.filter((m) =>  punchStates.get(m.id)?.punchedOut); // genuinely left
+    const leftList = scoped.filter((m) =>  punchStates.get(m.id)?.punchedOut);
 
     const absentLabel = !sessionOpen
       ? `Unmarked (${absent.length})`
@@ -511,7 +491,7 @@ export default function SessionScreen() {
       for (const m of list) {
         const ps   = punchStates.get(m.id);
         const checked = ps?.punchedIn ?? false;
-        const left    = ps?.punchedOut ?? false;   // genuinely left (> 60s gap)
+        const left    = ps?.punchedOut ?? false;
         const late    = checked && ps?.punchInTime ? lateEstimate(ps.punchInTime) : null;
         const histPct = m.attendancePercentage ?? null;
         out.push({
@@ -624,13 +604,12 @@ export default function SessionScreen() {
 
       {/* Session banner */}
       <Animated.View
-        entering={FadeIn.duration(180)}
-        style={[styles.banner, { backgroundColor: bannerBg }]}
+        style={[styles.banner, { backgroundColor: bannerBg, opacity: bannerOpacity }]}
       >
         <View style={[styles.bannerAccentBar, { backgroundColor: bannerAccent }]}>
           {graceOpen && <PulseDot color={colors.success} />}
         </View>
-        <View style={[styles.bannerTextWrap, { flex: 1 }]}>
+        <View style={styles.bannerTextWrap}>
           <Text style={[styles.bannerTitle, { color: bannerAccent }]}>{bannerTitle()}</Text>
           <Text style={styles.bannerSub}>{bannerSub()}</Text>
         </View>
@@ -703,16 +682,15 @@ export default function SessionScreen() {
       </View>
 
       {/* Student list */}
-      <FlashList
+      <FlatList
         data={rows}
         renderItem={renderRow}
         keyExtractor={keyExtractor}
-        estimatedItemSize={72}
         stickyHeaderIndices={stickyHeaderIndices}
         ListEmptyComponent={
           busy
             ? <SkeletonLoader rows={7} />
-            : <Text style={styles.empty}>{query ? `No students match “${query}”.` : 'No students in this batch.'}</Text>
+            : <Text style={styles.empty}>{query ? `No students match "${query}".` : 'No students in this batch.'}</Text>
         }
         refreshControl={<RefreshControl refreshing={busy} onRefresh={reload} tintColor={colors.primary} />}
         contentContainerStyle={{ paddingBottom: 24 }}
@@ -745,12 +723,12 @@ const styles = StyleSheet.create({
   offlineBanner: { backgroundColor: '#1f2937', padding: 7 },
   offlineTxt:    { color: '#ffffff', fontSize: 12, textAlign: 'center' },
 
-  banner:           { flexDirection: 'row', alignItems: 'stretch', borderRadius: radius.card, marginHorizontal: spacing.h, marginTop: spacing.v, overflow: 'hidden', ...shadow.pill },
-  bannerAccentBar:  { width: 5, alignItems: 'center', justifyContent: 'center' },
-  bannerTitle:      { fontWeight: weight.heading, fontSize: 13 },
-  bannerSub:        { fontSize: 12, color: colors.textSoft, marginTop: 3 },
-  bannerTextWrap:   { paddingHorizontal: spacing.v, paddingVertical: spacing.v - 2, flex: 1 },
-  pulseDot:         { width: 8, height: 8, borderRadius: 4 },
+  banner:          { flexDirection: 'row', alignItems: 'stretch', borderRadius: radius.card, marginHorizontal: spacing.h, marginTop: spacing.v, overflow: 'hidden', ...shadow.pill },
+  bannerAccentBar: { width: 5, alignItems: 'center', justifyContent: 'center' },
+  bannerTitle:     { fontWeight: weight.heading, fontSize: 13 },
+  bannerSub:       { fontSize: 12, color: colors.textSoft, marginTop: 3 },
+  bannerTextWrap:  { paddingHorizontal: spacing.v, paddingVertical: spacing.v - 2, flex: 1 },
+  pulseDot:        { width: 8, height: 8, borderRadius: 4 },
 
   searchWrap: { paddingHorizontal: spacing.h, paddingVertical: spacing.v - 2 },
 
@@ -760,7 +738,7 @@ const styles = StyleSheet.create({
   statNum:        { fontSize: 20, fontWeight: weight.number },
   statLbl:        { fontSize: 11, color: colors.textMuted, marginTop: 1, fontWeight: weight.label },
 
-  actionRow: { flexDirection: 'row', gap: 8, paddingHorizontal: spacing.h, paddingVertical: 10 },
+  actionRow:      { flexDirection: 'row', gap: 8, paddingHorizontal: spacing.h, paddingVertical: 10 },
   primaryBtn:     { flex: 2, backgroundColor: colors.primary, borderRadius: radius.button, paddingVertical: 13, alignItems: 'center' },
   primaryBtnDone: { backgroundColor: colors.success },
   primaryBtnTxt:  { color: '#ffffff', fontWeight: weight.heading, fontSize: 14 },
@@ -779,15 +757,15 @@ const styles = StyleSheet.create({
   },
   rowInactive: { opacity: 0.55 },
 
-  nameRow:  { flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
-  name:     { fontWeight: weight.heading, fontSize: 14, color: colors.text },
+  nameRow:     { flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
+  name:        { fontWeight: weight.heading, fontSize: 14, color: colors.text },
   nameDropout: { color: colors.danger },
-  nameLeft: { color: colors.neutral },
-  metaRow:  { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 2 },
-  code:     { color: colors.textMuted, fontSize: 12 },
-  histPct:  { fontSize: 12, fontWeight: weight.heading },
-  timeNote: { color: colors.textFaint, fontSize: 11, marginTop: 3 },
-  doneHint: { fontSize: 11, color: colors.textFaint, marginLeft: 4 },
+  nameLeft:    { color: colors.neutral },
+  metaRow:     { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 2 },
+  code:        { color: colors.textMuted, fontSize: 12 },
+  histPct:     { fontSize: 12, fontWeight: weight.heading },
+  timeNote:    { color: colors.textFaint, fontSize: 11, marginTop: 3 },
+  doneHint:    { fontSize: 11, color: colors.textFaint, marginLeft: 4 },
 
   badge:     { borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
   badgeTxt:  { color: '#ffffff', fontSize: 10, fontWeight: weight.heading },
