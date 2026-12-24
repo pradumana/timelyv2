@@ -1,10 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+/**
+ * Dashboard — today's sessions.
+ *
+ * Visual layer only: data flow (cached reference → local outbox punch states)
+ * is unchanged. Lists render through FlashList; every row is memoized so a
+ * 10k-member tenant only re-renders the cards whose numbers changed.
+ */
+
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, RefreshControl, ScrollView,
-  StyleSheet, Text, TouchableOpacity, View,
+  ActivityIndicator, RefreshControl, StyleSheet, Text, View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
+import { FlashListX as FlashList } from '../../src/components/FlashListX';
+import Animated, {
+  Easing, FadeIn, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withTiming,
+} from 'react-native-reanimated';
 import type { BatchDto } from '../../src/api/types';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import { pendingCount, todayPunchStates, getSessionStart } from '../../src/db/outbox';
@@ -12,6 +23,10 @@ import { drainOutbox } from '../../src/sync/engine';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso, formatIst } from '../../src/lib/time';
 import { GRACE_MINUTES } from '../../src/features/attendance/punch';
+import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
+import AnimatedPressable from '../../src/components/AnimatedPressable';
+import SkeletonLoader from '../../src/components/SkeletonLoader';
+import Toast from '../../src/components/Toast';
 
 interface BatchCard {
   batch: BatchDto;
@@ -22,6 +37,125 @@ interface BatchCard {
   graceOpen: boolean;
   graceSecsLeft: number | null;
 }
+
+// ── Animated pieces ───────────────────────────────────────────────────────────
+
+/** Attendance progress bar — fills with a spring-driven scaleX sweep. */
+function ProgressBar({ pct, color }: { pct: number; color: string }) {
+  const progress = useSharedValue(0);
+
+  useEffect(() => {
+    progress.value = withTiming(Math.max(pct, 0.02) / 100, { duration: 450, easing: Easing.out(Easing.quad) });
+  }, [pct, progress]);
+
+  const fillStyle = useAnimatedStyle(() => ({
+    transform: [{ scaleX: progress.value }],
+  }));
+
+  return (
+    <View style={styles.progressTrack}>
+      <Animated.View
+        style={[styles.progressFill, { backgroundColor: color }, fillStyle]}
+      />
+    </View>
+  );
+}
+
+/** Pulsing green grace pill — heartbeat while the grace window is open. */
+function GracePill({ label }: { label: string }) {
+  const pulse = useSharedValue(1);
+
+  useEffect(() => {
+    pulse.value = withRepeat(
+      withSequence(
+        withTiming(1.07, { duration: 550, easing: Easing.inOut(Easing.quad) }),
+        withTiming(1,    { duration: 550, easing: Easing.inOut(Easing.quad) }),
+      ),
+      -1,
+      false,
+    );
+  }, [pulse]);
+
+  const pulseStyle = useAnimatedStyle(() => ({ transform: [{ scale: pulse.value }] }));
+
+  return (
+    <Animated.View style={[styles.gracePill, pulseStyle]}>
+      <View style={styles.graceDot} />
+      <Text style={styles.gracePillTxt}>{label}</Text>
+    </Animated.View>
+  );
+}
+
+// ── Row ───────────────────────────────────────────────────────────────────────
+
+const BatchCardRow = memo(function BatchCardRow({
+  card, onPress,
+}: {
+  card: BatchCard;
+  onPress: (batchId: string) => void;
+}) {
+  const pct    = card.totalEnrolled > 0 ? Math.round((card.presentCount / card.totalEnrolled) * 100) : 0;
+  const pctClr = pct >= 75 ? colors.success : pct >= 50 ? colors.warning : colors.danger;
+
+  const graceLabel =
+    card.graceSecsLeft !== null
+      ? `Grace ${Math.floor(card.graceSecsLeft / 60)}m ${card.graceSecsLeft % 60}s`
+      : card.sessionStart
+        ? 'Grace closed'
+        : null;
+
+  return (
+    <AnimatedPressable
+      style={styles.card}
+      onPress={() => onPress(card.batch.id)}
+      activeOpacity={0.9}
+    >
+      {/* Solid-color header band — reads like a gradient accent on the card */}
+      <View style={styles.cardAccentRow}>
+        <View style={[styles.cardAccent, { backgroundColor: colors.primary }]} />
+        <View style={[styles.cardAccent, { backgroundColor: pctClr }]} />
+        <View style={[styles.cardAccent, { backgroundColor: colors.primarySoft }]} />
+      </View>
+
+      <View style={styles.cardHeader}>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.cardTitle}>{card.batch.name}</Text>
+          <Text style={styles.cardCode}>{card.batch.code}</Text>
+        </View>
+        {card.graceSecsLeft !== null
+          ? <GracePill label={graceLabel ?? ''} />
+          : graceLabel
+            ? <View style={styles.graceClosedPill}><Text style={styles.graceClosedTxt}>{graceLabel}</Text></View>
+            : null}
+      </View>
+
+      <ProgressBar pct={pct} color={pctClr} />
+
+      <View style={styles.statsRow}>
+        {[
+          { label: 'Enrolled', value: card.totalEnrolled,                     color: colors.textSoft },
+          { label: 'Present',  value: card.presentCount,                      color: colors.primary },
+          { label: 'Absent',   value: card.totalEnrolled - card.presentCount,  color: colors.danger },
+          { label: 'Left',     value: card.leftCount,                          color: colors.neutral },
+        ].map(({ label, value, color }) => (
+          <View key={label} style={styles.chip}>
+            <Text style={[styles.chipVal, { color }]}>{value}</Text>
+            <Text style={styles.chipLbl}>{label}</Text>
+          </View>
+        ))}
+      </View>
+
+      <View style={styles.cardFooter}>
+        <Text style={styles.sessionStatus}>
+          {card.sessionStart ? `Started ${formatIst(card.sessionStart)}` : 'Not started'}
+        </Text>
+        <Text style={styles.tapHint}>Tap to mark →</Text>
+      </View>
+    </AnimatedPressable>
+  );
+});
+
+// ── Screen ────────────────────────────────────────────────────────────────────
 
 export default function DashboardScreen() {
   const router  = useRouter();
@@ -114,10 +248,10 @@ export default function DashboardScreen() {
       await buildCards(); // refresh present counts
       flash(
         r.uploaded > 0
-          ? `✓ Synced ${r.uploaded} event${r.uploaded !== 1 ? 's' : ''}`
+          ? `Synced ${r.uploaded} event${r.uploaded !== 1 ? 's' : ''}`
           : r.failed > 0
             ? `${r.failed} events failed — will retry`
-            : '✓ Already up to date',
+            : 'Already up to date',
         r.failed === 0,
       );
     } catch {
@@ -127,35 +261,43 @@ export default function DashboardScreen() {
     }
   }
 
-  // ── Render helpers ─────────────────────────────────────────────────────────
-  function graceLabel(c: BatchCard): { text: string; color: string } | null {
-    if (c.graceSecsLeft !== null) {
-      const m = Math.floor(c.graceSecsLeft / 60), s = c.graceSecsLeft % 60;
-      return { text: `Grace ${m}m ${s}s`, color: '#059669' };
-    }
-    if (c.sessionStart && !c.graceOpen) return { text: 'Grace closed', color: '#6b7280' };
-    return null;
-  }
+  const openBatch = useCallback(
+    (batchId: string) => { router.push(`/session/${batchId}` as never); },
+    [router],
+  );
 
-  return (
-    <ScrollView style={styles.root} refreshControl={<RefreshControl refreshing={busy} onRefresh={reload} />}>
+  const renderCard = useCallback(
+    ({ item }: { item: BatchCard }) => <BatchCardRow card={item} onPress={openBatch} />,
+    [openBatch],
+  );
 
+  const dateLabel = useMemo(() => new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'long',
+  }).format(new Date()), []);
+
+  const header = (
+    <Animated.View entering={FadeIn.duration(180)} style={{ backgroundColor: colors.bg }}>
       {/* Status bar */}
       <View style={styles.statusRow}>
         {!online && <View style={styles.offlineDot} />}
-        <Text style={[styles.pendingTxt, pending > 0 && styles.pendingWarn]}>
-          {pending > 0 ? `${pending} pending sync` : '✓ All synced'}
-        </Text>
-        <TouchableOpacity
+        <View style={[styles.pendingPill, pending > 0 && styles.pendingPillWarn]}>
+          <Text style={[styles.pendingTxt, pending > 0 && styles.pendingWarn]}>
+            {pending > 0 ? `${pending} pending sync` : '✓ All synced'}
+          </Text>
+        </View>
+        <View style={{ flex: 1 }} />
+        <AnimatedPressable
           onPress={() => void syncNow()}
           disabled={syncing}
-          style={styles.syncTouch}
+          scaleTo={0.96}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
-          {syncing
-            ? <ActivityIndicator size="small" color="#2563eb" />
-            : <Text style={styles.syncTxt}>Sync now</Text>}
-        </TouchableOpacity>
+          <View style={styles.syncBtn}>
+            {syncing
+              ? <ActivityIndicator size="small" color={colors.primary} />
+              : <Text style={styles.syncTxt}>Sync now</Text>}
+          </View>
+        </AnimatedPressable>
       </View>
 
       {!online && (
@@ -170,108 +312,74 @@ export default function DashboardScreen() {
         </View>
       )}
 
-      <Text style={styles.sectionLabel}>
-        Today's Sessions · {new Intl.DateTimeFormat('en-IN', {
-          timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'long',
-        }).format(new Date())}
-      </Text>
+      <Text style={styles.sectionLabel}>Today&apos;s Sessions · {dateLabel}</Text>
+    </Animated.View>
+  );
 
-      {busy && liveCards.length === 0
-        ? <ActivityIndicator style={{ marginTop: 32 }} />
-        : liveCards.length === 0
-          ? <Text style={styles.empty}>No batches assigned.</Text>
-          : liveCards.map((card) => {
-              const pct    = card.totalEnrolled > 0 ? Math.round((card.presentCount / card.totalEnrolled) * 100) : 0;
-              const pctClr = pct >= 75 ? '#059669' : pct >= 50 ? '#d97706' : '#dc2626';
-              const grace  = graceLabel(card);
-              return (
-                <TouchableOpacity
-                  key={card.batch.id}
-                  style={styles.card}
-                  onPress={() => router.push(`/session/${card.batch.id}` as never)}
-                  activeOpacity={0.75}
-                >
-                  <View style={styles.cardHeader}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.cardTitle}>{card.batch.name}</Text>
-                      <Text style={styles.cardCode}>{card.batch.code}</Text>
-                    </View>
-                    {grace && (
-                      <View style={[styles.gracePill, { backgroundColor: grace.color }]}>
-                        <Text style={styles.gracePillTxt}>{grace.text}</Text>
-                      </View>
-                    )}
-                  </View>
-
-                  <View style={styles.progressTrack}>
-                    <View style={[styles.progressFill, { width: `${pct}%` as any, backgroundColor: pctClr }]} />
-                  </View>
-
-                  <View style={styles.statsRow}>
-                    {[
-                      { label: 'Enrolled', value: card.totalEnrolled,                       color: '#374151' },
-                      { label: 'Present',  value: card.presentCount,                        color: '#2563eb' },
-                      { label: 'Absent',   value: card.totalEnrolled - card.presentCount,   color: '#dc2626' },
-                      { label: 'Left',     value: card.leftCount,                           color: '#6b7280' },
-                    ].map(({ label, value, color }) => (
-                      <View key={label} style={styles.chip}>
-                        <Text style={[styles.chipVal, { color }]}>{value}</Text>
-                        <Text style={styles.chipLbl}>{label}</Text>
-                      </View>
-                    ))}
-                  </View>
-
-                  <View style={styles.cardFooter}>
-                    <Text style={styles.sessionStatus}>
-                      {card.sessionStart ? `Started ${formatIst(card.sessionStart)}` : 'Not started'}
-                    </Text>
-                    <Text style={styles.tapHint}>Tap to mark →</Text>
-                  </View>
-                </TouchableOpacity>
-              );
-            })
-      }
-
-      {notice && (
-        <View style={[styles.toast, { backgroundColor: notice.ok ? '#059669' : '#b45309' }]}>
-          <Text style={styles.toastTxt}>{notice.text}</Text>
-        </View>
-      )}
-
-      <View style={{ height: 24 }} />
-    </ScrollView>
+  return (
+    <View style={styles.root}>
+      <FlashList
+        data={liveCards}
+        renderItem={renderCard}
+        keyExtractor={(item: BatchCard) => item.batch.id}
+        estimatedItemSize={176}
+        ListHeaderComponent={header}
+        ListEmptyComponent={
+          busy
+            ? <SkeletonLoader rows={4} style={{ paddingTop: spacing.v }} />
+            : <Text style={styles.empty}>No batches assigned.</Text>
+        }
+        contentContainerStyle={{ paddingBottom: 32 }}
+        refreshControl={<RefreshControl refreshing={busy} onRefresh={reload} tintColor={colors.primary} />}
+      />
+      <Toast message={notice?.text ?? null} type={notice && !notice.ok ? 'warn' : 'ok'} />
+    </View>
   );
 }
 
+// ── Styles ────────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  root:        { flex: 1, backgroundColor: '#f3f4f6' },
-  statusRow:   { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 },
-  offlineDot:  { width: 8, height: 8, borderRadius: 4, backgroundColor: '#dc2626' },
-  pendingTxt:  { flex: 1, color: '#059669', fontWeight: '600', fontSize: 13 },
-  pendingWarn: { color: '#b45309' },
-  syncTouch:   { minWidth: 70, alignItems: 'flex-end' },
-  syncTxt:     { color: '#2563eb', fontWeight: '600', fontSize: 13 },
-  offlineBanner: { backgroundColor: '#1f2937', marginHorizontal: 16, borderRadius: 8, padding: 8, marginBottom: 4 },
-  offlineText: { color: '#fff', fontSize: 12, textAlign: 'center' },
-  warnBanner:  { backgroundColor: '#fef3c7', marginHorizontal: 16, borderRadius: 8, padding: 10, marginBottom: 4 },
+  root: { flex: 1, backgroundColor: colors.bg },
+
+  statusRow:   { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: spacing.h, paddingTop: spacing.v, paddingBottom: 4 },
+  offlineDot:  { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.danger },
+  pendingPill:   { borderRadius: radius.pill, backgroundColor: colors.successSoft, paddingHorizontal: 10, paddingVertical: 4 },
+  pendingPillWarn:{ backgroundColor: colors.warningSoft },
+  pendingTxt:    { color: colors.success, fontWeight: weight.label, fontSize: 12 },
+  pendingWarn:   { color: '#b45309' },
+  syncBtn:     { borderRadius: radius.button, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 12, paddingVertical: 6, minWidth: 76, alignItems: 'center' },
+  syncTxt:     { color: colors.primary, fontWeight: weight.label, fontSize: 13 },
+
+  offlineBanner: { backgroundColor: '#1f2937', marginHorizontal: spacing.h, borderRadius: radius.button, padding: 8, marginBottom: 4 },
+  offlineText: { color: '#ffffff', fontSize: 12, textAlign: 'center' },
+  warnBanner:  { backgroundColor: colors.warningSoft, marginHorizontal: spacing.h, borderRadius: radius.button, padding: 10, marginBottom: 4 },
   warnText:    { color: '#92400e', fontSize: 13, textAlign: 'center' },
-  sectionLabel:{ fontSize: 12, fontWeight: '700', color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.5, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 8 },
-  card:        { backgroundColor: '#fff', marginHorizontal: 16, marginBottom: 12, borderRadius: 14, padding: 16, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.08, shadowRadius: 4, elevation: 2 },
-  cardHeader:  { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 10 },
-  cardTitle:   { fontSize: 16, fontWeight: '700', color: '#111', flexWrap: 'wrap' },
-  cardCode:    { fontSize: 12, color: '#6b7280', marginTop: 2 },
-  gracePill:   { borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4, marginLeft: 8 },
-  gracePillTxt:{ color: '#fff', fontWeight: '700', fontSize: 11 },
-  progressTrack: { height: 6, backgroundColor: '#e5e7eb', borderRadius: 3, marginBottom: 12, overflow: 'hidden' },
-  progressFill:  { height: 6, borderRadius: 3 },
-  statsRow:    { flexDirection: 'row', marginBottom: 10 },
+  sectionLabel:{ fontSize: 12, fontWeight: weight.heading, color: colors.textMuted, textTransform: 'uppercase', letterSpacing: 0.5, paddingHorizontal: spacing.h, paddingTop: spacing.v, paddingBottom: 8 },
+
+  card:        { backgroundColor: colors.card, marginHorizontal: spacing.h, marginBottom: spacing.v, borderRadius: radius.card, ...shadow.card, overflow: 'hidden' },
+  cardAccentRow: { flexDirection: 'row', height: 5 },
+  cardAccent: { flex: 1 },
+  cardHeader:  { flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: spacing.h, paddingTop: spacing.v, marginBottom: 10 },
+  cardTitle:   { fontSize: 16, fontWeight: weight.heading, color: colors.text, flexWrap: 'wrap' },
+  cardCode:    { fontSize: 12, color: colors.textMuted, marginTop: 2, fontWeight: weight.body },
+
+  gracePill:      { flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: radius.pill, backgroundColor: colors.success, paddingHorizontal: 10, paddingVertical: 5, marginLeft: 8 },
+  graceDot:       { width: 6, height: 6, borderRadius: 3, backgroundColor: '#ffffff' },
+  gracePillTxt:   { color: '#ffffff', fontWeight: weight.heading, fontSize: 11 },
+  graceClosedPill:{ borderRadius: radius.pill, backgroundColor: colors.neutralSoft, paddingHorizontal: 10, paddingVertical: 5, marginLeft: 8 },
+  graceClosedTxt: { color: colors.textMuted, fontWeight: weight.label, fontSize: 11 },
+
+  progressTrack: { height: 6, backgroundColor: colors.track, borderRadius: 3, marginBottom: spacing.v, marginHorizontal: spacing.h, overflow: 'hidden' },
+  progressFill:  { height: 6, borderRadius: 3, width: '100%', transformOrigin: 'left' },
+
+  statsRow:    { flexDirection: 'row', paddingHorizontal: spacing.h, marginBottom: spacing.v },
   chip:        { flex: 1, alignItems: 'center' },
-  chipVal:     { fontSize: 20, fontWeight: '800' },
-  chipLbl:     { fontSize: 11, color: '#6b7280', marginTop: 1 },
-  cardFooter:  { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderTopWidth: 1, borderTopColor: '#f3f4f6', paddingTop: 8 },
-  sessionStatus: { fontSize: 12, color: '#6b7280' },
-  tapHint:     { fontSize: 12, color: '#2563eb', fontWeight: '600' },
-  empty:       { color: '#9ca3af', textAlign: 'center', marginTop: 48, fontSize: 15 },
-  toast:       { position: 'absolute', bottom: 16, left: 16, right: 16, borderRadius: 10, padding: 12 },
-  toastTxt:    { color: '#fff', textAlign: 'center', fontSize: 13 },
+  chipVal:     { fontSize: 20, fontWeight: weight.number },
+  chipLbl:     { fontSize: 11, color: colors.textMuted, marginTop: 1, fontWeight: weight.label },
+
+  cardFooter:  { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.bg, paddingTop: 8, paddingBottom: spacing.v, paddingHorizontal: spacing.h },
+  sessionStatus: { fontSize: 12, color: colors.textMuted },
+  tapHint:     { fontSize: 12, color: colors.primary, fontWeight: weight.label },
+
+  empty:       { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 15, paddingHorizontal: spacing.h },
 });
