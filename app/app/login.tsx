@@ -1,23 +1,29 @@
 /**
  * Login — full-screen branded sign-in.
- * Responsive: scales fonts/sizes via fs()/ms() so it works from 320px phones
- * to tablets. ScrollView prevents the form being clipped by the keyboard on
- * short screens.
+ * No Animated.View inside any touchable — permanent Fabric crash fix.
  */
 
 import { memo, useCallback, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Animated, KeyboardAvoidingView,
-  Platform, ScrollView, StyleSheet, Text, TextInput, View,
+  ActivityIndicator,
+  Alert,
+  Animated,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { api } from '../src/api/client';
 import { session } from '../src/auth/session';
 import { colors, fs, ms, radius, shadow, spacing, weight } from '../src/components/theme';
-import AnimatedPressable from '../src/components/AnimatedPressable';
 
-/** One focus-animated input field. */
+/** One focus-animated input field — Animated.View is NOT inside a touchable here, safe. */
 const Field = memo(function Field({
   label, value, onChange, secure, autoCapitalize, editable, placeholder,
 }: {
@@ -50,6 +56,7 @@ const Field = memo(function Field({
   return (
     <View style={styles.fieldWrap}>
       <Text style={styles.fieldLabel}>{label}</Text>
+      {/* Animated.View here is NOT a child of a touchable — no crash */}
       <Animated.View style={[styles.fieldFrame, { borderColor, backgroundColor }]}>
         <TextInput
           style={styles.input}
@@ -70,11 +77,9 @@ const Field = memo(function Field({
 
 export default function LoginScreen() {
   const router = useRouter();
-  const [code, setCode] = useState('');
+  const [code,     setCode]     = useState('');
   const [password, setPassword] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  const btnScale = useRef(new Animated.Value(1)).current;
+  const [busy,     setBusy]     = useState(false);
 
   async function submit() {
     if (!code.trim() || !password) return;
@@ -84,11 +89,7 @@ export default function LoginScreen() {
       await session.apply(auth);
       router.replace('/(tabs)');
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'login failed';
-      Animated.sequence([
-        Animated.spring(btnScale, { toValue: 0.97, useNativeDriver: true, speed: 40, bounciness: 8 }),
-        Animated.spring(btnScale, { toValue: 1,    useNativeDriver: true, speed: 30, bounciness: 6 }),
-      ]).start();
+      const message = e instanceof Error ? e.message : 'Login failed';
       Alert.alert('Login failed', message);
     } finally {
       setBusy(false);
@@ -136,25 +137,22 @@ export default function LoginScreen() {
               editable={!busy}
             />
 
-            <AnimatedPressable
-              style={styles.button}
+            {/* Plain TouchableOpacity — no Animated.View child */}
+            <TouchableOpacity
+              style={[styles.button, busy && styles.buttonBusy]}
               onPress={submit}
               disabled={busy}
-              scaleTo={0.97}
+              activeOpacity={0.82}
             >
-              <Animated.View
-                style={[styles.buttonInner, { transform: [{ scale: btnScale }] }]}
-              >
-                {busy ? (
-                  <>
-                    <ActivityIndicator color="#ffffff" style={{ marginRight: 8 }} />
-                    <Text style={styles.buttonText}>Signing in…</Text>
-                  </>
-                ) : (
-                  <Text style={styles.buttonText}>Sign in</Text>
-                )}
-              </Animated.View>
-            </AnimatedPressable>
+              {busy ? (
+                <>
+                  <ActivityIndicator color="#ffffff" style={{ marginRight: ms(8) }} />
+                  <Text style={styles.buttonText}>Signing in…</Text>
+                </>
+              ) : (
+                <Text style={styles.buttonText}>Sign in</Text>
+              )}
+            </TouchableOpacity>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -162,43 +160,35 @@ export default function LoginScreen() {
   );
 }
 
-const logoSize   = ms(88);
-const ringSize   = ms(104);
+const logoSize = ms(88);
+const ringSize = ms(104);
 
 const styles = StyleSheet.create({
   safe:   { flex: 1, backgroundColor: colors.bg },
   kav:    { flex: 1 },
   scroll: {
-    flexGrow: 1,
-    justifyContent: 'center',
-    paddingHorizontal: spacing.h + ms(8),
-    paddingVertical: ms(24),
+    flexGrow: 1, justifyContent: 'center',
+    paddingHorizontal: spacing.h + ms(8), paddingVertical: ms(24),
   },
+  hero:     { alignItems: 'center', marginBottom: ms(32) },
+  logoRing: { width: ringSize, height: ringSize, borderRadius: ringSize / 2, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center' },
+  logo:     { width: logoSize, height: logoSize, borderRadius: logoSize / 2, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center', ...shadow.card },
+  logoTxt:  { color: '#ffffff', fontSize: fs(42), fontWeight: weight.number },
+  title:    { fontSize: fs(32), fontWeight: weight.heading, textAlign: 'center', color: colors.text, marginTop: ms(16) },
+  subtitle: { fontSize: fs(14), color: colors.textMuted, textAlign: 'center', marginTop: ms(4), fontWeight: weight.body },
 
-  hero:      { alignItems: 'center', marginBottom: ms(32) },
-  logoRing:  {
-    width: ringSize, height: ringSize, borderRadius: ringSize / 2,
-    backgroundColor: colors.primarySoft,
-    alignItems: 'center', justifyContent: 'center',
-  },
-  logo:      {
-    width: logoSize, height: logoSize, borderRadius: logoSize / 2,
-    backgroundColor: colors.primary,
-    alignItems: 'center', justifyContent: 'center',
-    ...shadow.card,
-  },
-  logoTxt:   { color: '#ffffff', fontSize: fs(42), fontWeight: weight.number },
-  title:     { fontSize: fs(32), fontWeight: weight.heading, textAlign: 'center', color: colors.text, marginTop: ms(16) },
-  subtitle:  { fontSize: fs(14), color: colors.textMuted, textAlign: 'center', marginTop: ms(4), fontWeight: weight.body },
-
-  form: { gap: ms(14) },
-
+  form:       { gap: ms(14) },
   fieldWrap:  { gap: ms(6) },
   fieldLabel: { fontSize: fs(11), fontWeight: weight.label, color: colors.textMuted, letterSpacing: 0.6 },
   fieldFrame: { borderWidth: 1.5, borderRadius: radius.field, paddingHorizontal: ms(12) },
   input:      { paddingVertical: ms(14), fontSize: fs(16), color: colors.text, fontWeight: weight.body },
 
-  button:     { backgroundColor: colors.primary, borderRadius: radius.button, marginTop: ms(8), ...shadow.card },
-  buttonInner:{ paddingVertical: ms(16), alignItems: 'center', justifyContent: 'center', flexDirection: 'row' },
+  button: {
+    backgroundColor: colors.primary, borderRadius: radius.button,
+    marginTop: ms(8), minHeight: ms(52),
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    ...shadow.card,
+  },
+  buttonBusy: { opacity: 0.8 },
   buttonText: { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(16) },
 });

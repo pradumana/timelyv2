@@ -1,7 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Animated,
   Modal,
   ScrollView,
   StyleSheet,
@@ -20,53 +19,7 @@ import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { colors, fs, ms, radius, shadow, spacing, weight } from '../../src/components/theme';
 
-// ─── Dialog action button (no Pressable style-function — avoids Fabric crash) ─
-function DialogButton({
-  label, iconName, onPress, disabled, variant,
-}: {
-  label: string;
-  iconName?: string;
-  onPress: () => void;
-  disabled?: boolean;
-  variant: 'primary' | 'danger' | 'cancel';
-}) {
-  const scale = useRef(new Animated.Value(1)).current;
-
-  const pressIn = () =>
-    Animated.spring(scale, { toValue: 0.97, useNativeDriver: true, speed: 50, bounciness: 0 }).start();
-  const pressOut = () =>
-    Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 3 }).start();
-
-  const btnStyle =
-    variant === 'primary' ? styles.dialogBtnPrimary :
-    variant === 'danger'  ? styles.dialogBtnDanger  :
-                            styles.dialogBtnCancel;
-  const txtStyle =
-    variant === 'primary' ? styles.dialogBtnPrimaryTxt :
-    variant === 'danger'  ? styles.dialogBtnDangerTxt  :
-                            styles.dialogBtnCancelTxt;
-  const iconColor =
-    variant === 'primary' ? '#ffffff' :
-    variant === 'danger'  ? colors.danger : colors.textMuted;
-
-  return (
-    <TouchableOpacity
-      onPress={onPress}
-      onPressIn={pressIn}
-      onPressOut={pressOut}
-      disabled={disabled}
-      activeOpacity={1}
-      style={styles.dialogBtnTouch}
-    >
-      <Animated.View style={[styles.dialogBtn, btnStyle, { transform: [{ scale }] }]}>
-        {iconName && <Ionicons name={iconName as never} size={ms(16)} color={iconColor} />}
-        <Text style={txtStyle}>{label}</Text>
-      </Animated.View>
-    </TouchableOpacity>
-  );
-}
-
-// ─── Custom dialog ────────────────────────────────────────────────────────────
+// ─── Dialog ───────────────────────────────────────────────────────────────────
 function ConfirmDialog({
   visible, pending, busy, onSyncLogout, onLogoutAnyway, onCancel,
 }: {
@@ -85,10 +38,8 @@ function ConfirmDialog({
       statusBarTranslucent
       onRequestClose={onCancel}
     >
-      {/* Backdrop — TouchableWithoutFeedback avoids Fabric style-fn issues */}
       <TouchableWithoutFeedback onPress={onCancel}>
         <View style={styles.backdrop}>
-          {/* Inner card — stop touches propagating to backdrop */}
           <TouchableWithoutFeedback>
             <View style={styles.dialog}>
 
@@ -97,7 +48,6 @@ function ConfirmDialog({
               </View>
 
               <Text style={styles.dialogTitle}>Unsynced attendance</Text>
-
               <Text style={styles.dialogBody}>
                 {pending} record{pending !== 1 ? 's are' : ' is'} still pending.{'\n'}
                 Sync before logging out?
@@ -106,35 +56,42 @@ function ConfirmDialog({
               <View style={styles.dialogDivider} />
 
               {busy ? (
-                <View style={styles.dialogLoadingRow}>
+                <View style={styles.loadingRow}>
                   <ActivityIndicator color={colors.primary} />
-                  <Text style={styles.dialogLoadingTxt}>Working…</Text>
+                  <Text style={styles.loadingTxt}>Working…</Text>
                 </View>
               ) : (
                 <>
-                  <DialogButton
-                    label="Sync & log out"
-                    iconName="sync"
-                    variant="primary"
+                  {/* Sync & log out — primary */}
+                  <TouchableOpacity
+                    style={[styles.dialogBtn, styles.dialogBtnPrimary]}
                     onPress={onSyncLogout}
-                    disabled={busy}
-                  />
-                  <DialogButton
-                    label="Log out anyway"
-                    iconName="log-out-outline"
-                    variant="danger"
+                    activeOpacity={0.82}
+                  >
+                    <Ionicons name="sync" size={ms(16)} color="#ffffff" />
+                    <Text style={styles.dialogBtnPrimaryTxt}>Sync &amp; log out</Text>
+                  </TouchableOpacity>
+
+                  {/* Log out anyway — danger outline */}
+                  <TouchableOpacity
+                    style={[styles.dialogBtn, styles.dialogBtnDanger]}
                     onPress={onLogoutAnyway}
-                    disabled={busy}
-                  />
-                  <DialogButton
-                    label="Cancel"
-                    variant="cancel"
+                    activeOpacity={0.82}
+                  >
+                    <Ionicons name="log-out-outline" size={ms(16)} color={colors.danger} />
+                    <Text style={styles.dialogBtnDangerTxt}>Log out anyway</Text>
+                  </TouchableOpacity>
+
+                  {/* Cancel */}
+                  <TouchableOpacity
+                    style={[styles.dialogBtn, styles.dialogBtnCancel]}
                     onPress={onCancel}
-                    disabled={busy}
-                  />
+                    activeOpacity={0.7}
+                  >
+                    <Text style={styles.dialogBtnCancelTxt}>Cancel</Text>
+                  </TouchableOpacity>
                 </>
               )}
-
             </View>
           </TouchableWithoutFeedback>
         </View>
@@ -219,13 +176,6 @@ export default function ProfileScreen() {
     pending > 0                ? `${pending} record${pending !== 1 ? 's' : ''} waiting to sync` :
                                  'All synced';
 
-  // Logout button scale animation
-  const logoutScale = useRef(new Animated.Value(1)).current;
-  const logoutPressIn  = () =>
-    Animated.spring(logoutScale, { toValue: 0.97, useNativeDriver: true, speed: 50, bounciness: 0 }).start();
-  const logoutPressOut = () =>
-    Animated.spring(logoutScale, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 4 }).start();
-
   return (
     <SafeAreaView style={styles.safe} edges={['bottom']}>
       <ScrollView
@@ -288,25 +238,22 @@ export default function ProfileScreen() {
         </View>
       </ScrollView>
 
-      {/* Footer logout button */}
+      {/* Footer — plain TouchableOpacity, no Animated.View child */}
       <View style={styles.footer}>
         <TouchableOpacity
+          style={styles.logoutBtn}
           onPress={signOut}
-          onPressIn={logoutPressIn}
-          onPressOut={logoutPressOut}
           disabled={busy}
-          activeOpacity={1}
+          activeOpacity={0.8}
         >
-          <Animated.View style={[styles.logoutBtn, { transform: [{ scale: logoutScale }] }]}>
-            {busy
-              ? <ActivityIndicator color="#ffffff" />
-              : (
-                <>
-                  <Ionicons name="log-out-outline" size={ms(20)} color="#ffffff" />
-                  <Text style={styles.logoutTxt}>Log out</Text>
-                </>
-              )}
-          </Animated.View>
+          {busy
+            ? <ActivityIndicator color="#ffffff" />
+            : (
+              <>
+                <Ionicons name="log-out-outline" size={ms(20)} color="#ffffff" />
+                <Text style={styles.logoutTxt}>Log out</Text>
+              </>
+            )}
         </TouchableOpacity>
       </View>
 
@@ -334,131 +281,55 @@ const styles = StyleSheet.create({
   avatarBlock: { alignItems: 'center', paddingVertical: ms(24) },
   avatarRing:  {
     width: ringSize, height: ringSize, borderRadius: ringSize / 2,
-    backgroundColor: colors.primarySoft,
-    alignItems: 'center', justifyContent: 'center',
+    backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center',
   },
-  avatar:    {
+  avatar: {
     width: avatarSize, height: avatarSize, borderRadius: avatarSize / 2,
-    backgroundColor: colors.primary,
-    alignItems: 'center', justifyContent: 'center',
+    backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center',
     ...shadow.card,
   },
   avatarTxt: { color: '#ffffff', fontSize: fs(28), fontWeight: weight.number },
   name:      { fontSize: fs(20), fontWeight: weight.heading, color: colors.text, textAlign: 'center', marginTop: ms(10) },
-  rolePill:  {
-    borderRadius: radius.pill, backgroundColor: colors.primarySoft,
-    paddingHorizontal: ms(14), paddingVertical: ms(4), marginTop: ms(6),
-  },
+  rolePill:  { borderRadius: radius.pill, backgroundColor: colors.primarySoft, paddingHorizontal: ms(14), paddingVertical: ms(4), marginTop: ms(6) },
   roleTxt:   { color: colors.primary, fontWeight: weight.label, fontSize: fs(12) },
   meta:      { fontSize: fs(12), color: colors.textMuted, marginTop: ms(4) },
 
   statRow:  { flexDirection: 'row', gap: ms(10), marginBottom: ms(14) },
-  statCard: {
-    flex: 1, backgroundColor: colors.card, borderRadius: radius.card,
-    paddingVertical: ms(14), alignItems: 'center', justifyContent: 'center',
-    gap: ms(4), ...shadow.card, minWidth: 0,
-  },
+  statCard: { flex: 1, backgroundColor: colors.card, borderRadius: radius.card, paddingVertical: ms(14), alignItems: 'center', justifyContent: 'center', gap: ms(4), ...shadow.card, minWidth: 0 },
   statNum:  { fontSize: fs(22), fontWeight: weight.number },
   statLbl:  { fontSize: fs(11), color: colors.textMuted, marginTop: ms(4), fontWeight: weight.label },
 
-  card:      {
-    backgroundColor: colors.card, borderRadius: radius.card,
-    padding: spacing.h, marginBottom: ms(14), ...shadow.card,
-  },
+  card:      { backgroundColor: colors.card, borderRadius: radius.card, padding: spacing.h, marginBottom: ms(14), ...shadow.card },
   cardRow:   { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: ms(12), gap: ms(8) },
   cardLabel: { fontSize: fs(13), color: colors.textMuted, fontWeight: weight.label, flexShrink: 0 },
-  pendingPill:    {
-    flexDirection: 'row', alignItems: 'center', gap: ms(5),
-    borderRadius: radius.pill, paddingHorizontal: ms(10), paddingVertical: ms(4),
-    flexShrink: 1, minWidth: 0,
-  },
+  pendingPill:    { flexDirection: 'row', alignItems: 'center', gap: ms(5), borderRadius: radius.pill, paddingHorizontal: ms(10), paddingVertical: ms(4), flexShrink: 1, minWidth: 0 },
   pendingPillTxt: { fontSize: fs(12), fontWeight: weight.label, flexShrink: 1 },
   hint:      { fontSize: fs(12), color: colors.textFaint, lineHeight: fs(18) },
 
-  // ── Footer ──────────────────────────────────────────────────────────────────
-  footer:    {
-    paddingHorizontal: spacing.h, paddingBottom: ms(12), paddingTop: ms(8),
-    backgroundColor: colors.bg,
-  },
+  footer:    { paddingHorizontal: spacing.h, paddingBottom: ms(12), paddingTop: ms(8), backgroundColor: colors.bg },
   logoutBtn: {
-    backgroundColor: colors.danger,
-    borderRadius: radius.card,
-    minHeight: ms(54),
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: ms(10),
+    backgroundColor: colors.danger, borderRadius: radius.card,
+    minHeight: ms(54), flexDirection: 'row',
+    alignItems: 'center', justifyContent: 'center', gap: ms(10),
     ...shadow.card,
   },
   logoutTxt: { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(16) },
 
-  // ── Dialog ──────────────────────────────────────────────────────────────────
-  backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: ms(24),
-  },
-  dialog: {
-    width: '100%',
-    backgroundColor: colors.card,
-    borderRadius: ms(20),
-    paddingTop: ms(28),
-    paddingBottom: ms(16),
-    paddingHorizontal: ms(20),
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.18,
-    shadowRadius: 24,
-    elevation: 12,
-  },
+  // Dialog
+  backdrop:  { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', alignItems: 'center', justifyContent: 'center', padding: ms(24) },
+  dialog:    { width: '100%', backgroundColor: colors.card, borderRadius: ms(20), paddingTop: ms(28), paddingBottom: ms(16), paddingHorizontal: ms(20), shadowColor: '#000', shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.18, shadowRadius: 24, elevation: 12 },
+  dialogIconWrap: { width: ms(56), height: ms(56), borderRadius: ms(28), backgroundColor: colors.warningSoft, alignSelf: 'center', alignItems: 'center', justifyContent: 'center', marginBottom: ms(16) },
+  dialogTitle:    { fontSize: fs(18), fontWeight: weight.heading, color: colors.text, textAlign: 'center', marginBottom: ms(8) },
+  dialogBody:     { fontSize: fs(14), color: colors.textMuted, textAlign: 'center', lineHeight: fs(22), marginBottom: ms(20) },
+  dialogDivider:  { height: 1, backgroundColor: colors.border, marginBottom: ms(12) },
+  loadingRow:     { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: ms(12), paddingVertical: ms(16) },
+  loadingTxt:     { fontSize: fs(14), color: colors.textMuted, fontWeight: weight.label },
 
-  dialogIconWrap: {
-    width: ms(56), height: ms(56), borderRadius: ms(28),
-    backgroundColor: colors.warningSoft,
-    alignSelf: 'center',
-    alignItems: 'center', justifyContent: 'center',
-    marginBottom: ms(16),
-  },
-  dialogTitle: {
-    fontSize: fs(18), fontWeight: weight.heading, color: colors.text,
-    textAlign: 'center', marginBottom: ms(8),
-  },
-  dialogBody: {
-    fontSize: fs(14), color: colors.textMuted,
-    textAlign: 'center', lineHeight: fs(22),
-    marginBottom: ms(20),
-  },
-  dialogDivider: {
-    height: 1, backgroundColor: colors.border, marginBottom: ms(12),
-  },
-  dialogLoadingRow: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-    gap: ms(12), paddingVertical: ms(16),
-  },
-  dialogLoadingTxt: { fontSize: fs(14), color: colors.textMuted, fontWeight: weight.label },
-
-  // Each button's TouchableOpacity wrapper — full width, no extra style on the
-  // touchable itself to avoid Fabric view-hierarchy issues
-  dialogBtnTouch: { marginBottom: ms(8) },
-
-  dialogBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: ms(8),
-    borderRadius: radius.button + 2,
-    paddingVertical: ms(14),
-    minHeight: ms(50),
-  },
-
-  dialogBtnPrimary:    { backgroundColor: colors.primary },
-  dialogBtnPrimaryTxt: { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(15) },
-
+  dialogBtn:          { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: ms(8), borderRadius: radius.button + 2, paddingVertical: ms(14), minHeight: ms(50), marginBottom: ms(8) },
+  dialogBtnPrimary:   { backgroundColor: colors.primary },
+  dialogBtnPrimaryTxt:{ color: '#ffffff', fontWeight: weight.heading, fontSize: fs(15) },
   dialogBtnDanger:    { backgroundColor: colors.dangerSoft, borderWidth: 1.5, borderColor: colors.danger },
   dialogBtnDangerTxt: { color: colors.danger, fontWeight: weight.heading, fontSize: fs(15) },
-
   dialogBtnCancel:    { backgroundColor: colors.neutralSoft },
   dialogBtnCancelTxt: { color: colors.textMuted, fontWeight: weight.label, fontSize: fs(15) },
 });
