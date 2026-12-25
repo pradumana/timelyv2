@@ -104,12 +104,20 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     }
   }, [flashMessage, refreshPending]);
 
-  // Initial count + light polling so silent drains (scheduler, post-punch)
-  // keep the global status bar and every screen's pending count accurate.
+  // Initial count + light polling — only while the app is foregrounded.
   useEffect(() => { void refreshPending(); }, [refreshPending]);
   useEffect(() => {
-    const id = setInterval(() => { void refreshPending(); }, 15_000);
-    return () => clearInterval(id);
+    let id: ReturnType<typeof setInterval> | null = null;
+
+    const start = () => { id = setInterval(() => { void refreshPending(); }, 15_000); };
+    const stop  = () => { if (id !== null) { clearInterval(id); id = null; } };
+
+    start();
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') { start(); void refreshPending(); }
+      else stop();
+    });
+    return () => { stop(); sub.remove(); };
   }, [refreshPending]);
 
   useEffect(() => {
@@ -120,11 +128,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
         return reachable;
       });
     });
-    const onAppState = (status: AppStateStatus) => {
-      if (status === 'active') void refreshPending();
-    };
-    const appSub = AppState.addEventListener('change', onAppState);
-    return () => { onNet(); appSub.remove(); };
+    return () => { onNet(); };
   }, [refreshPending]);
 
   return (

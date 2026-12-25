@@ -9,7 +9,10 @@ import { uuid, idempotencyKeyFor } from '../../lib/ulid';
 import { utcNowIso, istDayKey } from '../../lib/time';
 import { drainOutbox } from '../../sync/engine';
 
-const GPS_TIMEOUT_MS = 10_000;
+// Individual punch: 3 s cap so a latecomer tap never stalls for 10 s indoors.
+// Bulk punch: same 3 s per-attempt inside a 10 s total loop (getBestLocation).
+const GPS_TIMEOUT_MS     = 10_000; // total budget for getBestLocation loop
+const GPS_SINGLE_WAIT_MS = 3_000;  // per-attempt cap used in both paths
 const GPS_ACCURACY_M = 50;
 const GPS_MAX_AGE_MS = 5 * 60_000;
 
@@ -148,11 +151,14 @@ interface LocResult { latitude: number; longitude: number; accuracy: number | nu
 async function getBestLocation(): Promise<LocResult | null> {
   const { status } = await Location.requestForegroundPermissionsAsync();
   if (status !== Location.PermissionStatus.GRANTED) return null;
+
+  // Try to get a fresh fix within the total budget. Each attempt is capped at
+  // GPS_SINGLE_WAIT_MS so we don't block on a single OS call.
   const started = Date.now();
   while (Date.now() - started < GPS_TIMEOUT_MS) {
     const pos = await Promise.race([
       Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), GPS_SINGLE_WAIT_MS)),
     ]);
     if (pos && (pos.coords.accuracy ?? 1e9) <= GPS_ACCURACY_M) {
       return {
@@ -162,6 +168,8 @@ async function getBestLocation(): Promise<LocResult | null> {
       };
     }
   }
+
+  // Fall back to last-known position if it's fresh enough.
   const last = await Location.getLastKnownPositionAsync().catch(() => null);
   if (!last) return null;
   if (Date.now() - last.timestamp > GPS_MAX_AGE_MS) return null;
