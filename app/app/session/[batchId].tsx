@@ -16,7 +16,8 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, Animated, FlatList, RefreshControl, StyleSheet, Text, View,
+  Animated, FlatList, Modal, RefreshControl, StyleSheet,
+  Text, TouchableOpacity, TouchableWithoutFeedback, View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -38,6 +39,92 @@ import AnimatedPressable from '../../src/components/AnimatedPressable';
 import SearchBar from '../../src/components/SearchBar';
 import SkeletonLoader from '../../src/components/SkeletonLoader';
 import Toast from '../../src/components/Toast';
+
+// ─── Confirm dialog (replaces native Alert — styled, Fabric-safe) ────────────
+
+interface DialogConfig {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  confirmVariant: 'danger' | 'primary';
+  iconName: string;
+  onConfirm: () => void;
+}
+
+function ConfirmDialog({
+  config,
+  visible,
+  busy,
+  onCancel,
+}: {
+  config: DialogConfig | null;
+  visible: boolean;
+  busy: boolean;
+  onCancel: () => void;
+}) {
+  if (!config) return null;
+  const isPrimary = config.confirmVariant === 'primary';
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onCancel}
+    >
+      <TouchableWithoutFeedback onPress={onCancel}>
+        <View style={dlg.backdrop}>
+          <TouchableWithoutFeedback>
+            <View style={dlg.card}>
+
+              {/* Icon badge */}
+              <View style={[
+                dlg.iconWrap,
+                { backgroundColor: isPrimary ? colors.primarySoft : colors.dangerSoft },
+              ]}>
+                <Ionicons
+                  name={config.iconName as never}
+                  size={ms(28)}
+                  color={isPrimary ? colors.primary : colors.danger}
+                />
+              </View>
+
+              {/* Text */}
+              <Text style={dlg.title}>{config.title}</Text>
+              <Text style={dlg.body}>{config.body}</Text>
+
+              <View style={dlg.divider} />
+
+              {/* Confirm */}
+              <TouchableOpacity
+                style={[dlg.btn, isPrimary ? dlg.btnPrimary : dlg.btnDanger]}
+                onPress={config.onConfirm}
+                disabled={busy}
+                activeOpacity={0.82}
+              >
+                {busy
+                  ? <Text style={dlg.btnTxtLight}>Working…</Text>
+                  : <Text style={dlg.btnTxtLight}>{config.confirmLabel}</Text>}
+              </TouchableOpacity>
+
+              {/* Cancel */}
+              <TouchableOpacity
+                style={dlg.btnCancel}
+                onPress={onCancel}
+                disabled={busy}
+                activeOpacity={0.7}
+              >
+                <Text style={dlg.btnTxtCancel}>Cancel</Text>
+              </TouchableOpacity>
+
+            </View>
+          </TouchableWithoutFeedback>
+        </View>
+      </TouchableWithoutFeedback>
+    </Modal>
+  );
+}
 
 // ─── Pure helpers ─────────────────────────────────────────────────────────────
 function isActive(m: MemberDto) { return !m.status || m.status === 'active'; }
@@ -195,6 +282,7 @@ export default function SessionScreen() {
   const [busy,          setBusy]          = useState(false);
   const [notice,        setNotice]        = useState<{ text: string; type: 'info'|'warn'|'ok' } | null>(null);
   const [query,         setQuery]         = useState('');
+  const [dialog,        setDialog]        = useState<DialogConfig | null>(null);
   const { triggerSync, refreshPending } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
@@ -335,30 +423,28 @@ export default function SessionScreen() {
       (m) => freshStates.get(m.id)?.punchedIn && !freshStates.get(m.id)?.anyPunchOut,
     );
 
-    Alert.alert(
-      'End Session',
-      present.length
+    setDialog({
+      title: 'End Session',
+      body: present.length
         ? `Punch out ${present.length} present student${present.length !== 1 ? 's' : ''} and end session?`
         : 'All students already left. Mark session as ended?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'End Session', style: 'destructive',
-          onPress: async () => {
-            bulkBusy.current = true;
-            try {
-              if (present.length) await captureBulkPunchOut(present, batch);
-              setSessionEnd(utcNowIso());
-              await refreshStates(freshCache.members);
-              refreshPending();
-              flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
-            } finally {
-              bulkBusy.current = false;
-            }
-          },
-        },
-      ],
-    );
+      confirmLabel: 'End Session',
+      confirmVariant: 'danger',
+      iconName: 'stop-circle-outline',
+      onConfirm: async () => {
+        setDialog(null);
+        bulkBusy.current = true;
+        try {
+          if (present.length) await captureBulkPunchOut(present, batch);
+          setSessionEnd(utcNowIso());
+          await refreshStates(freshCache.members);
+          refreshPending();
+          flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
+        } finally {
+          bulkBusy.current = false;
+        }
+      },
+    });
   }
 
   async function toggleMember(member: MemberDto) {
@@ -391,24 +477,21 @@ export default function SessionScreen() {
           await refreshStates(freshCache.members);
           flash(`${member.firstName} unchecked — marked absent`, 'info');
         } else {
-          Alert.alert(
-            'Mark Absent',
-            `${member.firstName} ${member.lastName ?? ''} has already been synced to the server. Send a correction to mark them absent?`,
-            [
-              { text: 'Cancel', style: 'cancel' },
-              {
-                text: 'Mark Absent',
-                style: 'destructive',
-                onPress: async () => {
-                  await capturePunch({ kind: 'punch_out', member, batch });
-                  refreshPending();
-                  const freshCache = await loadCached();
-                  await refreshStates(freshCache.members);
-                  flash(`${member.firstName} corrected — marked absent`, 'warn');
-                },
-              },
-            ],
-          );
+          setDialog({
+            title: 'Mark Absent',
+            body: `${member.firstName} ${member.lastName ?? ''} has already synced to the server. Send a correction to mark them absent?`,
+            confirmLabel: 'Mark Absent',
+            confirmVariant: 'danger',
+            iconName: 'person-remove-outline',
+            onConfirm: async () => {
+              setDialog(null);
+              await capturePunch({ kind: 'punch_out', member, batch });
+              refreshPending();
+              const freshCache2 = await loadCached();
+              await refreshStates(freshCache2.members);
+              flash(`${member.firstName} corrected — marked absent`, 'warn');
+            },
+          });
         }
       }
     } finally {
@@ -667,6 +750,13 @@ export default function SessionScreen() {
       />
 
       <Toast message={notice?.text ?? null} type={toastType} />
+
+      <ConfirmDialog
+        config={dialog}
+        visible={dialog !== null}
+        busy={busy}
+        onCancel={() => setDialog(null)}
+      />
     </View>
   );
 }
@@ -782,4 +872,65 @@ const styles = StyleSheet.create({
   leftTxt:   { color: colors.neutral, fontSize: fs(10), fontWeight: weight.label },
 
   empty:    { color: colors.textFaint, textAlign: 'center', marginTop: ms(32), fontSize: fs(14), paddingHorizontal: spacing.h },
+});
+
+// ─── Dialog styles (separate sheet — referenced by ConfirmDialog only) ────────
+const dlg = StyleSheet.create({
+  backdrop:  {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: ms(24),
+  },
+  card: {
+    width: '100%',
+    backgroundColor: colors.card,
+    borderRadius: ms(20),
+    paddingTop: ms(28),
+    paddingBottom: ms(16),
+    paddingHorizontal: ms(20),
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.18,
+    shadowRadius: 24,
+    elevation: 12,
+  },
+  iconWrap: {
+    width: ms(56), height: ms(56), borderRadius: ms(28),
+    alignSelf: 'center',
+    alignItems: 'center', justifyContent: 'center',
+    marginBottom: ms(16),
+  },
+  title: {
+    fontSize: fs(18), fontWeight: weight.heading,
+    color: colors.text, textAlign: 'center',
+    marginBottom: ms(8),
+  },
+  body: {
+    fontSize: fs(14), color: colors.textMuted,
+    textAlign: 'center', lineHeight: fs(22),
+    marginBottom: ms(20),
+  },
+  divider: {
+    height: 1, backgroundColor: colors.border, marginBottom: ms(12),
+  },
+  btn: {
+    borderRadius: radius.button + 2,
+    paddingVertical: ms(14),
+    alignItems: 'center', justifyContent: 'center',
+    minHeight: ms(50),
+    marginBottom: ms(8),
+  },
+  btnPrimary: { backgroundColor: colors.primary },
+  btnDanger:  { backgroundColor: colors.danger },
+  btnTxtLight:{ color: '#ffffff', fontWeight: weight.heading, fontSize: fs(15) },
+  btnCancel:  {
+    borderRadius: radius.button + 2,
+    paddingVertical: ms(13),
+    alignItems: 'center', justifyContent: 'center',
+    backgroundColor: colors.neutralSoft,
+    minHeight: ms(48),
+  },
+  btnTxtCancel: { color: colors.textMuted, fontWeight: weight.label, fontSize: fs(15) },
 });
