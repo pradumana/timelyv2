@@ -12,7 +12,7 @@ import {
   createContext, useCallback, useContext, useEffect, useRef, useState,
   type ReactNode,
 } from 'react';
-import { AppState, type AppStateStatus } from 'react-native';
+import { AppState } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
 import { pendingCount } from '../db/outbox';
 import { drainOutbox, type DrainReport } from './engine';

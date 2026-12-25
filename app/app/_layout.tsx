@@ -8,6 +8,7 @@ import { ensureSchedulerRegistered } from '../src/sync/scheduler';
 import { SyncProvider } from '../src/sync/SyncContext';
 import SyncBar from '../src/components/SyncBar';
 import SkeletonLoader from '../src/components/SkeletonLoader';
+import ErrorBoundary from '../src/components/ErrorBoundary';
 import { useSession } from '../src/auth/useSession';
 import { colors, fs, ms, weight } from '../src/components/theme';
 
@@ -56,9 +57,11 @@ function AppShell() {
 
 export default function RootLayout() {
   return (
-    <SafeAreaProvider>
-      <AppShell />
-    </SafeAreaProvider>
+    <ErrorBoundary>
+      <SafeAreaProvider>
+        <AppShell />
+      </SafeAreaProvider>
+    </ErrorBoundary>
   );
 }
 
