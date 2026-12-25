@@ -11,6 +11,9 @@ import SkeletonLoader from '../src/components/SkeletonLoader';
 import ErrorBoundary from '../src/components/ErrorBoundary';
 import { useSession } from '../src/auth/useSession';
 import { colors, fs, ms, weight } from '../src/components/theme';
+import { getActiveUrl } from '../src/server/profiles';
+import { setCurrentApiUrl } from '../src/api/config';
+import { updateClientBaseUrl } from '../src/api/client';
 
 function SplashScreen() {
   return (
@@ -33,6 +36,15 @@ function AppShell() {
   useEffect(() => {
     if (ready) void ensureSchedulerRegistered();
   }, [ready]);
+
+  // Load active server profile URL and apply it to both the HTTP client
+  // and the token-refresh fetch before any network call is made.
+  useEffect(() => {
+    void getActiveUrl().then((url) => {
+      setCurrentApiUrl(url);
+      updateClientBaseUrl(url);
+    });
+  }, []);
 
   if (!ready) return <SplashScreen />;
 

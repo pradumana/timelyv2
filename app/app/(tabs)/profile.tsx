@@ -241,6 +241,16 @@ export default function ProfileScreen() {
       {/* Footer — plain TouchableOpacity, no Animated.View child */}
       <View style={styles.footer}>
         <TouchableOpacity
+          style={styles.settingsRow}
+          onPress={() => router.push('/settings' as never)}
+          activeOpacity={0.7}
+        >
+          <Ionicons name="server-outline" size={ms(18)} color={colors.primary} />
+          <Text style={styles.settingsRowTxt}>Server settings</Text>
+          <Ionicons name="chevron-forward" size={ms(16)} color={colors.textMuted} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
           style={styles.logoutBtn}
           onPress={signOut}
           disabled={busy}
@@ -306,7 +316,9 @@ const styles = StyleSheet.create({
   pendingPillTxt: { fontSize: fs(12), fontWeight: weight.label, flexShrink: 1 },
   hint:      { fontSize: fs(12), color: colors.textFaint, lineHeight: fs(18) },
 
-  footer:    { paddingHorizontal: spacing.h, paddingBottom: ms(12), paddingTop: ms(8), backgroundColor: colors.bg },
+  footer:    { paddingHorizontal: spacing.h, paddingBottom: ms(12), paddingTop: ms(8), backgroundColor: colors.bg, gap: ms(10) },
+  settingsRow:{ flexDirection: 'row', alignItems: 'center', gap: ms(10), backgroundColor: colors.card, borderRadius: radius.card, paddingVertical: ms(14), paddingHorizontal: ms(16), ...shadow.card },
+  settingsRowTxt: { flex: 1, fontSize: fs(15), color: colors.text, fontWeight: weight.label },
   logoutBtn: {
     backgroundColor: colors.danger, borderRadius: radius.card,
     minHeight: ms(54), flexDirection: 'row',

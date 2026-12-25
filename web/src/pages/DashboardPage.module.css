@@ -1,0 +1,17 @@
+.root { max-width: 800px; }
+.center { display: flex; align-items: center; justify-content: center; padding: 3rem; }
+.heading { font-size: 1.375rem; font-weight: 700; color: var(--text); margin-bottom: .25rem; }
+.sub { color: var(--text-muted); font-size: .875rem; margin-bottom: 1.5rem; }
+.statGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+.statCard { background: var(--card); border-radius: 12px; padding: 1.125rem; display: flex; align-items: center; gap: .875rem; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+.statIcon { width: 44px; height: 44px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 1.25rem; flex-shrink: 0; }
+.statValue { font-size: 1.5rem; font-weight: 800; color: var(--text); line-height: 1.2; }
+.statLabel { font-size: .8125rem; color: var(--text-muted); }
+.card { background: var(--card); border-radius: 12px; padding: 1.25rem; box-shadow: 0 1px 4px rgba(0,0,0,.06); margin-bottom: 1rem; }
+.cardTitle { font-size: .9375rem; font-weight: 700; margin-bottom: 1rem; }
+.distRow { display: flex; align-items: center; gap: .75rem; margin-bottom: .625rem; }
+.distLabel { width: 90px; font-size: .8125rem; color: var(--text-muted); flex-shrink: 0; }
+.barTrack { flex: 1; height: 8px; background: var(--border); border-radius: 4px; overflow: hidden; }
+.barFill { height: 100%; border-radius: 4px; transition: width .4s; }
+.distPct { width: 36px; text-align: right; font-size: .8125rem; font-weight: 600; color: var(--text-muted); }
+.alertBox { background: var(--warning-soft); border: 1px solid #fcd34d; border-radius: 10px; padding: .875rem 1rem; display: flex; gap: .625rem; font-size: .875rem; color: #92400e; }

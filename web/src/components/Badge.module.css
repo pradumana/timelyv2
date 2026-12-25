@@ -1,0 +1,6 @@
+.badge { display: inline-block; padding: .15rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; }
+.primary { background: var(--primary-soft); color: var(--primary); }
+.success { background: var(--success-soft); color: var(--success); }
+.danger  { background: var(--danger-soft);  color: var(--danger);  }
+.warning { background: var(--warning-soft); color: var(--warning); }
+.neutral { background: var(--neutral-soft); color: var(--neutral); }

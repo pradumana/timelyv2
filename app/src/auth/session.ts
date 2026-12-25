@@ -1,5 +1,5 @@
 import * as SecureStore from 'expo-secure-store';
-import { API_BASE_URL } from '../api/config';
+import { CURRENT_API_URL } from '../api/config';
 import type { AuthResponse, SessionUser } from '../api/types';
 
 // Tokens live in Keychain/Keystore — never in AsyncStorage (legacy defect S4).
@@ -122,7 +122,7 @@ class Session {
 
     let res: Response;
     try {
-      res = await fetch(`${API_BASE_URL}/v1/auth/refresh`, {
+      res = await fetch(`${CURRENT_API_URL}/v1/auth/refresh`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refreshToken: refresh }),

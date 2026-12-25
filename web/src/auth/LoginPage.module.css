@@ -1,0 +1,12 @@
+.root { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: var(--bg); padding: 1rem; }
+.card { background: var(--card); border-radius: 16px; padding: 2.5rem 2rem; width: 100%; max-width: 400px; box-shadow: 0 4px 24px rgba(0,0,0,.08); text-align: center; }
+.logo { width: 72px; height: 72px; border-radius: 50%; background: var(--primary); color: #fff; font-size: 2rem; font-weight: 800; display: flex; align-items: center; justify-content: center; margin: 0 auto 1rem; }
+.title { font-size: 1.5rem; font-weight: 700; color: var(--text); margin: 0 0 .25rem; }
+.subtitle { color: var(--text-muted); font-size: .875rem; margin: 0 0 1.5rem; }
+.form { display: flex; flex-direction: column; gap: .875rem; text-align: left; }
+.label { display: flex; flex-direction: column; gap: .3rem; font-size: .8125rem; font-weight: 600; color: var(--text-muted); }
+.input { padding: .625rem .75rem; border: 1.5px solid var(--border); border-radius: 8px; font-size: .9375rem; color: var(--text); outline: none; transition: border-color .15s; }
+.input:focus { border-color: var(--primary); }
+.error { color: var(--danger); font-size: .8125rem; margin: 0; }
+.btn { padding: .875rem; background: var(--primary); color: #fff; border: none; border-radius: 8px; font-size: 1rem; font-weight: 700; cursor: pointer; margin-top: .25rem; transition: opacity .15s; }
+.btn:disabled { opacity: .7; cursor: not-allowed; }

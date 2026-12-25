@@ -1,0 +1,33 @@
+// DTOs mirroring backend/src/Timely.Api/Admin/AdminEndpoints.cs
+
+export interface LoginRequest { employeeCode: string; password: string }
+export interface AuthResponse { accessToken: string; refreshToken: string; accessTokenExpiresAt: string }
+
+export interface UserSummary { id: string; employeeCode: string; fullName: string; role: string; createdAt: string }
+export interface CreateUserRequest { employeeCode: string; fullName: string; role: string; password: string }
+
+export interface BatchRef { id: string; code: string; name: string }
+export interface TrainerSummary { id: string; employeeCode: string; fullName: string; createdAt: string; assignedBatches: BatchRef[] }
+
+export interface CenterDto { id: string; code: string; name: string; latitude?: number; longitude?: number; geofenceRadiusMeters?: number }
+export interface CreateCenterRequest { code: string; name: string; latitude?: number; longitude?: number; geofenceRadiusMeters?: number }
+
+export interface BatchRow {
+  id: string; code: string; name: string; centerId: string;
+  centerCode: string; centerName: string;
+  startsOn: string; endsOn?: string | null;
+  memberCount: number; trainerCount: number; updatedAt: string
+}
+export interface CreateBatchRequest { code: string; name: string; centerId: string; startsOn: string; endsOn?: string }
+
+export interface MemberRow { id: string; code: string; firstName: string; lastName?: string | null; status?: string | null; batchId: string; updatedAt: string }
+export interface MemberPage { items: MemberRow[]; page: number; pageSize: number; total: number }
+export interface CreateMemberRequest { code: string; firstName: string; lastName?: string; status?: string }
+
+export interface AttendanceSummary {
+  memberId: string; memberCode: string; firstName: string; lastName?: string | null;
+  day: string; status: string; firstIn?: string | null; lastOut?: string | null
+}
+export interface AttendanceReport { rows: AttendanceSummary[]; page: number; pageSize: number; total: number }
+
+export interface SyncStats { total: number; synced: number; pending: number; failed: number; quarantined: number }

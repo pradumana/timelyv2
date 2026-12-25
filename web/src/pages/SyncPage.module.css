@@ -1,0 +1,15 @@
+.root { max-width: 960px; }
+.heading { font-size: 1.375rem; font-weight: 700; }
+.sub { color: var(--text-muted); font-size: .875rem; margin: .2rem 0 1.5rem; }
+.statGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .875rem; margin-bottom: 2rem; }
+.statCard { background: var(--card); border-radius: 10px; padding: 1rem; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+.statVal { font-size: 1.75rem; font-weight: 800; line-height: 1.2; }
+.statLbl { font-size: .8125rem; color: var(--text-muted); margin-top: .2rem; }
+.sectionTitle { font-size: 1rem; font-weight: 700; margin-bottom: .3rem; }
+.sectionSub { color: var(--text-muted); font-size: .875rem; margin-bottom: 1rem; }
+.empty { background: var(--success-soft); color: var(--success); border-radius: 10px; padding: 1.25rem; font-size: .9375rem; font-weight: 600; }
+.tableWrap { overflow-x: auto; border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+.table { width: 100%; border-collapse: collapse; background: var(--card); font-size: .875rem; }
+.table th { padding: .625rem 1rem; text-align: left; font-size: .8125rem; font-weight: 600; color: var(--text-muted); background: var(--neutral-soft); border-bottom: 1px solid var(--border); }
+.table td { padding: .625rem 1rem; border-bottom: 1px solid #f1f5f9; }
+.mono { font-family: monospace; font-size: .8125rem; }
