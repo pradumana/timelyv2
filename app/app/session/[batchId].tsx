@@ -267,7 +267,7 @@ export default function SessionScreen() {
     }
   }, [batchId, refreshStates]);
 
-  useEffect(() => { void reload(); }, [syncEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Grace countdown ────────────────────────────────────────────────────────
   useEffect(() => {
