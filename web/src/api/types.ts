@@ -31,3 +31,33 @@ export interface AttendanceSummary {
 export interface AttendanceReport { rows: AttendanceSummary[]; page: number; pageSize: number; total: number }
 
 export interface SyncStats { total: number; synced: number; pending: number; failed: number; quarantined: number }
+
+// ── Batch Tracker ─────────────────────────────────────────────────────────────
+export interface TrackerCell {
+  day: string;
+  status: 'present' | 'absent' | 'partial' | 'holiday' | 'future';
+  firstIn?: string | null;
+  lastOut?: string | null;
+}
+export interface TrackerMemberRow {
+  memberId: string;
+  memberCode: string;
+  firstName: string;
+  lastName?: string | null;
+  memberStatus: string | null;
+  totalDays: number;
+  presentDays: number;
+  attendancePct: number;
+  cells: TrackerCell[];  // one per date in the range, ordered ascending
+}
+export interface BatchTrackerReport {
+  batchId: string;
+  batchCode: string;
+  batchName: string;
+  centerName: string;
+  from: string;
+  to: string;
+  dates: string[];         // ISO date strings for the columns
+  members: TrackerMemberRow[];
+  generatedAt: string;
+}

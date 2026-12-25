@@ -13,22 +13,24 @@
 .sidebarFooter { padding: .875rem 1rem; border-top: 1px solid var(--border); }
 .userRow { display: flex; align-items: center; gap: .5rem; }
 .userAvatar { width: 30px; height: 30px; border-radius: 50%; background: var(--primary); color: #fff; font-size: .75rem; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-.userName { flex: 1; font-size: .8125rem; font-weight: 600; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.logoutBtn { background: none; border: none; color: var(--text-muted); font-size: .75rem; cursor: pointer; padding: .25rem; border-radius: 4px; }
+.userInfo { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.userName { font-size: .8125rem; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.userRole { font-size: .6875rem; color: var(--text-muted); text-transform: capitalize; }
+.logoutBtn { background: none; border: none; color: var(--text-muted); font-size: .75rem; cursor: pointer; padding: .25rem; border-radius: 4px; flex-shrink: 0; }
 .logoutBtn:hover { color: var(--danger); }
 
 /* Main area */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-.topBar { padding: .875rem 1.5rem; border-bottom: 1px solid var(--border); background: var(--card); font-size: .9375rem; font-weight: 600; color: var(--text); position: sticky; top: 0; z-index: 10; }
+.topBar { padding: .875rem 1.5rem; border-bottom: 1px solid var(--border); background: var(--card); position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: .75rem; }
+.topBarTitle { font-size: .9375rem; font-weight: 600; color: var(--text); }
 .content { flex: 1; padding: 1.5rem; overflow-y: auto; }
 
 /* Hamburger (mobile) */
-.hamburger { display: none; background: none; border: none; font-size: 1.25rem; padding: .25rem .5rem; cursor: pointer; color: var(--text); }
+.hamburger { display: none; background: none; border: none; font-size: 1.25rem; padding: .25rem .5rem; cursor: pointer; color: var(--text); flex-shrink: 0; }
 
 @media (max-width: 768px) {
   .sidebar { position: fixed; left: 0; top: 0; z-index: 100; transform: translateX(-100%); transition: transform .22s; box-shadow: 2px 0 16px rgba(0,0,0,.1); }
   .sidebar.open { transform: translateX(0); }
   .hamburger { display: block; }
-  .topBar { display: flex; align-items: center; gap: .75rem; }
   .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 99; }
 }

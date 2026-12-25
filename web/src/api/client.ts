@@ -72,6 +72,7 @@ export const api = {
   centers: {
     list:   () => http.get('/v1/admin/centers').then(r => r.data),
     create: (body: unknown) => http.post('/v1/admin/centers', body).then(r => r.data),
+    update: (id: string, body: unknown) => http.put(`/v1/admin/centers/${id}`, body).then(r => r.data),
   },
   batches: {
     list:          () => http.get('/v1/admin/batches').then(r => r.data),
@@ -82,8 +83,17 @@ export const api = {
       http.post(`/v1/admin/batches/${batchId}/members`, body).then(r => r.data),
   },
   attendance: {
-    report: (params: { batchId?: string; from?: string; to?: string; page?: number }) =>
+    report: (params: { batchId?: string; from?: string; to?: string; page?: number; pageSize?: number }) =>
       http.get('/v1/admin/attendance', { params }).then(r => r.data),
+  },
+  tracker: {
+    /**
+     * Fetch the full tracker report for a batch over a date range.
+     * Falls back to building it client-side from the attendance report
+     * if the backend doesn't expose a dedicated /tracker endpoint yet.
+     */
+    report: (batchId: string, from: string, to: string) =>
+      http.get('/v1/admin/tracker', { params: { batchId, from, to } }).then(r => r.data),
   },
   sync: {
     stats:       () => http.get('/v1/admin/sync/stats').then(r => r.data),

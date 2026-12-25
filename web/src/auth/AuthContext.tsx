@@ -1,7 +1,14 @@
 import { createContext, useContext, useState, useEffect, type ReactNode } from 'react';
 import { api } from '../api/client';
 
-interface AuthUser { employeeCode: string; fullName: string; role: string }
+export interface AuthUser {
+  id: string;
+  employeeCode: string;
+  fullName: string;
+  role: string;
+  /** null = admin (no restriction); string[] = trainer's assigned batch IDs */
+  assignedBatchIds: string[] | null;
+}
 
 interface AuthCtx {
   user: AuthUser | null;
@@ -17,8 +24,14 @@ function decodeUser(token: string): AuthUser | null {
     const part = token.split('.')[1];
     if (!part) return null;
     const json = atob(part.replace(/-/g, '+').replace(/_/g, '/') + '==');
-    const c = JSON.parse(json) as Record<string, string>;
-    return { employeeCode: c.emp ?? '', fullName: c.name ?? c.emp ?? '', role: c.role ?? '' };
+    const c = JSON.parse(json) as Record<string, unknown>;
+    return {
+      id:               String(c.sub ?? c.userId ?? ''),
+      employeeCode:     String(c.emp ?? ''),
+      fullName:         String(c.name ?? c.emp ?? ''),
+      role:             String(c.role ?? ''),
+      assignedBatchIds: Array.isArray(c.batches) ? (c.batches as string[]) : null,
+    };
   } catch { return null; }
 }
 

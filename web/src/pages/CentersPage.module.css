@@ -1,0 +1,15 @@
+.root { max-width: 960px; }
+.center { display: flex; align-items: center; justify-content: center; padding: 3rem; }
+.header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 1.5rem; gap: 1rem; flex-wrap: wrap; }
+.heading { font-size: 1.375rem; font-weight: 700; }
+.sub { color: var(--text-muted); font-size: .875rem; margin-top: .2rem; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 1rem; }
+.card { background: var(--card); border-radius: 12px; padding: 1.125rem; box-shadow: 0 1px 4px rgba(0,0,0,.06); display: flex; flex-direction: column; gap: .5rem; }
+.cardTop { display: flex; align-items: center; gap: .625rem; }
+.codeChip { background: var(--primary-soft); color: var(--primary); font-size: .75rem; font-weight: 700; padding: .2rem .6rem; border-radius: 999px; flex-shrink: 0; }
+.name { font-weight: 600; font-size: .9375rem; color: var(--text); }
+.gps { font-size: .8125rem; color: var(--text-muted); }
+.geofence { color: var(--text-faint); }
+.editBtn { align-self: flex-start; background: none; border: 1.5px solid var(--border); color: var(--text-muted); font-size: .8125rem; font-weight: 600; padding: .3rem .75rem; border-radius: 7px; cursor: pointer; margin-top: .25rem; transition: border-color .15s, color .15s; }
+.editBtn:hover { border-color: var(--primary); color: var(--primary); }
+.empty { color: var(--text-faint); font-size: .9375rem; padding: 1rem 0; }

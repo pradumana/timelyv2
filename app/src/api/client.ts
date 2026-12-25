@@ -2,16 +2,21 @@ import axios, { AxiosError, type AxiosInstance } from 'axios';
 import type {
   AuthResponse, BatchResponse, DayRow, LoginRequest, ReferenceResponse,
 } from './types';
-import { API_BASE_URL } from './config';
+import { CURRENT_API_URL } from './config';
 import { session } from '../auth/session';
 
 export interface PresignResponse { uploadUrl: string; objectKey: string } // kept for type compat — remove after full rollout
 
 const http: AxiosInstance = axios.create({
-  baseURL: API_BASE_URL,
+  baseURL: CURRENT_API_URL,
   timeout: 20_000, // explicit client timeout — legacy app shipped without one
   headers: { 'Content-Type': 'application/json' },
 });
+
+/** Update the axios instance's base URL after a profile switch. */
+export function updateClientBaseUrl(url: string): void {
+  http.defaults.baseURL = url;
+}
 
 // Single refresh queue: parallel 401s share one rotation round-trip.
 let refreshing: Promise<void> | null = null;

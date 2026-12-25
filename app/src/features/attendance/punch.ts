@@ -2,7 +2,7 @@ import * as Location from 'expo-location';
 import { api } from '../../api/client';
 import {
   attachEnrichment, enqueuePunch, enqueuePunches, pendingCount,
-  recordSessionStart, getSessionStart,
+  recordSessionStart, getSessionStart, todayPunchStates,
 } from '../../db/outbox';
 import type { AttendanceEventIn, BatchDto, MemberDto, PunchKind } from '../../api/types';
 import { uuid, idempotencyKeyFor } from '../../lib/ulid';
@@ -109,6 +109,79 @@ export async function captureBulkPunchIn(
   await enqueuePunches(events);
   void enrichBulkThenSync(events.map((e) => e.id)).catch(() => undefined);
   return events.map((e) => e.id);
+}
+
+/**
+ * Multi-select punch-in — trainer selects several students and marks them
+ * present with ONE shared GPS fix and ONE shared class photo.
+ *
+ * Flow:
+ *   1. Enqueue a punch_in for every eligible member (already-present and
+ *      already-left members are excluded by the caller — we guard here too).
+ *   2. Fire GPS enrichment and photo upload concurrently, then attach results
+ *      to every event in a single pass, then drain the outbox.
+ *
+ * Returns the event IDs created so the caller can share the photo.
+ * The photoEventId is the event whose photo upload result gets cloned to all
+ * others via attachEnrichment — we capture it once and stamp every event.
+ */
+export async function captureMultiPunchIn(
+  members: MemberDto[],
+  batch: BatchDto,
+  photoUri: string | null,
+): Promise<{ eventIds: string[]; skipped: number }> {
+  if (members.length === 0) return { eventIds: [], skipped: 0 };
+
+  const now    = utcNowIso();
+  const istDay = istDayKey(now);
+
+  // Guard: skip members who are already punched in today (race condition safety).
+  const freshStates = await todayPunchStates(members.map((m) => m.id), istDay);
+  const eligible = members.filter((m) => {
+    const s = freshStates.get(m.id);
+    return !s?.punchedIn; // already-left members also have punchedIn=true
+  });
+  const skipped = members.length - eligible.length;
+  if (eligible.length === 0) return { eventIds: [], skipped };
+
+  const sessionStart = await getSessionStart(batch.id, istDay);
+
+  const events = eligible.map((m) =>
+    newEvent('punch_in', m, batch, null, punchInReason(sessionStart, now)),
+  );
+  await enqueuePunches(events);
+  const eventIds = events.map((e) => e.id);
+
+  // Enrich all events with GPS + shared photo concurrently — best-effort.
+  void (async () => {
+    try {
+      const [loc, photoKey] = await Promise.all([
+        getBestLocation().catch(() => null),
+        (photoUri && eventIds.length > 0)
+          ? uploadPhotoForEvent(eventIds[0]!, photoUri)
+          : Promise.resolve(null),
+      ]);
+      await Promise.all(eventIds.map((id) =>
+        attachEnrichment(id, {
+          ...(loc ? { latitude: loc.latitude, longitude: loc.longitude, gpsAccuracyMeters: loc.accuracy } : {}),
+          ...(photoKey ? { photoObjectKey: photoKey } : {}),
+        }).catch(() => undefined),
+      ));
+    } catch { /* best-effort */ }
+    await drainOutbox().catch(() => undefined);
+  })();
+
+  return { eventIds, skipped };
+}
+
+/** Upload a photo URI and return the server object key, or null on failure. */
+async function uploadPhotoForEvent(eventId: string, localUri: string): Promise<string | null> {
+  try {
+    const { objectKey } = await api.uploadPhoto(eventId, localUri);
+    return objectKey;
+  } catch {
+    return null;
+  }
 }
 
 /**

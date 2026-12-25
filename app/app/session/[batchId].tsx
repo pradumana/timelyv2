@@ -16,13 +16,15 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Animated, FlatList, Modal, RefreshControl, StyleSheet,
+  Animated, Modal, StyleSheet,
   Text, TouchableOpacity, TouchableWithoutFeedback, View,
-} from 'react-native';import { useLocalSearchParams, useRouter } from 'expo-router';
+} from 'react-native';
+import { FlashList } from '@shopify/flash-list';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import type { BatchDto, MemberDto } from '../../src/api/types';
 import {
-  captureBulkPunchIn, captureBulkPunchOut, capturePunch, GRACE_MINUTES,
+  captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, GRACE_MINUTES,
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
@@ -32,6 +34,8 @@ import {
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
 import { captureAndUploadPhoto } from '../../src/features/photos/photoCapture';
+import * as Camera from 'expo-camera';
+import * as ImagePicker from 'expo-image-picker';
 import { colors, fs, ms, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedCheckbox from '../../src/components/AnimatedCheckbox';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
@@ -198,26 +202,55 @@ const HeaderRow = memo(function HeaderRow({ title }: { title: string }) {
 });
 
 const MemberRow = memo(function MemberRow({
-  item, onToggle,
+  item, onToggle, onSelectToggle, selected, sessionOpen, sessionEnded,
 }: {
   item: Extract<SessionRow, { kind: 'member' }>;
-  onToggle: (member: MemberDto) => void;
+  onToggle: (member: MemberDto) => void;        // uncheck a present student
+  onSelectToggle: (member: MemberDto) => void;  // tap an absent student → add/remove from selection
+  selected: boolean;
+  sessionOpen: boolean;
+  sessionEnded: boolean;
 }) {
   const cbState: 'checked' | 'unchecked' | 'left' =
     item.left    ? 'left'    :
     item.checked ? 'checked' : 'unchecked';
 
+  // Absent + active + session open + not ended = selectable for multi-mark
+  const isAbsentSelectable = !item.checked && !item.left && !item.rowDimmed && sessionOpen && !sessionEnded;
+  // Already-present (but not left) = tappable to uncheck
+  const isPresentUncheckable = item.checked && !item.left && !sessionEnded;
+
   const histColor = item.histPct == null ? colors.textFaint
     : item.histPct >= 75 ? colors.success : item.histPct >= 50 ? colors.warning : colors.danger;
 
+  function handlePress() {
+    if (isAbsentSelectable) {
+      onSelectToggle(item.member);
+    } else if (isPresentUncheckable) {
+      onToggle(item.member);
+    }
+    // left / ended / inactive → no-op
+  }
+
   return (
     <AnimatedPressable
-      style={[styles.row, item.rowDimmed && styles.rowInactive]}
-      onPress={() => !item.rowDisabled && onToggle(item.member)}
-      activeOpacity={item.rowDisabled ? 1 : 0.75}
-      disabled={item.rowDisabled}
+      style={[
+        styles.row,
+        item.rowDimmed && styles.rowInactive,
+        selected && styles.rowSelected,
+      ]}
+      onPress={handlePress}
+      activeOpacity={(!isAbsentSelectable && !isPresentUncheckable) ? 1 : 0.75}
+      disabled={false}
     >
-      <AnimatedCheckbox state={cbState} size={ms(26)} />
+      {/* Absent rows show selection circle; present/left rows show the checkbox */}
+      {isAbsentSelectable ? (
+        <View style={[styles.selectionCircle, selected && styles.selectionCircleActive]}>
+          {selected && <Ionicons name="checkmark" size={ms(14)} color="#ffffff" />}
+        </View>
+      ) : (
+        <AnimatedCheckbox state={cbState} size={ms(26)} />
+      )}
 
       <View style={{ flex: 1, minWidth: 0 }}>
         <View style={styles.nameRow}>
@@ -267,6 +300,58 @@ const MemberRow = memo(function MemberRow({
   );
 });
 
+// ─── Selection action bar ─────────────────────────────────────────────────────
+
+function SelectionBar({
+  count,
+  totalAbsent,
+  onCancel,
+  onSelectAll,
+  onMarkPresent,
+  busy,
+  disabled,
+}: {
+  count: number;
+  totalAbsent: number;
+  onCancel: () => void;
+  onSelectAll: () => void;
+  onMarkPresent: () => void;
+  busy: boolean;
+  disabled: boolean;
+}) {
+  const allSelected = count > 0 && count === totalAbsent;
+  return (
+    <View style={sel.bar}>
+      <TouchableOpacity
+        onPress={onCancel}
+        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+        style={sel.cancelBtn}
+      >
+        <Ionicons name="close" size={ms(20)} color={colors.textSoft} />
+      </TouchableOpacity>
+
+      <View style={sel.mid}>
+        <Text style={sel.countTxt}>{count} selected</Text>
+        {totalAbsent > 0 && !allSelected && (
+          <TouchableOpacity onPress={onSelectAll} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            <Text style={sel.selectAllTxt}>Select all {totalAbsent}</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+
+      <TouchableOpacity
+        style={[sel.markBtn, (disabled || busy || count === 0) && sel.markBtnDisabled]}
+        onPress={onMarkPresent}
+        disabled={disabled || busy || count === 0}
+        activeOpacity={0.8}
+      >
+        <Ionicons name="camera" size={ms(16)} color="#ffffff" />
+        <Text style={sel.markTxt}>{busy ? 'Working…' : 'Mark Present'}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 export default function SessionScreen() {
   const { batchId } = useLocalSearchParams<{ batchId: string }>();
@@ -283,6 +368,8 @@ export default function SessionScreen() {
   const [query,         setQuery]         = useState('');
   const [dialog,        setDialog]        = useState<DialogConfig | null>(null);
   const [filterAbsent,  setFilterAbsent]  = useState(false);
+  const [selection,     setSelection]     = useState<Set<string>>(new Set());
+  const [multiBusy,     setMultiBusy]     = useState(false);
   const { triggerSync, refreshPending } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
@@ -388,11 +475,10 @@ export default function SessionScreen() {
 
   async function startSession() {
     if (bulkBusy.current || !batch) return;
-    const freshCache  = await loadCached();
-    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id);
     const today       = istDayKey(utcNowIso());
-    const freshStates = await todayPunchStates(freshActive.map((m) => m.id), today);
-    const unmarked    = freshActive.filter((m) => !freshStates.get(m.id)?.punchedIn);
+    const freshStates = await todayPunchStates(members.map((m) => m.id), today);
+    const activeNow   = members.filter(isActive);
+    const unmarked    = activeNow.filter((m) => !freshStates.get(m.id)?.punchedIn);
 
     if (unmarked.length === 0 && sessionOpen) {
       flash('All students already marked present.', 'ok'); return;
@@ -400,14 +486,14 @@ export default function SessionScreen() {
 
     bulkBusy.current = true;
     try {
-      await captureBulkPunchIn(unmarked.length ? unmarked : freshActive, batch);
+      await captureBulkPunchIn(unmarked.length ? unmarked : activeNow, batch);
       const start = await getSessionStart(batch.id, today);
       setSessionStart(start);
       setSessionEnd(null);
-      await refreshStates(freshCache.members);
+      await refreshStates(members);
       refreshPending();
       triggerSync();
-      flash(`${unmarked.length || freshActive.length} students checked present — grace window open`, 'ok');
+      flash(`${unmarked.length || activeNow.length} students checked present — grace window open`, 'ok');
     } finally {
       bulkBusy.current = false;
     }
@@ -415,11 +501,9 @@ export default function SessionScreen() {
 
   async function endSession() {
     if (bulkBusy.current || !batch) return;
-    const freshCache  = await loadCached();
-    const freshActive = freshCache.members.filter((m) => m.batchId === batch.id);
     const today       = istDayKey(utcNowIso());
-    const freshStates = await todayPunchStates(freshActive.map((m) => m.id), today);
-    const present     = freshActive.filter(
+    const freshStates = await todayPunchStates(members.map((m) => m.id), today);
+    const present     = members.filter(isActive).filter(
       (m) => freshStates.get(m.id)?.punchedIn && !freshStates.get(m.id)?.anyPunchOut,
     );
 
@@ -437,7 +521,7 @@ export default function SessionScreen() {
         try {
           if (present.length) await captureBulkPunchOut(present, batch);
           setSessionEnd(utcNowIso());
-          await refreshStates(freshCache.members);
+          await refreshStates(members);
           refreshPending();
           flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
         } finally {
@@ -461,8 +545,8 @@ export default function SessionScreen() {
         refreshPending();
         triggerSync();
         void captureAndUploadPhoto(outcome.eventId).catch(() => null);
-        const freshCache = await loadCached();
-        await refreshStates(freshCache.members);
+        // Members don't change mid-session — only re-read punch states, not the full cache
+        await refreshStates(members);
         if (graceClosed && sessionStart) {
           const diffMin = (Date.now() - new Date(sessionStart).getTime()) / 60_000;
           const lateMin = Math.round(diffMin - GRACE_MINUTES);
@@ -473,8 +557,7 @@ export default function SessionScreen() {
         const voided = await voidPunchIn(member.id, today);
         if (voided) {
           refreshPending();
-          const freshCache = await loadCached();
-          await refreshStates(freshCache.members);
+          await refreshStates(members);
           flash(`${member.firstName} unchecked — marked absent`, 'info');
         } else {
           setDialog({
@@ -487,8 +570,7 @@ export default function SessionScreen() {
               setDialog(null);
               await capturePunch({ kind: 'punch_out', member, batch });
               refreshPending();
-              const freshCache2 = await loadCached();
-              await refreshStates(freshCache2.members);
+              await refreshStates(members);
               flash(`${member.firstName} corrected — marked absent`, 'warn');
             },
           });
@@ -502,6 +584,104 @@ export default function SessionScreen() {
   const handleToggle = useCallback((member: MemberDto) => { void toggleMember(member); }, [
     batch, sessionEnded, punchStates, graceClosed, sessionStart,
   ]);
+
+  // ── Multi-select: tap absent students to build a selection, then mark all present with one class photo ──
+  const selectionMode = selection.size > 0;
+
+  const toggleSelect = useCallback((member: MemberDto) => {
+    // Guard: only absent + active students can be selected
+    const ps = punchStates.get(member.id);
+    if (ps?.punchedIn || !isActive(member)) return;
+    setSelection((prev) => {
+      const next = new Set(prev);
+      if (next.has(member.id)) next.delete(member.id);
+      else next.add(member.id);
+      return next;
+    });
+  }, [punchStates]);
+
+  const clearSelection = useCallback(() => setSelection(new Set()), []);
+
+  // Select every currently-absent active student at once
+  const selectAllAbsent = useCallback(() => {
+    const absentIds = members
+      .filter((m) => isActive(m) && !punchStates.get(m.id)?.punchedIn && sessionOpen && !sessionEnded)
+      .map((m) => m.id);
+    setSelection(new Set(absentIds));
+  }, [members, punchStates, sessionOpen, sessionEnded]);
+
+  /**
+   * Mark all selected absent students present.
+   * Photo is REQUIRED — if the trainer cancels the camera we abort with a message.
+   * GPS is best-effort — if it fails the punch still records.
+   */
+  async function markSelectionPresent() {
+    if (!batch || !sessionOpen || sessionEnded || multiBusy) return;
+    if (selection.size === 0) return;
+
+    // Re-resolve members from current state (race-condition guard: a student
+    // may have been marked present by the bulk-start between selection and confirm)
+    const selectedMembers = members.filter(
+      (m) => selection.has(m.id) && isActive(m) && !punchStates.get(m.id)?.punchedIn,
+    );
+    if (selectedMembers.length === 0) {
+      flash('All selected students are already present.', 'warn');
+      clearSelection();
+      return;
+    }
+
+    setMultiBusy(true);
+    try {
+      // ── Camera: photo is required for multi-mark ──────────────────────────
+      let photoUri: string | null = null;
+      try {
+        const { status } = await Camera.Camera.requestCameraPermissionsAsync();
+        if (status !== Camera.PermissionStatus.GRANTED) {
+          flash('Camera permission required to mark students present.', 'warn');
+          return; // abort — do not mark without photo
+        }
+        const result = await ImagePicker.launchCameraAsync({
+          mediaTypes: 'images',
+          quality: 0.85,
+          allowsEditing: false,
+          exif: false,
+        });
+        if (result.canceled || !result.assets?.[0]?.uri) {
+          flash('Photo cancelled — no students marked. Take a class photo to confirm.', 'warn');
+          return; // trainer explicitly cancelled — do not silently mark without photo
+        }
+        photoUri = result.assets[0].uri;
+      } catch {
+        flash('Camera error — could not open camera. Try again.', 'warn');
+        return; // hard camera failure — abort
+      }
+
+      // ── Punch in all selected members sharing the one photo + GPS ─────────
+      const { eventIds, skipped } = await captureMultiPunchIn(selectedMembers, batch, photoUri);
+
+      refreshPending();
+      triggerSync();
+
+      await refreshStates(members);
+      clearSelection();
+
+      const marked = eventIds.length;
+      if (marked === 0) {
+        flash('No students were marked — they may already be present.', 'warn');
+      } else if (skipped > 0) {
+        flash(`${marked} marked present with class photo · ${skipped} already present (skipped)`, 'ok');
+      } else {
+        flash(`${marked} student${marked !== 1 ? 's' : ''} marked present with class photo + GPS`, 'ok');
+      }
+    } finally {
+      setMultiBusy(false);
+    }
+  }
+
+  const handleMarkSelectionPresent = useCallback(
+    () => { void markSelectionPresent(); },
+    [batch, sessionOpen, sessionEnded, multiBusy, selection, members, punchStates],
+  );
   const { rows, stickyHeaderIndices } = useMemo(() => {
     const q = query.trim().toLowerCase();
     let scoped = q
@@ -566,7 +746,14 @@ export default function SessionScreen() {
   const renderRow = useCallback(({ item }: { item: SessionRow }) =>
     item.kind === 'header'
       ? <HeaderRow title={item.title} />
-      : <MemberRow item={item} onToggle={handleToggle} />, [handleToggle]);
+      : <MemberRow
+          item={item}
+          onToggle={handleToggle}
+          onSelectToggle={toggleSelect}
+          selected={selection.has(item.key)}
+          sessionOpen={sessionOpen}
+          sessionEnded={sessionEnded}
+        />, [handleToggle, toggleSelect, selection, sessionOpen, sessionEnded]);
 
   const keyExtractor = useCallback((item: SessionRow) => item.key, []);
 
@@ -670,7 +857,7 @@ export default function SessionScreen() {
       <View style={styles.searchWrap}>
         <SearchBar
           value={query}
-          onChange={(t) => { setQuery(t); if (t) setFilterAbsent(false); }}
+          onChange={(t) => { setQuery(t); if (t) setFilterAbsent(false); if (t) clearSelection(); }}
           placeholder={filterAbsent ? `${absentCount} absent students…` : `Search ${members.length} students…`}
         />
       </View>
@@ -764,26 +951,41 @@ export default function SessionScreen() {
         </AnimatedPressable>
       </View>
 
+      {/* Selection bar — appears when any absent student is selected */}
+      {selectionMode && (
+        <SelectionBar
+          count={selection.size}
+          totalAbsent={absentCount}
+          onCancel={clearSelection}
+          onSelectAll={selectAllAbsent}
+          onMarkPresent={handleMarkSelectionPresent}
+          busy={multiBusy}
+          disabled={!sessionOpen || sessionEnded}
+        />
+      )}
+
       {/* Student list */}
-      <FlatList
-        data={rows}
-        renderItem={renderRow}
-        keyExtractor={keyExtractor}
-        stickyHeaderIndices={stickyHeaderIndices}
-        ListEmptyComponent={
-          busy
-            ? <SkeletonLoader rows={7} />
-            : (
-              <Text style={styles.empty}>
-                {query ? `No students match "${query}".` : 'No students in this batch.'}
-              </Text>
-            )
-        }
-        refreshControl={
-          <RefreshControl refreshing={busy} onRefresh={reload} tintColor={colors.primary} />
-        }
-        contentContainerStyle={{ paddingBottom: ms(24) }}
-      />
+      <View style={styles.listWrapper}>
+        <FlashList
+          data={rows}
+          renderItem={renderRow}
+          keyExtractor={keyExtractor}
+          getItemType={(item) => item.kind}
+          stickyHeaderIndices={stickyHeaderIndices}
+          ListEmptyComponent={
+            busy
+              ? <SkeletonLoader rows={7} />
+              : (
+                <Text style={styles.empty}>
+                  {query ? `No students match "${query}".` : 'No students in this batch.'}
+                </Text>
+              )
+          }
+          onRefresh={reload}
+          refreshing={busy}
+          contentContainerStyle={{ paddingBottom: ms(24) }}
+        />
+      </View>
 
       <Toast message={notice?.text ?? null} type={toastType} />
 
@@ -799,7 +1001,8 @@ export default function SessionScreen() {
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.card },
+  root:        { flex: 1, backgroundColor: colors.card },
+  listWrapper: { flex: 1 },
 
   topBar: {
     flexDirection: 'row', alignItems: 'center',
@@ -896,7 +1099,8 @@ const styles = StyleSheet.create({
     gap: ms(10),
     backgroundColor: colors.card,
   },
-  rowInactive: { opacity: 0.55 },
+  rowInactive:  { opacity: 0.55 },
+  rowSelected:  { backgroundColor: colors.primarySoft },
 
   nameRow:     { flexDirection: 'row', alignItems: 'center', gap: ms(5), flexWrap: 'wrap' },
   name:        { fontWeight: weight.heading, fontSize: fs(14), color: colors.text, flexShrink: 1 },
@@ -907,6 +1111,14 @@ const styles = StyleSheet.create({
   histPct:     { fontSize: fs(12), fontWeight: weight.heading },
   timeNote:    { color: colors.textFaint, fontSize: fs(11), marginTop: ms(3) },
   doneHint:    { fontSize: fs(11), color: colors.textFaint, marginLeft: ms(4), flexShrink: 0 },
+
+  selectionCircle:       {
+    width: ms(26), height: ms(26), borderRadius: ms(13),
+    borderWidth: 2, borderColor: colors.border,
+    alignItems: 'center', justifyContent: 'center',
+    flexShrink: 0,
+  },
+  selectionCircleActive: { backgroundColor: colors.primary, borderColor: colors.primary },
 
   badge:     { borderRadius: ms(4), paddingHorizontal: ms(6), paddingVertical: ms(2) },
   badgeTxt:  { color: '#ffffff', fontSize: fs(10), fontWeight: weight.heading },
@@ -977,4 +1189,34 @@ const dlg = StyleSheet.create({
     minHeight: ms(48),
   },
   btnTxtCancel: { color: colors.textMuted, fontWeight: weight.label, fontSize: fs(15) },
+});
+
+// ─── Selection bar + row styles ───────────────────────────────────────────────
+const sel = StyleSheet.create({
+  bar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: ms(10),
+    paddingHorizontal: spacing.h,
+    paddingVertical: ms(10),
+    backgroundColor: colors.card,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  cancelBtn:       { padding: ms(4) },
+  mid:             { flex: 1, gap: ms(2) },
+  countTxt:        { fontSize: fs(14), fontWeight: weight.heading, color: colors.text },
+  selectAllTxt:    { fontSize: fs(12), color: colors.primary, fontWeight: weight.label },
+  markBtn:         {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: ms(6),
+    backgroundColor: colors.primary,
+    borderRadius: radius.button,
+    paddingVertical: ms(10),
+    paddingHorizontal: ms(16),
+    minHeight: ms(42),
+  },
+  markBtnDisabled: { opacity: 0.45 },
+  markTxt:         { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(13) },
 });

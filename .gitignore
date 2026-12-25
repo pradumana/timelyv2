@@ -43,3 +43,4 @@ Thumbs.db
 .idea/
 backend/tests/*/bin/
 backend/tests/*/obj/
+metro-daemon.sh.bak

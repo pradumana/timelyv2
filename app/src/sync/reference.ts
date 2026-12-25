@@ -152,28 +152,14 @@ async function syncBatch(batchId: string): Promise<void> {
     const delta = await fetchReferenceFromSource(currentSince, currentAfterId, batchId);
 
     if (delta.members.length > 0) {
-      // Build one multi-row INSERT … ON CONFLICT DO UPDATE instead of
-      // N sequential runAsync calls. At 300 members this is one bridge
-      // round-trip (~1 ms) instead of 300 round-trips (~150–300 ms).
-      //
-      // SQLite supports up to 999 bound parameters per statement.
-      // Each member row uses 8 columns → 999 / 8 = 124 rows max per chunk.
-      const COLS = 8;
+      // One multi-row INSERT per chunk — one SQLite round-trip instead of N.
+      // 999 bound-parameter limit: 8 cols × 124 rows = 992 params/chunk.
+      const COLS  = 8;
       const CHUNK = Math.floor(999 / COLS); // 124
 
       for (let offset = 0; offset < delta.members.length; offset += CHUNK) {
-        const chunk = delta.members.slice(offset, offset + CHUNK);
-        const placeholders = chunk
-          .map((_, i) => {
-            const b = i * COLS;
-            return `(?${',?'.repeat(COLS - 1)})`.replace(
-              /\?/g,
-              (_, idx) => `?`, // keep as ? — SQLite positional params
-            );
-          })
-          .join(',');
-
-        // Build flat param array matching column order
+        const chunk  = delta.members.slice(offset, offset + CHUNK);
+        const values = chunk.map(() => `(${Array(COLS).fill('?').join(',')})`).join(',');
         const params: (string | number | null)[] = [];
         for (const m of chunk) {
           params.push(
@@ -184,17 +170,11 @@ async function syncBatch(batchId: string): Promise<void> {
             m.updatedAt,
           );
         }
-
-        // One placeholders string per chunk
-        const valuePlaceholders = chunk
-          .map(() => `(${Array(COLS).fill('?').join(',')})`)
-          .join(',');
-
         await tx(async (db) => {
           await db.runAsync(
             `INSERT INTO members
                (id, batch_id, code, first_name, last_name, status, attendance_percentage, updated_at)
-             VALUES ${valuePlaceholders}
+             VALUES ${values}
              ON CONFLICT(id) DO UPDATE SET
                batch_id=excluded.batch_id,
                code=excluded.code,

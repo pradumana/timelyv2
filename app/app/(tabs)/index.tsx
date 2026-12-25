@@ -7,8 +7,9 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Animated, FlatList, RefreshControl, StyleSheet, Text, View,
+  Animated, StyleSheet, Text, View,
 } from 'react-native';
+import { FlashList } from '@shopify/flash-list';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useRouter } from 'expo-router';
 import type { BatchDto } from '../../src/api/types';
@@ -264,10 +265,11 @@ export default function DashboardScreen() {
 
   return (
     <View style={styles.root}>
-      <FlatList
+      <FlashList
         data={liveCards}
         renderItem={renderCard}
         keyExtractor={(item: BatchCard) => item.batch.id}
+        getItemType={() => 'card'}
         ListHeaderComponent={header}
         ListEmptyComponent={
           busy
@@ -275,9 +277,8 @@ export default function DashboardScreen() {
             : <Text style={styles.empty}>No batches assigned.</Text>
         }
         contentContainerStyle={{ paddingBottom: ms(32) }}
-        refreshControl={
-          <RefreshControl refreshing={busy} onRefresh={reload} tintColor={colors.primary} />
-        }
+        onRefresh={reload}
+        refreshing={busy}
       />
       <Toast message={notice?.text ?? null} type={notice && !notice.ok ? 'warn' : 'ok'} />
     </View>
