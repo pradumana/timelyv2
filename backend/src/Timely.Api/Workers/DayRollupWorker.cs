@@ -139,13 +139,13 @@ public sealed class DayRollupWorker(
 
         // Delete exactly the IDs we processed — not a blind re-LIMIT which
         // could delete freshly-inserted rows that were never processed.
-        // IDs are server-generated longs, not user input, but we use a
-        // parameterised ANY() to satisfy EF's SQL-injection analyser.
+        // ExecuteDelete translates to parameterized DELETE ... IN on both
+        // Postgres and SQLite (the previous raw `= ANY(array)` form silently
+        // failed on SQLite, leaving drained rows queued forever).
         try
         {
-            var idArray = entries.Select(e => e.Id).ToArray();
-            await db.Database.ExecuteSqlInterpolatedAsync(
-                $"DELETE FROM rollup_queue WHERE id = ANY({idArray})", ct);
+            var ids = entries.Select(e => e.Id).Distinct().ToArray();
+            await db.RollupQueue.Where(q => ids.Contains(q.Id)).ExecuteDeleteAsync(ct);
         }
         catch { /* best-effort */ }
 

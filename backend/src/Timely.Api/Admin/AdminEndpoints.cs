@@ -8,14 +8,41 @@ namespace Timely.Api.Admin;
 
 // ─── DTOs ─────────────────────────────────────────────────────────────────────
 public sealed record UserSummary(Guid Id, string EmployeeCode, string FullName, string Role, DateTime CreatedAt);
-public sealed record CreateUserRequest(string EmployeeCode, string FullName, string Role, string Password);
+public sealed record CreateUserRequest(string? EmployeeCode, string? FullName, string? Role, string? Password);
 public sealed record AttendanceSummary(Guid MemberId, string MemberCode, string FirstName, string? LastName,
     DateOnly Day, string Status, DateTime? FirstIn, DateTime? LastOut);
-public sealed record CorrectionRequest(Guid EventId, string Reason);
+public sealed record AttendanceReport(IReadOnlyList<AttendanceSummary> Rows, int Page, int PageSize, int Total);
+public sealed record CorrectionRequest(Guid EventId, string? Reason);
 public sealed record CorrectedDay(Guid MemberId, DateOnly Day, string OldStatus, string NewStatus);
+
+public sealed record BatchRef(Guid Id, string Code, string Name);
+public sealed record TrainerSummary(Guid Id, string EmployeeCode, string FullName, DateTime CreatedAt,
+    IReadOnlyList<BatchRef> AssignedBatches);
+public sealed record AssignBatchRequest(Guid? BatchId);
+public sealed record TrainerAssignment(Guid TrainerId, Guid BatchId, DateTime AssignedAt);
+
+public sealed record CenterDto(Guid Id, string Code, string Name, double? Latitude, double? Longitude,
+    double? GeofenceRadiusMeters);
+public sealed record CreateCenterRequest(string? Code, string? Name,
+    double? Latitude, double? Longitude, double? GeofenceRadiusMeters);
+
+public sealed record BatchRow(Guid Id, string Code, string Name, Guid CenterId, string CenterCode, string CenterName,
+    DateOnly StartsOn, DateOnly? EndsOn, int MemberCount, int TrainerCount, DateTime UpdatedAt);
+public sealed record CreateBatchRequest(string? Code, string? Name, Guid? CenterId, DateOnly? StartsOn, DateOnly? EndsOn);
+public sealed record UpdateBatchRequest(string? Name, Guid? CenterId, DateOnly? StartsOn, DateOnly? EndsOn);
+
+public sealed record MemberRow(Guid Id, string Code, string FirstName, string? LastName, string? Status,
+    Guid BatchId, DateTime UpdatedAt);
+public sealed record MemberPage(IReadOnlyList<MemberRow> Items, int Page, int PageSize, int Total);
+public sealed record CreateMemberRequest(string? Code, string? FirstName, string? LastName, string? Status);
+public sealed record UpdateMemberRequest(string? FirstName, string? LastName, string? Status);
+
+public sealed record Paged<T>(IReadOnlyList<T> Items, int Page, int PageSize, int Total);
 
 public static class AdminEndpoints
 {
+    private const int MaxPageSize = 500;
+
     public static void MapAdminEndpoints(this IEndpointRouteBuilder app)
     {
         // ── One-time reseed (no JWT — works before any users exist) ─────────────
@@ -33,7 +60,7 @@ public static class AdminEndpoints
                 return Results.Unauthorized();
 
             await Seed.RunAsync(db, hasher, config, ct);
-            return Results.Ok(new { message = "Seed complete. TRAINER01 is ready." });
+            return Results.Ok(new { message = "Seed complete. TRAINER01 and ADMIN01 are ready." });
         }).WithTags("admin");
 
         // All admin routes require "admin" role.
@@ -42,11 +69,15 @@ public static class AdminEndpoints
             .WithTags("admin");
 
         // ── Users ───────────────────────────────────────────────────────────────
-        group.MapGet("/users", async (ClaimsPrincipal principal, AppDbContext db, CancellationToken ct) =>
+        group.MapGet("/users", async (ClaimsPrincipal principal, AppDbContext db,
+            string? role, CancellationToken ct) =>
         {
             var tenantId = GetTenantId(principal);
-            var users = await db.Users
-                .Where(u => u.TenantId == tenantId)
+            var q = db.Users.Where(u => u.TenantId == tenantId
+                && !u.EmployeeCode.StartsWith("__deleted__"));
+            if (!string.IsNullOrWhiteSpace(role))
+                q = q.Where(u => u.Role == role);
+            var users = await q
                 .OrderBy(u => u.FullName)
                 .Select(u => new UserSummary(u.Id, u.EmployeeCode, u.FullName, u.Role, u.CreatedAt))
                 .ToListAsync(ct);
@@ -57,22 +88,30 @@ public static class AdminEndpoints
             AppDbContext db, IPasswordHasher hasher, IClock clock, CancellationToken ct) =>
         {
             var tenantId = GetTenantId(principal);
+            var employeeCode = req.EmployeeCode?.Trim();
+            var fullName = req.FullName?.Trim();
+            var password = req.Password ?? string.Empty;
+
             if (req.Role is not "trainer" and not "admin" and not "member")
                 return Results.BadRequest(new { error = "role must be trainer, admin, or member" });
-            if (string.IsNullOrWhiteSpace(req.Password) || req.Password.Length < 8)
+            if (string.IsNullOrWhiteSpace(employeeCode) || string.IsNullOrWhiteSpace(fullName))
+                return Results.BadRequest(new { error = "employeeCode and fullName are required" });
+            if (employeeCode.StartsWith("__deleted__", StringComparison.Ordinal))
+                return Results.BadRequest(new { error = "employeeCode is reserved" });
+            if (password.Length < 8)
                 return Results.BadRequest(new { error = "password must be at least 8 characters" });
 
             var exists = await db.Users.AnyAsync(
-                u => u.TenantId == tenantId && u.EmployeeCode == req.EmployeeCode, ct);
+                u => u.TenantId == tenantId && u.EmployeeCode == employeeCode, ct);
             if (exists) return Results.Conflict(new { error = "employee code already exists in this tenant" });
 
             var user = new User
             {
                 TenantId = tenantId,
-                EmployeeCode = req.EmployeeCode,
-                FullName = req.FullName,
+                EmployeeCode = employeeCode,
+                FullName = fullName,
                 Role = req.Role,
-                PasswordHash = hasher.Hash(req.Password),
+                PasswordHash = hasher.Hash(password),
                 CreatedAt = clock.UtcNow,
                 UpdatedAt = clock.UtcNow,
             };
@@ -86,6 +125,11 @@ public static class AdminEndpoints
             AppDbContext db, IClock clock, CancellationToken ct) =>
         {
             var tenantId = GetTenantId(principal);
+            var currentId = Guid.Parse(principal.FindFirstValue("sub")
+                ?? throw new InvalidOperationException("missing sub claim"));
+            if (userId == currentId)
+                return Results.BadRequest(new { error = "an admin cannot delete their own account" });
+
             var user = await db.Users.SingleOrDefaultAsync(u => u.TenantId == tenantId && u.Id == userId, ct);
             if (user is null) return Results.NotFound();
 
@@ -96,6 +140,13 @@ public static class AdminEndpoints
             user.PasswordHash = string.Empty;
             user.EmployeeCode = $"__deleted__{user.Id}";
             user.UpdatedAt = clock.UtcNow;
+
+            // Close any active batch assignment so the trainer immediately loses
+            // visibility of that batch's students and sessions.
+            var assignments = await db.TrainerBatches
+                .Where(tb => tb.TenantId == tenantId && tb.TrainerId == userId && tb.RemovedAt == null)
+                .ToListAsync(ct);
+            assignments.ForEach(tb => tb.RemovedAt = clock.UtcNow);
 
             // Revoke all refresh tokens so the user is immediately signed out.
             var tokens = await db.RefreshTokens
@@ -113,13 +164,321 @@ public static class AdminEndpoints
             return Results.NoContent();
         });
 
+        // ── Trainers + batch assignment control ─────────────────────────────────
+        // Two round trips total: one for trainers, one for the active assignment
+        // map joined to batch codes. Assembled in memory — no per-trainer queries.
+        group.MapGet("/trainers", async (ClaimsPrincipal principal, AppDbContext db, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var trainers = await db.Users
+                .Where(u => u.TenantId == tenantId && u.Role == "trainer"
+                    && !u.EmployeeCode.StartsWith("__deleted__"))
+                .OrderBy(u => u.FullName)
+                .Select(u => new { u.Id, u.EmployeeCode, u.FullName, u.CreatedAt })
+                .ToListAsync(ct);
+
+            var assignments = await (
+                from tb in db.TrainerBatches
+                join b in db.Batches on tb.BatchId equals b.Id
+                where tb.TenantId == tenantId && b.TenantId == tenantId && tb.RemovedAt == null
+                select new { tb.TrainerId, BatchId = b.Id, b.Code, b.Name })
+                .ToListAsync(ct);
+
+            var byTrainer = assignments.ToLookup(a => a.TrainerId);
+            var result = trainers.Select(t => new TrainerSummary(
+                t.Id, t.EmployeeCode, t.FullName, t.CreatedAt,
+                byTrainer[t.Id].Select(a => new BatchRef(a.BatchId, a.Code, a.Name)).ToList()));
+            return Results.Ok(result);
+        });
+
+        // Assign a trainer to a batch. Takes effect on the trainer's next token
+        // refresh (≤15 min) because batch scope rides in the access token.
+        group.MapPost("/trainers/{trainerId:guid}/batches", async (
+            Guid trainerId, AssignBatchRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            if (req?.BatchId is not { } batchId)
+                return Results.BadRequest(new { error = "batchId is required" });
+
+            var trainer = await db.Users
+                .Where(u => u.TenantId == tenantId && u.Id == trainerId
+                    && !u.EmployeeCode.StartsWith("__deleted__"))
+                .Select(u => new { u.Id, u.Role })
+                .SingleOrDefaultAsync(ct);
+            if (trainer is null) return Results.NotFound(new { error = "trainer not found" });
+            if (trainer.Role != "trainer")
+                return Results.BadRequest(new { error = "batch assignment requires a user with role trainer" });
+
+            var batchExists = await db.Batches
+                .AnyAsync(b => b.TenantId == tenantId && b.Id == batchId, ct);
+            if (!batchExists) return Results.NotFound(new { error = "batch not found" });
+
+            var already = await db.TrainerBatches.AnyAsync(
+                tb => tb.TenantId == tenantId && tb.TrainerId == trainerId
+                    && tb.BatchId == batchId && tb.RemovedAt == null, ct);
+            if (already) return Results.Conflict(new { error = "trainer is already assigned to this batch" });
+
+            var row = new TrainerBatch
+            {
+                TenantId = tenantId, TrainerId = trainerId, BatchId = batchId,
+                AssignedAt = clock.UtcNow,
+            };
+            db.TrainerBatches.Add(row);
+            await db.SaveChangesAsync(ct);
+            return Results.Created($"/v1/admin/trainers/{trainerId}/batches",
+                new TrainerAssignment(trainerId, batchId, row.AssignedAt));
+        });
+
+        group.MapDelete("/trainers/{trainerId:guid}/batches/{batchId:guid}", async (
+            Guid trainerId, Guid batchId, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var row = await db.TrainerBatches.SingleOrDefaultAsync(
+                tb => tb.TenantId == tenantId && tb.TrainerId == trainerId
+                    && tb.BatchId == batchId && tb.RemovedAt == null, ct);
+            if (row is null) return Results.NotFound(new { error = "no active assignment for this trainer and batch" });
+
+            row.RemovedAt = clock.UtcNow; // history preserved; unique partial index frees re-assignment
+            await db.SaveChangesAsync(ct);
+            return Results.NoContent();
+        });
+
+        // ── Centers ──────────────────────────────────────────────────────────────
+        group.MapGet("/centers", async (ClaimsPrincipal principal, AppDbContext db, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var rows = await db.Centers
+                .Where(c => c.TenantId == tenantId)
+                .OrderBy(c => c.Code)
+                .Select(c => new CenterDto(c.Id, c.Code, c.Name, c.Latitude, c.Longitude, c.GeofenceRadiusMeters))
+                .ToListAsync(ct);
+            return Results.Ok(rows);
+        });
+
+        group.MapPost("/centers", async (CreateCenterRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var code = req?.Code?.Trim();
+            var name = req?.Name?.Trim();
+            if (string.IsNullOrWhiteSpace(code) || string.IsNullOrWhiteSpace(name))
+                return Results.BadRequest(new { error = "code and name are required" });
+            if (req!.Latitude is < -90 or > 90 || req.Longitude is < -180 or > 180)
+                return Results.BadRequest(new { error = "latitude/longitude out of range" });
+            if (req.GeofenceRadiusMeters is < 10 or > 100_000)
+                return Results.BadRequest(new { error = "geofenceRadiusMeters must be between 10 and 100000" });
+
+            var exists = await db.Centers.AnyAsync(c => c.TenantId == tenantId && c.Code == code, ct);
+            if (exists) return Results.Conflict(new { error = "center code already exists in this tenant" });
+
+            var center = new Center
+            {
+                TenantId = tenantId, Code = code, Name = name,
+                Latitude = req.Latitude, Longitude = req.Longitude,
+                GeofenceRadiusMeters = req.GeofenceRadiusMeters,
+                UpdatedAt = clock.UtcNow,
+            };
+            db.Centers.Add(center);
+            await db.SaveChangesAsync(ct);
+            return Results.Created($"/v1/admin/centers/{center.Id}",
+                new CenterDto(center.Id, center.Code, center.Name, center.Latitude, center.Longitude,
+                    center.GeofenceRadiusMeters));
+        });
+
+        // ── Batches ──────────────────────────────────────────────────────────────
+        // Aggregates (member/trainer counts) translate to correlated subqueries —
+        // one SQL statement, no N+1, no client-side loop over batches.
+        group.MapGet("/batches", async (ClaimsPrincipal principal, AppDbContext db, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var rows = await db.Batches
+                .Where(b => b.TenantId == tenantId)
+                .OrderBy(b => b.Code)
+                .Select(b => new BatchRow(
+                    b.Id, b.Code, b.Name, b.CenterId,
+                    b.Center!.Code, b.Center!.Name,
+                    b.StartsOn, b.EndsOn,
+                    db.Members.Count(m => m.TenantId == tenantId && m.BatchId == b.Id),
+                    db.TrainerBatches.Count(tb => tb.TenantId == tenantId
+                        && tb.BatchId == b.Id && tb.RemovedAt == null),
+                    b.UpdatedAt))
+                .ToListAsync(ct);
+            return Results.Ok(rows);
+        });
+
+        group.MapPost("/batches", async (CreateBatchRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var code = req?.Code?.Trim();
+            var name = req?.Name?.Trim();
+            if (string.IsNullOrWhiteSpace(code) || string.IsNullOrWhiteSpace(name))
+                return Results.BadRequest(new { error = "code and name are required" });
+            if (req!.CenterId is not { } centerId)
+                return Results.BadRequest(new { error = "centerId is required" });
+
+            var centerExists = await db.Centers
+                .AnyAsync(c => c.TenantId == tenantId && c.Id == centerId, ct);
+            if (!centerExists) return Results.BadRequest(new { error = "centerId does not exist in this tenant" });
+
+            var duplicate = await db.Batches
+                .AnyAsync(b => b.TenantId == tenantId && b.Code == code, ct);
+            if (duplicate) return Results.Conflict(new { error = "batch code already exists in this tenant" });
+
+            var startsOn = req.StartsOn ?? DateOnly.FromDateTime(clock.UtcNow);
+            if (req.EndsOn.HasValue && req.EndsOn.Value < startsOn)
+                return Results.BadRequest(new { error = "endsOn cannot be before startsOn" });
+
+            var batch = new Batch
+            {
+                TenantId = tenantId, Code = code, Name = name,
+                CenterId = centerId, StartsOn = startsOn, EndsOn = req.EndsOn,
+                UpdatedAt = clock.UtcNow,
+            };
+            db.Batches.Add(batch);
+            await db.SaveChangesAsync(ct);
+            return Results.Created($"/v1/admin/batches/{batch.Id}",
+                new BatchRef(batch.Id, batch.Code, batch.Name));
+        });
+
+        // Partial update. Every touch bumps UpdatedAt so trainers' reference sync
+        // sees the change on their next delta pull (cursor is UpdatedAt-based).
+        group.MapPatch("/batches/{batchId:guid}", async (
+            Guid batchId, UpdateBatchRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var batch = await db.Batches
+                .SingleOrDefaultAsync(b => b.TenantId == tenantId && b.Id == batchId, ct);
+            if (batch is null) return Results.NotFound();
+
+            if (!string.IsNullOrWhiteSpace(req?.Name)) batch.Name = req.Name.Trim();
+            if (req?.CenterId is { } centerId)
+            {
+                var ok = await db.Centers.AnyAsync(c => c.TenantId == tenantId && c.Id == centerId, ct);
+                if (!ok) return Results.BadRequest(new { error = "centerId does not exist in this tenant" });
+                batch.CenterId = centerId;
+            }
+            if (req!.StartsOn.HasValue) batch.StartsOn = req.StartsOn.Value;
+            if (req.EndsOn.HasValue)
+            {
+                batch.EndsOn = req.EndsOn.Value;
+                if (batch.EndsOn < batch.StartsOn)
+                    return Results.BadRequest(new { error = "endsOn cannot be before startsOn" });
+            }
+            batch.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new BatchRef(batch.Id, batch.Code, batch.Name));
+        });
+
+        // ── Students (members) per batch ─────────────────────────────────────────
+        group.MapGet("/batches/{batchId:guid}/members", async (
+            Guid batchId, ClaimsPrincipal principal, AppDbContext db,
+            string? q, int? page, int? pageSize, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var batchExists = await db.Batches
+                .AnyAsync(b => b.TenantId == tenantId && b.Id == batchId, ct);
+            if (!batchExists) return Results.NotFound(new { error = "batch not found" });
+
+            var p = Math.Max(page ?? 1, 1);
+            var size = Math.Clamp(pageSize ?? 50, 1, MaxPageSize);
+
+            var query = db.Members.Where(m => m.TenantId == tenantId && m.BatchId == batchId);
+            if (!string.IsNullOrWhiteSpace(q))
+            {
+                var term = q.Trim().ToLowerInvariant();
+                query = query.Where(m =>
+                    m.Code.ToLower().Contains(term)
+                    || m.FirstName.ToLower().Contains(term)
+                    || (m.LastName != null && m.LastName.ToLower().Contains(term)));
+            }
+
+            var total = await query.CountAsync(ct);
+            var items = await query
+                .OrderBy(m => m.Code)
+                .Skip((p - 1) * size).Take(size)
+                .Select(m => new MemberRow(m.Id, m.Code, m.FirstName, m.LastName, m.Status, m.BatchId, m.UpdatedAt))
+                .ToListAsync(ct);
+
+            return Results.Ok(new MemberPage(items, p, size, total));
+        });
+
+        group.MapPost("/batches/{batchId:guid}/members", async (
+            Guid batchId, CreateMemberRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var code = req?.Code?.Trim();
+            var firstName = req?.FirstName?.Trim();
+            if (string.IsNullOrWhiteSpace(code) || string.IsNullOrWhiteSpace(firstName))
+                return Results.BadRequest(new { error = "code and firstName are required" });
+
+            var status = req!.Status ?? "active";
+            if (status is not "active" and not "dropout" and not "transferred" and not "completed")
+                return Results.BadRequest(new { error = "status must be active, dropout, transferred, or completed" });
+
+            var batchExists = await db.Batches
+                .AnyAsync(b => b.TenantId == tenantId && b.Id == batchId, ct);
+            if (!batchExists) return Results.NotFound(new { error = "batch not found" });
+
+            var duplicate = await db.Members
+                .AnyAsync(m => m.TenantId == tenantId && m.Code == code, ct);
+            if (duplicate) return Results.Conflict(new { error = "student code already exists in this tenant" });
+
+            var member = new Member
+            {
+                TenantId = tenantId, Code = code, FirstName = firstName,
+                LastName = string.IsNullOrWhiteSpace(req.LastName) ? null : req.LastName.Trim(),
+                BatchId = batchId, Status = status, UpdatedAt = clock.UtcNow,
+            };
+            db.Members.Add(member);
+            await db.SaveChangesAsync(ct);
+            return Results.Created($"/v1/admin/batches/{batchId}/members/{member.Id}",
+                new MemberRow(member.Id, member.Code, member.FirstName, member.LastName,
+                    member.Status, member.BatchId, member.UpdatedAt));
+        });
+
+        // Move / rename / status-change a student. Bumping UpdatedAt makes the
+        // change flow to every trainer device on the next reference delta sync.
+        group.MapPatch("/members/{memberId:guid}", async (
+            Guid memberId, UpdateMemberRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var member = await db.Members
+                .SingleOrDefaultAsync(m => m.TenantId == tenantId && m.Id == memberId, ct);
+            if (member is null) return Results.NotFound();
+
+            if (!string.IsNullOrWhiteSpace(req?.FirstName)) member.FirstName = req.FirstName.Trim();
+            if (req!.LastName is not null) member.LastName = string.IsNullOrWhiteSpace(req.LastName) ? null : req.LastName.Trim();
+            if (!string.IsNullOrWhiteSpace(req.Status))
+            {
+                if (req.Status is not "active" and not "dropout" and not "transferred" and not "completed")
+                    return Results.BadRequest(new { error = "status must be active, dropout, transferred, or completed" });
+                member.Status = req.Status;
+            }
+            member.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new MemberRow(member.Id, member.Code, member.FirstName, member.LastName,
+                member.Status, member.BatchId, member.UpdatedAt));
+        });
+
         // ── Attendance reporting ─────────────────────────────────────────────────
+        // Paged (default 30 days, ≤500 rows/page) so a wide tenant cannot make
+        // the dashboard fetch an unbounded payload.
         group.MapGet("/attendance", async (ClaimsPrincipal principal, AppDbContext db,
-            DateOnly? from, DateOnly? to, Guid? batchId, CancellationToken ct) =>
+            DateOnly? from, DateOnly? to, Guid? batchId, int? page, int? pageSize, CancellationToken ct) =>
         {
             var tenantId = GetTenantId(principal);
             var start = from ?? DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-30));
             var end = to ?? DateOnly.FromDateTime(DateTime.UtcNow);
+            if (end < start) (start, end) = (end, start);
+
+            var p = Math.Max(page ?? 1, 1);
+            var size = Math.Clamp(pageSize ?? 200, 1, MaxPageSize);
 
             var query = db.AttendanceDays
                 .Where(d => d.TenantId == tenantId && d.Day >= start && d.Day <= end)
@@ -130,13 +489,16 @@ public static class AdminEndpoints
             if (batchId.HasValue)
                 query = query.Where(x => x.m.BatchId == batchId.Value);
 
+            var total = await query.CountAsync(ct);
             var rows = await query
                 .OrderByDescending(x => x.d.Day).ThenBy(x => x.m.FirstName)
+                .Skip((p - 1) * size).Take(size)
                 .Select(x => new AttendanceSummary(
                     x.m.Id, x.m.Code, x.m.FirstName, x.m.LastName,
                     x.d.Day, x.d.Status, x.d.FirstIn, x.d.LastOut))
                 .ToListAsync(ct);
-            return Results.Ok(rows);
+
+            return Results.Ok(new AttendanceReport(rows, p, size, total));
         });
 
         // ── Corrections ──────────────────────────────────────────────────────────
@@ -147,6 +509,9 @@ public static class AdminEndpoints
             AppDbContext db, IClock clock, CancellationToken ct) =>
         {
             var tenantId = GetTenantId(principal);
+            if (req.EventId == Guid.Empty)
+                return Results.BadRequest(new { error = "eventId is required" });
+
             var evt = await db.AttendanceEvents.SingleOrDefaultAsync(
                 e => e.TenantId == tenantId && e.Id == req.EventId, ct);
             if (evt is null) return Results.NotFound();
@@ -180,15 +545,19 @@ public static class AdminEndpoints
         });
 
         // ── Quarantined events (rejected by server) ──────────────────────────────
-        group.MapGet("/sync/quarantined", async (ClaimsPrincipal principal, AppDbContext db, CancellationToken ct) =>
+        group.MapGet("/sync/quarantined", async (ClaimsPrincipal principal, AppDbContext db,
+            int? page, int? pageSize, CancellationToken ct) =>
         {
             var tenantId = GetTenantId(principal);
-            var rows = await db.SyncAudits
-                .Where(a => a.TenantId == tenantId && a.Outcome == "rejected")
+            var p = Math.Max(page ?? 1, 1);
+            var size = Math.Clamp(pageSize ?? 100, 1, MaxPageSize);
+            var q = db.SyncAudits.Where(a => a.TenantId == tenantId && a.Outcome == "rejected");
+            var total = await q.CountAsync(ct);
+            var rows = await q
                 .OrderByDescending(a => a.At)
-                .Take(200)
+                .Skip((p - 1) * size).Take(size)
                 .ToListAsync(ct);
-            return Results.Ok(rows);
+            return Results.Ok(new Paged<SyncAudit>(rows, p, size, total));
         });
     }
 

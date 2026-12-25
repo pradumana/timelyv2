@@ -51,6 +51,7 @@ public sealed class Batch
     public required string Code { get; set; }
     public required string Name { get; set; }
     public Guid CenterId { get; set; }
+    public Center? Center { get; set; }
     public DateOnly StartsOn { get; set; }
     public DateOnly? EndsOn { get; set; }
     public DateTime UpdatedAt { get; set; }
@@ -135,6 +136,19 @@ public sealed class SyncAudit
     public required string Outcome { get; set; } // accepted | duplicate | rejected
     public int? HttpStatus { get; set; }
     public DateTime At { get; set; }
+}
+
+/// <summary>
+/// Rollup queue: (tenant, member, day) pairs awaiting recompute by the worker.
+/// Unique index keeps the queue bounded — a member-day can only be queued once.
+/// The ingestor inserts with ON CONFLICT DO NOTHING so retries are free.
+/// </summary>
+public sealed class RollupQueue
+{
+    public long Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid MemberId { get; set; }
+    public DateOnly Day { get; set; }
 }
 
 /// <summary>FCM/APNs device token for push notifications.</summary>

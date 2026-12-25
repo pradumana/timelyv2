@@ -15,6 +15,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<AttendanceEvent> AttendanceEvents => Set<AttendanceEvent>();
     public DbSet<AttendanceDay> AttendanceDays => Set<AttendanceDay>();
     public DbSet<SyncAudit> SyncAudits => Set<SyncAudit>();
+    public DbSet<RollupQueue> RollupQueue => Set<RollupQueue>();
     public DbSet<DeviceToken> DeviceTokens => Set<DeviceToken>();
 
     protected override void OnModelCreating(ModelBuilder b)
@@ -97,6 +98,19 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         b.Entity<AttendanceDay>(e =>
         {
             e.HasKey(x => new { x.TenantId, x.MemberId, x.Day });
+            // Range scans for the admin attendance report (tenant + day window)
+            // without scanning every member-day row in the tenant.
+            e.HasIndex(x => new { x.TenantId, x.Day });
+        });
+
+        b.Entity<RollupQueue>(e =>
+        {
+            // Raw SQL in AttendanceIngestor/DayRollupWorker addresses this table
+            // as "rollup_queue" with columns tenant_id/member_id/day — keep the
+            // snake-case mapping loop out of the name by fixing it here first.
+            e.ToTable("rollup_queue");
+            e.Property(x => x.Id).ValueGeneratedOnAdd();
+            e.HasIndex(x => new { x.TenantId, x.MemberId, x.Day }).IsUnique();
         });
 
         b.Entity<SyncAudit>().HasIndex(a => a.At);

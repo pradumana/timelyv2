@@ -315,9 +315,11 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
     }
 
     // ──────────────────────────────────────────────────────────────────────────
-    // Write (member_id, day) pairs to the rollup queue so the worker only
-    // recalculates rows that actually changed. No-op if the table is absent
-    // (SQLite dev path creates it lazily in the migration list).
+    // Queue (member_id, day) pairs for the rollup worker. Uses the mapped
+    // RollupQueue DbSet so it works identically on Postgres and SQLite — raw
+    // SQL parameter typing differs per provider and previously left the
+    // SQLite dev path with no rollups at all. The unique (tenant, member, day)
+    // index makes duplicate queue entries impossible, so retries are free.
     // ──────────────────────────────────────────────────────────────────────────
     private async Task NotifyRollupAsync(
         Guid tenantId,
@@ -325,19 +327,36 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
         CancellationToken ct)
     {
         if (pairs.Count == 0) return;
+        foreach (var (subjectId, day) in pairs.Distinct())
+        {
+            db.RollupQueue.Add(new RollupQueue
+            {
+                TenantId = tenantId,
+                MemberId = subjectId,
+                Day = day,
+            });
+        }
+
         try
         {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            // A concurrent request queued the same member-day first. Retry row
+            // by row so one unique-index violation cannot discard the others.
+            db.ChangeTracker.Clear();
             foreach (var (subjectId, day) in pairs.Distinct())
             {
-                await db.Database.ExecuteSqlRawAsync(
-                    "INSERT INTO rollup_queue (tenant_id, member_id, day) " +
-                    "VALUES ({0}, {1}, {2}) ON CONFLICT DO NOTHING",
-                    [tenantId, subjectId, day], ct);
+                db.RollupQueue.Add(new RollupQueue
+                {
+                    TenantId = tenantId,
+                    MemberId = subjectId,
+                    Day = day,
+                });
+                try { await db.SaveChangesAsync(ct); }
+                catch (DbUpdateException) { db.ChangeTracker.Clear(); }
             }
-        }
-        catch
-        {
-            // rollup_queue may not exist in the dev SQLite path; never fail an ingest over it.
         }
     }
 }
