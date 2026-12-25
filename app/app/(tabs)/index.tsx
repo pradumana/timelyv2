@@ -30,8 +30,17 @@ interface BatchCard {
   presentCount: number;
   leftCount: number;
   sessionStart: string | null;
+  sessionElapsedSecs: number | null;
   graceOpen: boolean;
   graceSecsLeft: number | null;
+}
+
+function fmtElapsedDash(secs: number): string {
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m running`;
+  if (m > 0) return `${m}m running`;
+  return `${secs}s running`;
 }
 
 // ── Animated pieces ───────────────────────────────────────────────────────────
@@ -145,7 +154,9 @@ const BatchCardRow = memo(function BatchCardRow({
 
       <View style={styles.cardFooter}>
         <Text style={styles.sessionStatus} numberOfLines={1}>
-          {card.sessionStart ? `Started ${formatIst(card.sessionStart)}` : 'Not started'}
+          {card.sessionStart
+            ? `Started ${formatIst(card.sessionStart)}${card.sessionElapsedSecs != null ? `  ·  ${fmtElapsedDash(card.sessionElapsedSecs)}` : ''}`
+            : 'Not started'}
         </Text>
         <View style={styles.tapHintRow}>
           <Text style={styles.tapHint}>Tap to mark</Text>
@@ -167,7 +178,7 @@ export default function DashboardScreen() {
   const [notice,  setNotice]  = useState<{ text: string; ok: boolean } | null>(null);
   const [nowMs,   setNowMs]   = useState(Date.now());
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { pending, triggerSync } = useSyncStatus();
+  const { pending, triggerSync, syncEpoch } = useSyncStatus();
 
   const headerOpacity = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -214,7 +225,8 @@ export default function DashboardScreen() {
       const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
       const graceOpen     = elapsed !== null && elapsed < graceMs;
       const graceSecsLeft = graceOpen ? Math.ceil((graceMs - elapsed!) / 1_000) : null;
-      result.push({ batch, totalEnrolled: allMembers.length, presentCount, leftCount, sessionStart, graceOpen, graceSecsLeft });
+      const sessionElapsedSecs = elapsed !== null ? Math.floor(elapsed / 1_000) : null;
+      result.push({ batch, totalEnrolled: allMembers.length, presentCount, leftCount, sessionStart, sessionElapsedSecs, graceOpen, graceSecsLeft });
     }
     setCards(result);
   }, [assignedBatchIds]);
@@ -230,12 +242,27 @@ export default function DashboardScreen() {
 
   useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Re-build cards whenever the outbox changes (punch recorded or synced).
+  // syncEpoch is bumped by SyncContext after every pendingCount change.
+  // Skip epoch=0 (initial mount) since reload() already handles that.
+  const isFirstEpoch = useRef(true);
+  useEffect(() => {
+    if (isFirstEpoch.current) { isFirstEpoch.current = false; return; }
+    void buildCards();
+  }, [syncEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const liveCards = useMemo(() => cards.map((c) => {
     if (!c.sessionStart) return c;
     const elapsed       = nowMs - new Date(c.sessionStart).getTime();
     const graceOpen     = elapsed < GRACE_MINUTES * 60_000;
     const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed) / 1_000) : null;
-    return { ...c, graceOpen, graceSecsLeft };
+    const effectivelyEnded = c.leftCount > 0 && c.leftCount >= c.totalEnrolled;
+    return {
+      ...c,
+      sessionElapsedSecs: Math.floor(elapsed / 1_000),
+      graceOpen: effectivelyEnded ? false : graceOpen,
+      graceSecsLeft: effectivelyEnded ? null : graceSecsLeft,
+    };
   }), [cards, nowMs]);
 
   const openBatch = useCallback(

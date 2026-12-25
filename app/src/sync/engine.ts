@@ -12,7 +12,7 @@ export const CHUNK_SIZE = 100;
 // large cohort clears in a single drain session rather than over multiple hours.
 const MAX_CHUNKS_PER_DRAIN = 200;
 
-export interface DrainReport { uploaded: number; failed: number; quarantined: number }
+export interface DrainReport { uploaded: number; failed: number; quarantined: number; authError: boolean }
 
 let draining = false;
 
@@ -32,9 +32,9 @@ function isAuthError(err: unknown): boolean {
  * is deliberately serialized and idempotent end-to-end.
  */
 export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_foreground'): Promise<DrainReport> {
-  if (draining) return { uploaded: 0, failed: 0, quarantined: 0 };
+  if (draining) return { uploaded: 0, failed: 0, quarantined: 0, authError: false };
   draining = true;
-  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0 };
+  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0, authError: false };
   try {
     await resetStuckUploading(2 * 60_000);
 
@@ -43,8 +43,6 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
       if (rows.length === 0) break;
       await markUploading(rows.map((r) => r.event_id));
 
-      // The transport payload keeps its original source per event, but retries
-      // triggered by the scheduler are annotated accordingly.
       const events: AttendanceEventIn[] = rows.map((r) => {
         const parsed = JSON.parse(r.payload) as AttendanceEventIn;
         return { ...parsed, attempt: r.attempts + 1, source: parsed.source ?? source };
@@ -57,17 +55,13 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
         report.quarantined += res.results.filter((r) => r.outcome === 'rejected').length;
       } catch (err) {
         if (isAuthError(err)) {
-          // Auth failure: the events themselves are valid — reset them without
-          // incrementing attempt count so they are never quarantined due to a
-          // token expiry. The interceptor will have attempted a refresh; if that
-          // also failed the user is effectively logged out and no more drains run.
           await markAuthFailed(rows);
+          report.authError = true;
         } else {
-          // Network or server error: apply normal exponential backoff.
           await markAttemptFailed(rows.map((r) => ({ ...r })));
           report.failed += rows.length;
         }
-        break; // respect backoff instead of hammering
+        break;
       }
     }
 

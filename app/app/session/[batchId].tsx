@@ -156,6 +156,15 @@ function fmtTime(iso: string | null): string {
   }).format(new Date(iso));
 }
 
+function fmtElapsed(secs: number): string {
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
 const SESSION_DURATION_MIN = 420;
 
 // ─── List row model ───────────────────────────────────────────────────────────
@@ -362,7 +371,9 @@ export default function SessionScreen() {
   const [punchStates,   setPunchStates]   = useState<Map<string, MemberPunchState>>(new Map());
   const [sessionStart,  setSessionStart]  = useState<string | null>(null);
   const [sessionEnd,    setSessionEnd]    = useState<string | null>(null);
-  const [graceSecsLeft, setGraceSecsLeft] = useState<number | null>(null);
+  const sessionEndRef = useRef<string | null>(null); // survives refreshStates re-runs
+  const [graceSecsLeft, setGraceSecsLeft]   = useState<number | null>(null);
+  const [sessionElapsedSecs, setSessionElapsedSecs] = useState<number | null>(null);
   const [busy,          setBusy]          = useState(false);
   const [notice,        setNotice]        = useState<{ text: string; type: 'info'|'warn'|'ok' } | null>(null);
   const [query,         setQuery]         = useState('');
@@ -400,14 +411,21 @@ export default function SessionScreen() {
     if (!batchId) return;
     const today = istDayKey(utcNowIso());
     const ids = mems.filter((m) => m.batchId === batchId).map((m) => m.id);
-    if (!ids.length) { setPunchStates(new Map()); setSessionStart(null); setSessionEnd(null); return; }
+    if (!ids.length) { setPunchStates(new Map()); setSessionStart(null); setSessionEnd(null); sessionEndRef.current = null; return; }
     const [states, start] = await Promise.all([
       todayPunchStates(ids, today),
       getSessionStart(batchId, today),
     ]);
     setPunchStates(states);
     setSessionStart(start);
-    setSessionEnd(deriveSessionEnd(states));
+    // Keep whichever session-end is later: the one we stored when End Session was
+    // tapped (sessionEndRef) or one derived from punch-out times. Never clear a
+    // manually set end by overwriting with null.
+    const derived = deriveSessionEnd(states);
+    const best = derived && sessionEndRef.current
+      ? (derived > sessionEndRef.current ? derived : sessionEndRef.current)
+      : derived ?? sessionEndRef.current;
+    setSessionEnd(best);
   }, [batchId]);
 
   const reload = useCallback(async () => {
@@ -435,10 +453,22 @@ export default function SessionScreen() {
   useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!sessionStart || sessionEnd) { setGraceSecsLeft(null); return; }
+    if (!sessionStart || sessionEnd) {
+      setGraceSecsLeft(null);
+      if (sessionEnd && sessionStart) {
+        // Session ended — show final elapsed duration, frozen
+        const finalSecs = Math.round((new Date(sessionEnd).getTime() - new Date(sessionStart).getTime()) / 1_000);
+        setSessionElapsedSecs(finalSecs);
+      } else {
+        setSessionElapsedSecs(null);
+      }
+      return;
+    }
     function tick() {
-      const left = GRACE_MINUTES * 60_000 - (Date.now() - new Date(sessionStart!).getTime());
-      setGraceSecsLeft(left > 0 ? Math.ceil(left / 1_000) : null);
+      const elapsed = Date.now() - new Date(sessionStart!).getTime();
+      const graceLeft = GRACE_MINUTES * 60_000 - elapsed;
+      setGraceSecsLeft(graceLeft > 0 ? Math.ceil(graceLeft / 1_000) : null);
+      setSessionElapsedSecs(Math.floor(elapsed / 1_000));
     }
     tick();
     const id = setInterval(tick, 1_000);
@@ -489,6 +519,7 @@ export default function SessionScreen() {
       await captureBulkPunchIn(unmarked.length ? unmarked : activeNow, batch);
       const start = await getSessionStart(batch.id, today);
       setSessionStart(start);
+      sessionEndRef.current = null;
       setSessionEnd(null);
       await refreshStates(members);
       refreshPending();
@@ -520,7 +551,9 @@ export default function SessionScreen() {
         bulkBusy.current = true;
         try {
           if (present.length) await captureBulkPunchOut(present, batch);
-          setSessionEnd(utcNowIso());
+          const endTime = utcNowIso();
+          sessionEndRef.current = endTime;
+          setSessionEnd(endTime);
           await refreshStates(members);
           refreshPending();
           flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
@@ -761,6 +794,8 @@ export default function SessionScreen() {
     ? `${Math.floor(graceSecsLeft / 60)}m ${graceSecsLeft % 60}s`
     : null;
 
+  const elapsedDisplay = sessionElapsedSecs !== null ? fmtElapsed(sessionElapsedSecs) : null;
+
   const bannerBg =
     sessionEnded ? colors.neutralSoft :
     graceOpen    ? colors.successSoft :
@@ -772,10 +807,13 @@ export default function SessionScreen() {
     sessionOpen  ? colors.danger : colors.warning;
 
   function bannerTitle() {
-    if (sessionEnded) return 'Session ended';
-    if (graceOpen)    return `Grace window — ${graceDisplay} left`;
-    if (sessionOpen)  return 'Grace closed — late arrivals docked';
-    return                   'Not started — tap Start Session';
+    if (sessionEnded)
+      return `Session ended · ${elapsedDisplay ?? ''}`;
+    if (graceOpen)
+      return `Grace window — ${graceDisplay} left`;
+    if (sessionOpen)
+      return `Grace closed${elapsedDisplay ? ` · ${elapsedDisplay}` : ''}`;
+    return 'Not started — tap Start Session';
   }
 
   function bannerSub() {

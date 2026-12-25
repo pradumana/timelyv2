@@ -35,10 +35,22 @@ const SyncContext = createContext<SyncStatusValue | null>(null);
 const MESSAGE_TTL_MS = 4_500;
 
 function messageFor(report: DrainReport, pendingAfter: number): { text: string; state: SyncState } {
-  if (report.uploaded > 0) {
+  if (report.authError) {
+    return {
+      text: `${pendingAfter} record${pendingAfter !== 1 ? 's' : ''} pending — sign-in issue, will retry`,
+      state: 'auth_error',
+    };
+  }
+  if (report.uploaded > 0 && report.failed === 0) {
     return {
       text: `Synced ${report.uploaded} event${report.uploaded !== 1 ? 's' : ''}`,
       state: 'ok',
+    };
+  }
+  if (report.uploaded > 0 && report.failed > 0) {
+    return {
+      text: `Synced ${report.uploaded}, ${report.failed} failed — will retry`,
+      state: 'failed',
     };
   }
   if (report.failed > 0) {
@@ -47,12 +59,11 @@ function messageFor(report: DrainReport, pendingAfter: number): { text: string; 
       state: 'failed',
     };
   }
+  // uploaded=0, failed=0, no authError — nothing was due (all in backoff) or already synced
   if (pendingAfter > 0) {
-    // Uploaded 0 / failed 0 with rows still pending is the auth-failure path
-    // in the drain engine (markAuthFailed keeps events queued).
     return {
-      text: `${pendingAfter} record${pendingAfter !== 1 ? 's' : ''} pending — sign-in issue, will retry`,
-      state: 'auth_error',
+      text: `${pendingAfter} record${pendingAfter !== 1 ? 's' : ''} pending — will sync automatically`,
+      state: 'idle',
     };
   }
   return { text: 'All records synced', state: 'ok' };
