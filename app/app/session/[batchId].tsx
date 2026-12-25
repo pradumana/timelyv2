@@ -18,8 +18,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated, FlatList, Modal, RefreshControl, StyleSheet,
   Text, TouchableOpacity, TouchableWithoutFeedback, View,
-} from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+} from 'react-native';import { useLocalSearchParams, useRouter } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import type { BatchDto, MemberDto } from '../../src/api/types';
 import {
@@ -283,6 +282,7 @@ export default function SessionScreen() {
   const [notice,        setNotice]        = useState<{ text: string; type: 'info'|'warn'|'ok' } | null>(null);
   const [query,         setQuery]         = useState('');
   const [dialog,        setDialog]        = useState<DialogConfig | null>(null);
+  const [filterAbsent,  setFilterAbsent]  = useState(false);
   const { triggerSync, refreshPending } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
@@ -374,7 +374,7 @@ export default function SessionScreen() {
   const absentCount  = members.length - presentTotal;
 
   const sessionOpen  = sessionStart !== null;
-  const graceOpen    = graceSecsLeft !== null;
+  const graceOpen    = graceSecsLeft !== null && !sessionEnd; // never show grace if session ended
   const graceClosed  = sessionOpen && !graceOpen;
   const sessionEnded = sessionEnd !== null;
 
@@ -502,14 +502,18 @@ export default function SessionScreen() {
   const handleToggle = useCallback((member: MemberDto) => { void toggleMember(member); }, [
     batch, sessionEnded, punchStates, graceClosed, sessionStart,
   ]);
-
   const { rows, stickyHeaderIndices } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const scoped = q
+    let scoped = q
       ? members.filter((m) =>
           `${m.firstName} ${m.lastName ?? ''}`.toLowerCase().includes(q) ||
           m.code.toLowerCase().includes(q))
       : members;
+
+    // When trainer taps "Check N Absent" after session start, filter to absent only
+    if (filterAbsent && sessionOpen && !sessionEnded) {
+      scoped = scoped.filter((m) => !punchStates.get(m.id)?.punchedIn);
+    }
 
     const absent   = scoped.filter((m) => !punchStates.get(m.id)?.punchedIn);
     const present  = scoped.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.anyPunchOut);
@@ -557,7 +561,7 @@ export default function SessionScreen() {
     pushSection(`Present (${present.length})`, present);
     pushSection(`Left (${leftList.length})`, leftList);
     return { rows: out, stickyHeaderIndices: sticky };
-  }, [members, punchStates, query, sessionOpen, sessionEnded, sessionStart]);
+  }, [members, punchStates, query, sessionOpen, sessionEnded, sessionStart, filterAbsent]);
 
   const renderRow = useCallback(({ item }: { item: SessionRow }) =>
     item.kind === 'header'
@@ -599,11 +603,29 @@ export default function SessionScreen() {
 
   const toastType = notice?.type === 'ok' ? 'ok' : notice?.type === 'warn' ? 'warn' : 'info';
 
-  // ── Determine start-button label ───────────────────────────────────────────
-  // Shorter labels prevent overflow on narrow screens; the icon still conveys meaning.
+  // ── Determine start-button label and action ───────────────────────────────
+  // After session start, "Check N Absent" scrolls/filters to the absent list
+  // instead of re-running bulk punch-in (which was wrongly re-marking everyone
+  // and firing the "grace window open" toast on an already-started session).
+
+  function handleStartBtn() {
+    if (!sessionOpen) {
+      // No session yet — start it (bulk punch-in all)
+      void startSession();
+      return;
+    }
+    if (presentTotal === activeMembers.length && activeMembers.length > 0) {
+      // All present — no-op, button is cosmetic
+      return;
+    }
+    // Session running with absents — toggle absent filter to show only absent students
+    setFilterAbsent((v) => !v);
+  }
+
   function startBtnLabel(): string {
     if (!sessionOpen) return 'Start Session';
     if (presentTotal === activeMembers.length && activeMembers.length > 0) return 'All Present';
+    if (filterAbsent) return 'Show All';
     return `Check ${absentCount} Absent`;
   }
 
@@ -646,8 +668,22 @@ export default function SessionScreen() {
 
       {/* Search */}
       <View style={styles.searchWrap}>
-        <SearchBar value={query} onChange={setQuery} placeholder={`Search ${members.length} students…`} />
+        <SearchBar
+          value={query}
+          onChange={(t) => { setQuery(t); if (t) setFilterAbsent(false); }}
+          placeholder={filterAbsent ? `${absentCount} absent students…` : `Search ${members.length} students…`}
+        />
       </View>
+      {/* Absent-filter chip */}
+      {filterAbsent && sessionOpen && !sessionEnded && (
+        <View style={styles.filterChip}>
+          <Ionicons name="filter" size={ms(13)} color={colors.primary} />
+          <Text style={styles.filterChipTxt}>Showing absent students only</Text>
+          <TouchableOpacity onPress={() => setFilterAbsent(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            <Ionicons name="close-circle" size={ms(16)} color={colors.textMuted} />
+          </TouchableOpacity>
+        </View>
+      )}
 
       {/* Stats bar */}
       <View style={styles.statsBar}>
@@ -672,7 +708,7 @@ export default function SessionScreen() {
               styles.primaryBtn,
               presentTotal === members.length && members.length > 0 && styles.primaryBtnDone,
             ]}
-            onPress={() => void startSession()}
+            onPress={handleStartBtn}
             disabled={busy}
             scaleTo={0.97}
           >
@@ -682,7 +718,7 @@ export default function SessionScreen() {
                   ? 'play'
                   : presentTotal === activeMembers.length && activeMembers.length > 0
                     ? 'checkmark-done'
-                    : 'checkbox-outline'}
+                    : filterAbsent ? 'list-outline' : 'checkbox-outline'}
                 size={ms(16)}
                 color="#ffffff"
               />
@@ -794,6 +830,14 @@ const styles = StyleSheet.create({
   pulseDot:        { width: ms(8), height: ms(8), borderRadius: ms(4) },
 
   searchWrap: { paddingHorizontal: spacing.h, paddingVertical: spacing.v - ms(2) },
+  filterChip: {
+    flexDirection: 'row', alignItems: 'center', gap: ms(6),
+    marginHorizontal: spacing.h, marginBottom: ms(4),
+    backgroundColor: colors.primarySoft,
+    borderRadius: radius.pill,
+    paddingHorizontal: ms(12), paddingVertical: ms(6),
+  },
+  filterChipTxt: { flex: 1, fontSize: fs(12), color: colors.primary, fontWeight: weight.label },
 
   statsBar:       {
     flexDirection: 'row',
