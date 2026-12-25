@@ -540,7 +540,7 @@ export default function SessionScreen() {
             <Text style={styles.backTxt}>Back</Text>
           </View>
         </AnimatedPressable>
-        <View style={{ flex: 1, minWidth: 0, marginHorizontal: ms(8) }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={styles.heading} numberOfLines={1}>{batch?.name ?? 'Loading…'}</Text>
           <Text style={styles.subheading} numberOfLines={1}>{batch?.code ?? ''}</Text>
         </View>
@@ -677,16 +677,17 @@ const styles = StyleSheet.create({
 
   topBar: {
     flexDirection: 'row', alignItems: 'center',
-    paddingHorizontal: spacing.h - ms(4),
-    paddingTop: spacing.v,
-    paddingBottom: ms(10),
+    paddingHorizontal: spacing.h,
+    paddingTop: ms(12),
+    paddingBottom: ms(12),
     borderBottomWidth: 1, borderBottomColor: colors.border,
+    gap: ms(12),
   },
-  backBtn:    { flexShrink: 0 },
-  backRow:    { flexDirection: 'row', alignItems: 'center' },
+  backBtn:    { flexShrink: 0, paddingRight: ms(4) },
+  backRow:    { flexDirection: 'row', alignItems: 'center', gap: ms(2) },
   backTxt:    { color: colors.primary, fontWeight: weight.heading, fontSize: fs(15) },
   heading:    { fontWeight: weight.heading, fontSize: fs(15), color: colors.text },
-  subheading: { fontSize: fs(11), color: colors.textMuted, marginTop: ms(1) },
+  subheading: { fontSize: fs(11), color: colors.textMuted, marginTop: ms(2) },
 
   banner:          {
     flexDirection: 'row', alignItems: 'stretch',
