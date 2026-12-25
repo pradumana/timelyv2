@@ -2,39 +2,35 @@
  * Checkbox with scale-pop animation using React Native's built-in Animated API.
  * Used by the session screen for every attendance row.
  */
-
 import { useEffect, useRef } from 'react';
 import { Animated, StyleSheet } from 'react-native';
-import { colors } from './theme';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { colors, ms } from './theme';
 
 export type CheckboxState = 'checked' | 'unchecked' | 'left';
 
 export default function AnimatedCheckbox({
   state,
-  size = 26,
+  size = ms(26),
 }: {
   state: CheckboxState;
   size?: number;
 }) {
-  const scale    = useRef(new Animated.Value(1)).current;
+  const scale       = useRef(new Animated.Value(1)).current;
   const tickOpacity = useRef(new Animated.Value(state !== 'unchecked' ? 1 : 0)).current;
   const tickScale   = useRef(new Animated.Value(state !== 'unchecked' ? 1 : 0)).current;
-
-  const prevState = useRef(state);
+  const prevState   = useRef(state);
 
   useEffect(() => {
     if (prevState.current === state) return;
     prevState.current = state;
-
     const filled = state !== 'unchecked';
 
-    // Pop scale
     Animated.sequence([
       Animated.spring(scale, { toValue: filled ? 1.18 : 0.9, useNativeDriver: true, speed: 40, bounciness: 8 }),
-      Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 6 }),
+      Animated.spring(scale, { toValue: 1,                   useNativeDriver: true, speed: 30, bounciness: 6 }),
     ]).start();
 
-    // Tick appear/disappear
     Animated.parallel([
       Animated.spring(tickScale,   { toValue: filled ? 1 : 0, useNativeDriver: true, speed: 30, bounciness: 4 }),
       Animated.timing(tickOpacity, { toValue: filled ? 1 : 0, duration: 160, useNativeDriver: true }),
@@ -45,7 +41,7 @@ export default function AnimatedCheckbox({
   const filled    = state !== 'unchecked';
   const bgColor   = filled ? fillHex : '#ffffff';
   const borderColor = filled ? fillHex : '#d1d5db';
-  const tickChar  = state === 'left' ? '→' : '✓';
+  const tickIcon  = state === 'left' ? 'log-out-outline' : 'checkmark';
 
   return (
     <Animated.View
@@ -55,11 +51,9 @@ export default function AnimatedCheckbox({
         { transform: [{ scale }] },
       ]}
     >
-      <Animated.Text
-        style={[styles.tick, { opacity: tickOpacity, transform: [{ scale: tickScale }] }]}
-      >
-        {tickChar}
-      </Animated.Text>
+      <Animated.View style={{ opacity: tickOpacity, transform: [{ scale: tickScale }] }}>
+        <Ionicons name={tickIcon as never} size={Math.round(size * 0.6)} color="#ffffff" />
+      </Animated.View>
     </Animated.View>
   );
 }
@@ -69,6 +63,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     alignItems: 'center',
     justifyContent: 'center',
+    // Prevent the checkbox from shrinking in a flex row
+    flexShrink: 0,
   },
-  tick: { color: '#ffffff', fontWeight: '900', fontSize: 14, lineHeight: 16 },
 });

@@ -4,8 +4,9 @@
  */
 
 import { useCallback, useRef } from 'react';
-import { Animated, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
-import { colors, radius, spacing } from './theme';
+import { Animated, StyleSheet, TextInput, TouchableOpacity, View } from 'react-native';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { colors, fs, ms, radius } from './theme';
 
 export default function SearchBar({
   value,
@@ -30,7 +31,6 @@ export default function SearchBar({
     inputRange:  [0, 1],
     outputRange: [colors.border, colors.primary],
   });
-
   const backgroundColor = focused.interpolate({
     inputRange:  [0, 1],
     outputRange: ['#ffffff', colors.primarySoft],
@@ -38,7 +38,7 @@ export default function SearchBar({
 
   return (
     <Animated.View style={[styles.frame, { borderColor, backgroundColor }]}>
-      <Text style={styles.glass}>⌕</Text>
+      <Ionicons name="search" size={ms(17)} color={colors.textMuted} />
       <TextInput
         style={styles.input}
         value={value}
@@ -52,9 +52,12 @@ export default function SearchBar({
         returnKeyType="search"
       />
       {value.length > 0 && (
-        <TouchableOpacity onPress={clear} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+        <TouchableOpacity
+          onPress={clear}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+        >
           <View style={styles.clearBtn}>
-            <Text style={styles.clearTxt}>✕</Text>
+            <Ionicons name="close" size={ms(13)} color={colors.textMuted} />
           </View>
         </TouchableOpacity>
       )}
@@ -66,14 +69,24 @@ const styles = StyleSheet.create({
   frame: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: ms(8),
     borderWidth: 1.5,
     borderRadius: radius.field,
-    paddingHorizontal: 12,
-    paddingVertical: 2,
+    paddingHorizontal: ms(12),
+    paddingVertical: ms(2),
+    // Min height ensures a 44pt touch target
+    minHeight: ms(44),
   },
-  glass:    { fontSize: 16, color: colors.textMuted, fontWeight: '700' },
-  input:    { flex: 1, fontSize: 15, color: colors.text, paddingVertical: 10, paddingHorizontal: spacing.h / 2 },
-  clearBtn: { width: 22, height: 22, borderRadius: 11, backgroundColor: colors.neutralSoft, alignItems: 'center', justifyContent: 'center' },
-  clearTxt: { fontSize: 11, color: colors.textMuted, fontWeight: '700' },
+  input:    {
+    flex: 1,
+    fontSize: fs(15),
+    color: colors.text,
+    paddingVertical: ms(10),
+    paddingHorizontal: ms(4),
+  },
+  clearBtn: {
+    width: ms(22), height: ms(22), borderRadius: ms(11),
+    backgroundColor: colors.neutralSoft,
+    alignItems: 'center', justifyContent: 'center',
+  },
 });

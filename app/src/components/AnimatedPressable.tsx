@@ -1,10 +1,14 @@
 /**
  * TouchableOpacity with a subtle press-down scale animated by React Native's
- * built-in Animated API. Drop-in replacement for card / button roots.
+ * built-in Animated API.
+ *
+ * The outer TouchableOpacity receives the caller's `style` (so flex/margin
+ * layout props work correctly in a row parent), and the inner Animated.View
+ * applies only the scale transform.
  */
 
 import { useCallback, useRef, type ReactNode } from 'react';
-import { Animated, StyleSheet, TouchableOpacity, type TouchableOpacityProps } from 'react-native';
+import { Animated, TouchableOpacity, type TouchableOpacityProps } from 'react-native';
 
 export default function AnimatedPressable({
   children,
@@ -28,15 +32,13 @@ export default function AnimatedPressable({
       onPressIn={pressIn}
       onPressOut={pressOut}
       activeOpacity={1}
-      style={styles.reset}
+      // style goes here so layout props (flex, margin, width…) affect the
+      // TouchableOpacity, not the inner Animated.View
+      style={style}
     >
-      <Animated.View style={[{ transform: [{ scale }] }, style]}>
+      <Animated.View style={{ flex: 1, transform: [{ scale }] }}>
         {children}
       </Animated.View>
     </TouchableOpacity>
   );
 }
-
-const styles = StyleSheet.create({
-  reset: {},
-});

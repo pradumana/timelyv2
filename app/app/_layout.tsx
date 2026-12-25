@@ -2,13 +2,14 @@ import { useEffect } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { session } from '../src/auth/session';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
 import { SyncProvider } from '../src/sync/SyncContext';
 import SyncBar from '../src/components/SyncBar';
 import SkeletonLoader from '../src/components/SkeletonLoader';
 import { useSession } from '../src/auth/useSession';
-import { colors, weight } from '../src/components/theme';
+import { colors, fs, ms, weight } from '../src/components/theme';
 
 function SplashScreen() {
   return (
@@ -19,13 +20,14 @@ function SplashScreen() {
         </View>
       </View>
       <Text style={styles.brand}>Timely</Text>
-      <SkeletonLoader rows={3} style={{ marginTop: 32 }} />
+      <SkeletonLoader rows={3} style={{ marginTop: ms(32) }} />
     </View>
   );
 }
 
-export default function RootLayout() {
+function AppShell() {
   const { ready } = useSession();
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     if (ready) void ensureSchedulerRegistered();
@@ -35,7 +37,8 @@ export default function RootLayout() {
 
   return (
     <SyncProvider>
-      <View style={styles.root}>
+      {/* paddingTop gives the status-bar / notch clear space */}
+      <View style={[styles.root, { paddingTop: insets.top }]}>
         <StatusBar style="auto" />
         <SyncBar />
         <Stack
@@ -51,11 +54,30 @@ export default function RootLayout() {
   );
 }
 
+export default function RootLayout() {
+  return (
+    <SafeAreaProvider>
+      <AppShell />
+    </SafeAreaProvider>
+  );
+}
+
+const logoSize = ms(88);
+const ringSize = ms(104);
+
 const styles = StyleSheet.create({
-  root:    { flex: 1, backgroundColor: colors.bg },
-  splash:  { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.bg },
-  logoRing:{ width: 104, height: 104, borderRadius: 52, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center' },
-  logo:    { width: 88, height: 88, borderRadius: 44, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' },
-  logoTxt: { color: '#ffffff', fontSize: 42, fontWeight: weight.number },
-  brand:   { fontSize: 28, fontWeight: weight.heading, color: colors.text, marginTop: 16 },
+  root:     { flex: 1, backgroundColor: colors.bg },
+  splash:   { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.bg },
+  logoRing: {
+    width: ringSize, height: ringSize, borderRadius: ringSize / 2,
+    backgroundColor: colors.primarySoft,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  logo:     {
+    width: logoSize, height: logoSize, borderRadius: logoSize / 2,
+    backgroundColor: colors.primary,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  logoTxt:  { color: '#ffffff', fontSize: fs(42), fontWeight: weight.number },
+  brand:    { fontSize: fs(28), fontWeight: weight.heading, color: colors.text, marginTop: ms(16) },
 });

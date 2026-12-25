@@ -1,9 +1,8 @@
 /**
  * Dashboard — today's sessions.
  *
- * Visual layer only: data flow (cached reference → local outbox punch states)
- * is unchanged. Lists render through FlatList; every row is memoized so a
- * 10k-member tenant only re-renders the cards whose numbers changed.
+ * Responsive: all fixed px values replaced with fs()/ms() so the layout
+ * works from 320px phones to tablets.
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -19,7 +18,7 @@ import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso, formatIst } from '../../src/lib/time';
 import { GRACE_MINUTES } from '../../src/features/attendance/punch';
-import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
+import { colors, fs, ms, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
 import SkeletonLoader from '../../src/components/SkeletonLoader';
 import Toast from '../../src/components/Toast';
@@ -36,7 +35,6 @@ interface BatchCard {
 
 // ── Animated pieces ───────────────────────────────────────────────────────────
 
-/** Attendance progress bar — fills with an Animated.timing sweep. */
 function ProgressBar({ pct, color }: { pct: number; color: string }) {
   const progress = useRef(new Animated.Value(0)).current;
 
@@ -61,7 +59,6 @@ function ProgressBar({ pct, color }: { pct: number; color: string }) {
   );
 }
 
-/** Pulsing green grace pill — heartbeat while the grace window is open. */
 function GracePill({ label }: { label: string }) {
   const scale = useRef(new Animated.Value(1)).current;
 
@@ -77,7 +74,7 @@ function GracePill({ label }: { label: string }) {
   return (
     <Animated.View style={[styles.gracePill, { transform: [{ scale }] }]}>
       <View style={styles.graceDot} />
-      <Text style={styles.gracePillTxt}>{label}</Text>
+      <Text style={styles.gracePillTxt} numberOfLines={1}>{label}</Text>
     </Animated.View>
   );
 }
@@ -114,14 +111,18 @@ const BatchCardRow = memo(function BatchCardRow({
       </View>
 
       <View style={styles.cardHeader}>
-        <View style={{ flex: 1 }}>
-          <Text style={styles.cardTitle}>{card.batch.name}</Text>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={styles.cardTitle} numberOfLines={2}>{card.batch.name}</Text>
           <Text style={styles.cardCode}>{card.batch.code}</Text>
         </View>
         {card.graceSecsLeft !== null
           ? <GracePill label={graceLabel ?? ''} />
           : graceLabel
-            ? <View style={styles.graceClosedPill}><Text style={styles.graceClosedTxt}>{graceLabel}</Text></View>
+            ? (
+              <View style={styles.graceClosedPill}>
+                <Text style={styles.graceClosedTxt} numberOfLines={1}>{graceLabel}</Text>
+              </View>
+            )
             : null}
       </View>
 
@@ -129,10 +130,10 @@ const BatchCardRow = memo(function BatchCardRow({
 
       <View style={styles.statsRow}>
         {[
-          { label: 'Enrolled', value: card.totalEnrolled,                     color: colors.textSoft },
-          { label: 'Present',  value: card.presentCount,                      color: colors.primary },
-          { label: 'Absent',   value: card.totalEnrolled - card.presentCount,  color: colors.danger },
-          { label: 'Left',     value: card.leftCount,                          color: colors.neutral },
+          { label: 'Enrolled', value: card.totalEnrolled,                    color: colors.textSoft },
+          { label: 'Present',  value: card.presentCount,                     color: colors.primary },
+          { label: 'Absent',   value: card.totalEnrolled - card.presentCount, color: colors.danger },
+          { label: 'Left',     value: card.leftCount,                         color: colors.neutral },
         ].map(({ label, value, color }) => (
           <View key={label} style={styles.chip}>
             <Text style={[styles.chipVal, { color }]}>{value}</Text>
@@ -142,12 +143,12 @@ const BatchCardRow = memo(function BatchCardRow({
       </View>
 
       <View style={styles.cardFooter}>
-        <Text style={styles.sessionStatus}>
+        <Text style={styles.sessionStatus} numberOfLines={1}>
           {card.sessionStart ? `Started ${formatIst(card.sessionStart)}` : 'Not started'}
         </Text>
         <View style={styles.tapHintRow}>
           <Text style={styles.tapHint}>Tap to mark</Text>
-          <Ionicons name="arrow-forward" size={12} color={colors.primary} />
+          <Ionicons name="arrow-forward" size={ms(12)} color={colors.primary} />
         </View>
       </View>
     </AnimatedPressable>
@@ -162,19 +163,20 @@ export default function DashboardScreen() {
 
   const [cards,   setCards]   = useState<BatchCard[]>([]);
   const [busy,    setBusy]    = useState(false);
-  const [online,  setOnline]  = useState(true);
   const [notice,  setNotice]  = useState<{ text: string; ok: boolean } | null>(null);
   const [nowMs,   setNowMs]   = useState(Date.now());
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { pending, triggerSync } = useSyncStatus();
 
-  // Header fade-in
   const headerOpacity = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     Animated.timing(headerOpacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
   }, [headerOpacity]);
 
-  useEffect(() => { const id = setInterval(() => setNowMs(Date.now()), 1_000); return () => clearInterval(id); }, []);
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, []);
 
   const assignedBatchIds = useMemo((): Set<string> | null => {
     const ids = state.user?.assignedBatchIds;
@@ -207,9 +209,9 @@ export default function DashboardScreen() {
         if (s.punchedIn && !s.anyPunchOut) presentCount++;
         if (s.punchedOut) leftCount++;
       }
-      const graceMs      = GRACE_MINUTES * 60_000;
-      const elapsed      = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
-      const graceOpen    = elapsed !== null && elapsed < graceMs;
+      const graceMs       = GRACE_MINUTES * 60_000;
+      const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
+      const graceOpen     = elapsed !== null && elapsed < graceMs;
       const graceSecsLeft = graceOpen ? Math.ceil((graceMs - elapsed!) / 1_000) : null;
       result.push({ batch, totalEnrolled: allMembers.length, presentCount, leftCount, sessionStart, graceOpen, graceSecsLeft });
     }
@@ -227,11 +229,10 @@ export default function DashboardScreen() {
 
   useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Live grace countdown without SQLite reads
   const liveCards = useMemo(() => cards.map((c) => {
     if (!c.sessionStart) return c;
-    const elapsed      = nowMs - new Date(c.sessionStart).getTime();
-    const graceOpen    = elapsed < GRACE_MINUTES * 60_000;
+    const elapsed       = nowMs - new Date(c.sessionStart).getTime();
+    const graceOpen     = elapsed < GRACE_MINUTES * 60_000;
     const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed) / 1_000) : null;
     return { ...c, graceOpen, graceSecsLeft };
   }), [cards, nowMs]);
@@ -252,14 +253,11 @@ export default function DashboardScreen() {
 
   const header = (
     <Animated.View style={[{ backgroundColor: colors.bg }, { opacity: headerOpacity }]}>
-      {/* Sync status + offline notice live in the global SyncBar at the top of
-          the app — nothing per-page here anymore. */}
       {assignedBatchIds !== null && assignedBatchIds.size === 0 && (
         <View style={styles.warnBanner}>
           <Text style={styles.warnText}>No batch assigned — contact your admin.</Text>
         </View>
       )}
-
       <Text style={styles.sectionLabel}>Today&apos;s Sessions · {dateLabel}</Text>
     </Animated.View>
   );
@@ -276,8 +274,10 @@ export default function DashboardScreen() {
             ? <SkeletonLoader rows={4} style={{ paddingTop: spacing.v }} />
             : <Text style={styles.empty}>No batches assigned.</Text>
         }
-        contentContainerStyle={{ paddingBottom: 32 }}
-        refreshControl={<RefreshControl refreshing={busy} onRefresh={reload} tintColor={colors.primary} />}
+        contentContainerStyle={{ paddingBottom: ms(32) }}
+        refreshControl={
+          <RefreshControl refreshing={busy} onRefresh={reload} tintColor={colors.primary} />
+        }
       />
       <Toast message={notice?.text ?? null} type={notice && !notice.ok ? 'warn' : 'ok'} />
     </View>
@@ -286,36 +286,82 @@ export default function DashboardScreen() {
 
 // ── Styles ────────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.bg },
-  warnBanner:  { backgroundColor: colors.warningSoft, marginHorizontal: spacing.h, borderRadius: radius.button, padding: 10, marginBottom: 4 },
-  warnText:    { color: '#92400e', fontSize: 13, textAlign: 'center' },
-  sectionLabel:{ fontSize: 12, fontWeight: weight.heading, color: colors.textMuted, textTransform: 'uppercase', letterSpacing: 0.5, paddingHorizontal: spacing.h, paddingTop: spacing.v, paddingBottom: 8 },
+  root:         { flex: 1, backgroundColor: colors.bg },
+  warnBanner:   {
+    backgroundColor: colors.warningSoft,
+    marginHorizontal: spacing.h,
+    borderRadius: radius.button,
+    padding: ms(10),
+    marginBottom: ms(4),
+  },
+  warnText:     { color: '#92400e', fontSize: fs(13), textAlign: 'center' },
+  sectionLabel: {
+    fontSize: fs(12),
+    fontWeight: weight.heading,
+    color: colors.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+    paddingHorizontal: spacing.h,
+    paddingTop: spacing.v,
+    paddingBottom: ms(8),
+  },
 
-  card:        { backgroundColor: colors.card, marginHorizontal: spacing.h, marginBottom: spacing.v, borderRadius: radius.card, ...shadow.card, overflow: 'hidden' },
-  cardAccentRow: { flexDirection: 'row', height: 5 },
-  cardAccent: { flex: 1 },
-  cardHeader:  { flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: spacing.h, paddingTop: spacing.v, marginBottom: 10 },
-  cardTitle:   { fontSize: 16, fontWeight: weight.heading, color: colors.text, flexWrap: 'wrap' },
-  cardCode:    { fontSize: 12, color: colors.textMuted, marginTop: 2, fontWeight: weight.body },
+  card:         {
+    backgroundColor: colors.card,
+    marginHorizontal: spacing.h,
+    marginBottom: spacing.v,
+    borderRadius: radius.card,
+    ...shadow.card,
+    overflow: 'hidden',
+  },
+  cardAccentRow:{ flexDirection: 'row', height: ms(5) },
+  cardAccent:   { flex: 1 },
+  cardHeader:   {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    paddingHorizontal: spacing.h,
+    paddingTop: spacing.v,
+    marginBottom: ms(10),
+  },
+  cardTitle:    { fontSize: fs(15), fontWeight: weight.heading, color: colors.text, flexShrink: 1 },
+  cardCode:     { fontSize: fs(12), color: colors.textMuted, marginTop: ms(2), fontWeight: weight.body },
 
-  gracePill:      { flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: radius.pill, backgroundColor: colors.success, paddingHorizontal: 10, paddingVertical: 5, marginLeft: 8 },
-  graceDot:       { width: 6, height: 6, borderRadius: 3, backgroundColor: '#ffffff' },
-  gracePillTxt:   { color: '#ffffff', fontWeight: weight.heading, fontSize: 11 },
-  graceClosedPill:{ borderRadius: radius.pill, backgroundColor: colors.neutralSoft, paddingHorizontal: 10, paddingVertical: 5, marginLeft: 8 },
-  graceClosedTxt: { color: colors.textMuted, fontWeight: weight.label, fontSize: 11 },
+  gracePill:       {
+    flexDirection: 'row', alignItems: 'center', gap: ms(5),
+    borderRadius: radius.pill,
+    backgroundColor: colors.success,
+    paddingHorizontal: ms(8), paddingVertical: ms(5),
+    marginLeft: ms(8), flexShrink: 0,
+  },
+  graceDot:        { width: ms(6), height: ms(6), borderRadius: ms(3), backgroundColor: '#ffffff' },
+  gracePillTxt:    { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(11) },
+  graceClosedPill: {
+    borderRadius: radius.pill,
+    backgroundColor: colors.neutralSoft,
+    paddingHorizontal: ms(8), paddingVertical: ms(5),
+    marginLeft: ms(8), flexShrink: 0,
+  },
+  graceClosedTxt:  { color: colors.textMuted, fontWeight: weight.label, fontSize: fs(11) },
 
-  progressTrack: { height: 6, backgroundColor: colors.track, borderRadius: 3, marginBottom: spacing.v, marginHorizontal: spacing.h, overflow: 'hidden' },
-  progressFill:  { height: 6, borderRadius: 3, width: '100%', transformOrigin: 'left' },
+  progressTrack:{ height: ms(6), backgroundColor: colors.track, borderRadius: ms(3), marginBottom: spacing.v, marginHorizontal: spacing.h, overflow: 'hidden' },
+  progressFill: { height: ms(6), borderRadius: ms(3), width: '100%', transformOrigin: 'left' },
 
-  statsRow:    { flexDirection: 'row', paddingHorizontal: spacing.h, marginBottom: spacing.v },
-  chip:        { flex: 1, alignItems: 'center' },
-  chipVal:     { fontSize: 20, fontWeight: weight.number },
-  chipLbl:     { fontSize: 11, color: colors.textMuted, marginTop: 1, fontWeight: weight.label },
+  statsRow:     { flexDirection: 'row', paddingHorizontal: spacing.h, marginBottom: spacing.v },
+  chip:         { flex: 1, alignItems: 'center' },
+  chipVal:      { fontSize: fs(19), fontWeight: weight.number },
+  chipLbl:      { fontSize: fs(10), color: colors.textMuted, marginTop: ms(1), fontWeight: weight.label },
 
-  cardFooter:  { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.bg, paddingTop: 8, paddingBottom: spacing.v, paddingHorizontal: spacing.h },
-  sessionStatus: { fontSize: 12, color: colors.textMuted },
-  tapHint:     { fontSize: 12, color: colors.primary, fontWeight: weight.label },
-  tapHintRow:  { flexDirection: 'row', alignItems: 'center', gap: 3 },
+  cardFooter:   {
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    borderTopWidth: 1, borderTopColor: colors.bg,
+    paddingTop: ms(8), paddingBottom: spacing.v, paddingHorizontal: spacing.h,
+  },
+  sessionStatus:{ fontSize: fs(12), color: colors.textMuted, flexShrink: 1 },
+  tapHint:      { fontSize: fs(12), color: colors.primary, fontWeight: weight.label },
+  tapHintRow:   { flexDirection: 'row', alignItems: 'center', gap: ms(3), flexShrink: 0 },
 
-  empty:       { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 15, paddingHorizontal: spacing.h },
+  empty:        {
+    color: colors.textFaint, textAlign: 'center',
+    marginTop: ms(48), fontSize: fs(15), paddingHorizontal: spacing.h,
+  },
 });

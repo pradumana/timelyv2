@@ -6,9 +6,8 @@
 
 import { useEffect, useRef } from 'react';
 import { Animated, StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
-import { colors, radius, spacing } from './theme';
+import { colors, ms, radius, spacing } from './theme';
 
-/** One shimmering placeholder block. Give it width/height via `style`. */
 export function SkeletonBlock({ style }: { style: StyleProp<ViewStyle> }) {
   const opacity = useRef(new Animated.Value(0.3)).current;
 
@@ -21,12 +20,9 @@ export function SkeletonBlock({ style }: { style: StyleProp<ViewStyle> }) {
     ).start();
   }, [opacity]);
 
-  return (
-    <Animated.View style={[styles.block, { opacity }, style]} />
-  );
+  return <Animated.View style={[styles.block, { opacity }, style]} />;
 }
 
-/** A stack of card-shaped skeleton rows — drop-in list placeholder. */
 export default function SkeletonLoader({
   rows = 4,
   gap = spacing.v,
@@ -57,20 +53,16 @@ const styles = StyleSheet.create({
   rowCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: ms(12),
     backgroundColor: colors.card,
     borderRadius: radius.card,
     paddingVertical: spacing.v,
     paddingHorizontal: spacing.h,
-    minHeight: 72,
+    minHeight: ms(72),
   },
-  avatarBlock: { width: 44, height: 44, borderRadius: 22 },
-  lines:   { flex: 1, gap: 8 },
-  line:    { height: 12, borderRadius: 6 },
-  chipBlock: { width: 48, height: 24, borderRadius: radius.pill },
-  block:   {
-    backgroundColor: colors.neutralSoft,
-    borderRadius: 6,
-    overflow: 'hidden',
-  },
+  avatarBlock: { width: ms(44), height: ms(44), borderRadius: ms(22) },
+  lines:       { flex: 1, gap: ms(8) },
+  line:        { height: ms(12), borderRadius: ms(6) },
+  chipBlock:   { width: ms(48), height: ms(24), borderRadius: radius.pill },
+  block:       { backgroundColor: colors.neutralSoft, borderRadius: ms(6), overflow: 'hidden' },
 });

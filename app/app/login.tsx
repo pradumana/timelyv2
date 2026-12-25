@@ -1,16 +1,20 @@
 /**
  * Login — full-screen branded sign-in.
- * Auth flow (api.login → session.apply → router.replace) is unchanged.
+ * Responsive: scales fonts/sizes via fs()/ms() so it works from 320px phones
+ * to tablets. ScrollView prevents the form being clipped by the keyboard on
+ * short screens.
  */
 
 import { memo, useCallback, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Animated, KeyboardAvoidingView, Platform, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, Alert, Animated, KeyboardAvoidingView,
+  Platform, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { api } from '../src/api/client';
 import { session } from '../src/auth/session';
-import { colors, radius, shadow, spacing, weight } from '../src/components/theme';
+import { colors, fs, ms, radius, shadow, spacing, weight } from '../src/components/theme';
 import AnimatedPressable from '../src/components/AnimatedPressable';
 
 /** One focus-animated input field. */
@@ -92,68 +96,109 @@ export default function LoginScreen() {
   }
 
   return (
-    <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <View style={styles.hero}>
-        <View style={styles.logoRing}>
-          <View style={styles.logo}>
-            <Text style={styles.logoTxt}>T</Text>
+    <SafeAreaView style={styles.safe}>
+      <KeyboardAvoidingView
+        style={styles.kav}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 24}
+      >
+        <ScrollView
+          contentContainerStyle={styles.scroll}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          bounces={false}
+        >
+          <View style={styles.hero}>
+            <View style={styles.logoRing}>
+              <View style={styles.logo}>
+                <Text style={styles.logoTxt}>T</Text>
+              </View>
+            </View>
+            <Text style={styles.title}>Timely</Text>
+            <Text style={styles.subtitle}>Attendance, reliably recorded.</Text>
           </View>
-        </View>
-        <Text style={styles.title}>Timely</Text>
-        <Text style={styles.subtitle}>Attendance, reliably recorded.</Text>
-      </View>
 
-      <View style={styles.form}>
-        <Field
-          label="EMPLOYEE CODE"
-          placeholder="Employee code"
-          value={code}
-          onChange={setCode}
-          autoCapitalize="characters"
-          editable={!busy}
-        />
-        <Field
-          label="PASSWORD"
-          placeholder="Password"
-          value={password}
-          onChange={setPassword}
-          secure
-          editable={!busy}
-        />
+          <View style={styles.form}>
+            <Field
+              label="EMPLOYEE CODE"
+              placeholder="Employee code"
+              value={code}
+              onChange={setCode}
+              autoCapitalize="characters"
+              editable={!busy}
+            />
+            <Field
+              label="PASSWORD"
+              placeholder="Password"
+              value={password}
+              onChange={setPassword}
+              secure
+              editable={!busy}
+            />
 
-        <AnimatedPressable style={styles.button} onPress={submit} disabled={busy} scaleTo={0.97}>
-          <Animated.View style={[styles.buttonInner, { transform: [{ scale: btnScale }] }]}>
-            {busy
-              ? <>
-                <ActivityIndicator color="#ffffff" style={{ marginRight: 8 }} />
-                <Text style={styles.buttonText}>Signing in…</Text>
-              </>
-              : <Text style={styles.buttonText}>Sign in</Text>
-            }
-          </Animated.View>
-        </AnimatedPressable>
-      </View>
-    </KeyboardAvoidingView>
+            <AnimatedPressable
+              style={styles.button}
+              onPress={submit}
+              disabled={busy}
+              scaleTo={0.97}
+            >
+              <Animated.View
+                style={[styles.buttonInner, { transform: [{ scale: btnScale }] }]}
+              >
+                {busy ? (
+                  <>
+                    <ActivityIndicator color="#ffffff" style={{ marginRight: 8 }} />
+                    <Text style={styles.buttonText}>Signing in…</Text>
+                  </>
+                ) : (
+                  <Text style={styles.buttonText}>Sign in</Text>
+                )}
+              </Animated.View>
+            </AnimatedPressable>
+          </View>
+        </ScrollView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 
+const logoSize   = ms(88);
+const ringSize   = ms(104);
+
 const styles = StyleSheet.create({
-  root: { flex: 1, justifyContent: 'center', padding: spacing.h + 8, backgroundColor: colors.bg },
-  hero: { alignItems: 'center', marginBottom: 36 },
-  logoRing:  { width: 104, height: 104, borderRadius: 52, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center' },
-  logo:      { width: 88, height: 88, borderRadius: 44, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center', ...shadow.card },
-  logoTxt:   { color: '#ffffff', fontSize: 42, fontWeight: weight.number },
-  title:     { fontSize: 34, fontWeight: weight.heading, textAlign: 'center', color: colors.text, marginTop: spacing.v + 4 },
-  subtitle:  { fontSize: 14, color: colors.textMuted, textAlign: 'center', marginTop: 4, fontWeight: weight.body },
+  safe:   { flex: 1, backgroundColor: colors.bg },
+  kav:    { flex: 1 },
+  scroll: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.h + ms(8),
+    paddingVertical: ms(24),
+  },
 
-  form: { gap: spacing.v + 2 },
+  hero:      { alignItems: 'center', marginBottom: ms(32) },
+  logoRing:  {
+    width: ringSize, height: ringSize, borderRadius: ringSize / 2,
+    backgroundColor: colors.primarySoft,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  logo:      {
+    width: logoSize, height: logoSize, borderRadius: logoSize / 2,
+    backgroundColor: colors.primary,
+    alignItems: 'center', justifyContent: 'center',
+    ...shadow.card,
+  },
+  logoTxt:   { color: '#ffffff', fontSize: fs(42), fontWeight: weight.number },
+  title:     { fontSize: fs(32), fontWeight: weight.heading, textAlign: 'center', color: colors.text, marginTop: ms(16) },
+  subtitle:  { fontSize: fs(14), color: colors.textMuted, textAlign: 'center', marginTop: ms(4), fontWeight: weight.body },
 
-  fieldWrap:  { gap: 6 },
-  fieldLabel: { fontSize: 11, fontWeight: weight.label, color: colors.textMuted, letterSpacing: 0.6 },
-  fieldFrame: { borderWidth: 1.5, borderRadius: radius.field, paddingHorizontal: spacing.h - 4 },
-  input:      { paddingVertical: 14, fontSize: 16, color: colors.text, fontWeight: weight.body },
+  form: { gap: ms(14) },
 
-  button:     { backgroundColor: colors.primary, borderRadius: radius.button, marginTop: spacing.v, ...shadow.card },
-  buttonInner:{ paddingVertical: 16, alignItems: 'center', justifyContent: 'center', flexDirection: 'row' },
-  buttonText: { color: '#ffffff', fontWeight: weight.heading, fontSize: 16 },
+  fieldWrap:  { gap: ms(6) },
+  fieldLabel: { fontSize: fs(11), fontWeight: weight.label, color: colors.textMuted, letterSpacing: 0.6 },
+  fieldFrame: { borderWidth: 1.5, borderRadius: radius.field, paddingHorizontal: ms(12) },
+  input:      { paddingVertical: ms(14), fontSize: fs(16), color: colors.text, fontWeight: weight.body },
+
+  button:     { backgroundColor: colors.primary, borderRadius: radius.button, marginTop: ms(8), ...shadow.card },
+  buttonInner:{ paddingVertical: ms(16), alignItems: 'center', justifyContent: 'center', flexDirection: 'row' },
+  buttonText: { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(16) },
 });

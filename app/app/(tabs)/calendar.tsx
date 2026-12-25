@@ -1,34 +1,25 @@
 /**
  * Calendar / History screen
  *
- * Two tabs:
- *   TODAY  — built entirely from the local SQLite outbox. Works offline,
- *             reflects every mark made this session instantly.
- *   HISTORY — 30-day attendance from the server, grouped by date.
+ * Responsive: all fixed px values replaced with fs()/ms().
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated, FlatList, RefreshControl, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSession } from '../../src/auth/useSession';
 import { loadCached } from '../../src/sync/reference';
 import { todayPunchStates } from '../../src/db/outbox';
 import { loadDays } from '../../src/features/attendance/punch';
 import type { MemberDto, DayRow, MemberStatus } from '../../src/api/types';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
-import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
+import { colors, fs, ms, radius, shadow, spacing, weight } from '../../src/components/theme';
 import SkeletonLoader from '../../src/components/SkeletonLoader';
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 function fmtTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  return new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
-  }).format(new Date(iso));
-}
-
-function fmtRange(iso: string | null | undefined): string {
   if (!iso) return '—';
   return new Intl.DateTimeFormat('en-IN', {
     timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
@@ -86,13 +77,10 @@ const TodayRowItem = memo(function TodayRowItem({ row }: { row: TodayRow }) {
 
   return (
     <View style={styles.listRow}>
-      {/* Status dot */}
       <View style={[styles.dot, { backgroundColor: statusColor }]} />
-
-      {/* Info */}
-      <View style={{ flex: 1 }}>
+      <View style={{ flex: 1, minWidth: 0 }}>
         <View style={styles.nameRow}>
-          <Text style={styles.memberName}>
+          <Text style={styles.memberName} numberOfLines={1} ellipsizeMode="tail">
             {row.member.firstName} {row.member.lastName ?? ''}
           </Text>
           {msLabel && (
@@ -108,17 +96,13 @@ const TodayRowItem = memo(function TodayRowItem({ row }: { row: TodayRow }) {
         </View>
         <Text style={styles.memberCode}>{row.member.code}</Text>
         {(row.punchInTime || row.punchOutTime) && (
-          <View style={styles.timesRow}>
-            <Text style={styles.times}>
-              {row.punchInTime  ? `In ${fmtTime(row.punchInTime)}` : ''}
-              {row.punchInTime && row.punchOutTime ? '  ·  ' : ''}
-              {row.punchOutTime ? `Out ${fmtTime(row.punchOutTime)}` : ''}
-            </Text>
-          </View>
+          <Text style={styles.times}>
+            {row.punchInTime  ? `In ${fmtTime(row.punchInTime)}` : ''}
+            {row.punchInTime && row.punchOutTime ? '  ·  ' : ''}
+            {row.punchOutTime ? `Out ${fmtTime(row.punchOutTime)}` : ''}
+          </Text>
         )}
       </View>
-
-      {/* Status chip */}
       <View style={[styles.statusChip, { backgroundColor: statusColor + '1a' }]}>
         <Text style={[styles.statusChipTxt, { color: statusColor }]}>{statusLabel}</Text>
       </View>
@@ -135,10 +119,12 @@ type HistItem =
       msLabel: string | null; msColor: string;
     };
 
-const HistHeaderItem = memo(function HistHeaderItem({ item }: { item: Extract<HistItem, { kind: 'header' }> }) {
+const HistHeaderItem = memo(function HistHeaderItem({
+  item,
+}: { item: Extract<HistItem, { kind: 'header' }> }) {
   return (
     <View style={styles.histHeader}>
-      <Text style={styles.histHeaderText}>{item.label}</Text>
+      <Text style={styles.histHeaderText} numberOfLines={1}>{item.label}</Text>
       <View style={styles.histHeaderPill}>
         <Text style={styles.histHeaderPillTxt}>{item.count}</Text>
       </View>
@@ -146,11 +132,13 @@ const HistHeaderItem = memo(function HistHeaderItem({ item }: { item: Extract<Hi
   );
 });
 
-const HistRowItem = memo(function HistRowItem({ item }: { item: Extract<HistItem, { kind: 'row' }> }) {
+const HistRowItem = memo(function HistRowItem({
+  item,
+}: { item: Extract<HistItem, { kind: 'row' }> }) {
   return (
     <View style={styles.listRow}>
       <View style={[styles.dot, { backgroundColor: item.statusColor }]} />
-      <View style={{ flex: 1 }}>
+      <View style={{ flex: 1, minWidth: 0 }}>
         <View style={styles.nameRow}>
           <Text style={styles.memberName} numberOfLines={1}>{item.name}</Text>
           {item.msLabel && (
@@ -185,19 +173,16 @@ export default function CalendarScreen() {
   const { state } = useSession();
   const [tab, setTab] = useState<Tab>('today');
 
-  // ── Today state ─────────────────────────────────────────────────────────────
   const [todayRows,    setTodayRows]    = useState<TodayRow[]>([]);
   const [todayBatch,   setTodayBatch]   = useState<string>('');
   const [sessionStart, setSessionStart] = useState<string | null>(null);
   const [todayBusy,    setTodayBusy]    = useState(false);
 
-  // ── History state ────────────────────────────────────────────────────────────
   const [histRows,  setHistRows]  = useState<DayRow[]>([]);
   const [memberMap, setMemberMap] = useState<Record<string, MemberDto>>({});
   const [histBusy,  setHistBusy]  = useState(false);
   const [histError, setHistError] = useState<string | null>(null);
 
-  // ── Load today from outbox ────────────────────────────────────────────────
   const loadToday = useCallback(async () => {
     setTodayBusy(true);
     try {
@@ -232,7 +217,6 @@ export default function CalendarScreen() {
         const status: TodayRow['status'] =
           ps?.punchedOut ? 'left' :
           ps?.punchedIn  ? 'present' : 'absent';
-
         return { member: m, status, punchInTime: inTime, punchOutTime: ps?.punchOutTime ?? null, lateMin };
       });
 
@@ -240,14 +224,12 @@ export default function CalendarScreen() {
         const order = { present: 0, left: 1, absent: 2 };
         return order[a.status] - order[b.status];
       });
-
       setTodayRows(rows);
     } finally {
       setTodayBusy(false);
     }
   }, [state.user]);
 
-  // ── Load history from server ──────────────────────────────────────────────
   const loadHistory = useCallback(async () => {
     setHistBusy(true);
     setHistError(null);
@@ -275,14 +257,12 @@ export default function CalendarScreen() {
   useEffect(() => { void loadToday(); }, [loadToday]);
   useEffect(() => { if (tab === 'history') void loadHistory(); }, [tab, loadHistory]);
 
-  // ── Today summary counts ──────────────────────────────────────────────────
   const { presentN, leftN, absentN } = useMemo(() => ({
     presentN: todayRows.filter((r) => r.status === 'present').length,
     leftN:    todayRows.filter((r) => r.status === 'left').length,
     absentN:  todayRows.filter((r) => r.status === 'absent').length,
   }), [todayRows]);
 
-  // ── History grouped by date ───────────────────────────────────────────────
   const histItems = useMemo(() => {
     const rowsByDay = new Map<string, DayRow[]>();
     for (const r of histRows) {
@@ -303,7 +283,7 @@ export default function CalendarScreen() {
           key: `${r.memberId}-${r.day}`,
           memberId: r.memberId,
           name: member ? `${member.firstName} ${member.lastName ?? ''}`.trim() : r.memberId.slice(0, 8),
-          timeLabel: `${fmtRange(r.firstIn ?? null)} → ${fmtRange(r.lastOut ?? null)}`,
+          timeLabel: `${fmtTime(r.firstIn ?? null)} – ${fmtTime(r.lastOut ?? null)}`,
           statusLabel: r.attendanceStatus,
           statusColor:
             r.attendanceStatus === 'present'   ? colors.success :
@@ -328,7 +308,6 @@ export default function CalendarScreen() {
   const todayKeyExtractor = useCallback((r: TodayRow) => r.member.id, []);
   const histKeyExtractor   = useCallback((i: HistItem) => i.key, []);
 
-  // ── Render ────────────────────────────────────────────────────────────────
   return (
     <View style={styles.root}>
 
@@ -339,8 +318,9 @@ export default function CalendarScreen() {
             key={t}
             style={[styles.tab, tab === t && styles.tabActive]}
             onPress={() => setTab(t)}
+            activeOpacity={0.8}
           >
-            <Text style={[styles.tabTxt, tab === t && styles.tabTxtActive]}>
+            <Text style={[styles.tabTxt, tab === t && styles.tabTxtActive]} numberOfLines={1}>
               {t === 'today' ? "Today's Session" : '30-Day History'}
             </Text>
           </TouchableOpacity>
@@ -350,22 +330,24 @@ export default function CalendarScreen() {
       {/* ── TODAY tab ── */}
       {tab === 'today' && (
         <FadeInView tabKey="today">
-          {/* Batch + session info */}
           <View style={styles.sessionBar}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.sessionBatch}>{todayBatch || 'No batch'}</Text>
-              <Text style={styles.sessionTime}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.sessionBatch} numberOfLines={1}>{todayBatch || 'No batch'}</Text>
+              <Text style={styles.sessionTime} numberOfLines={1}>
                 {sessionStart
                   ? `Session started ${fmtTime(sessionStart)}`
                   : 'Session not started today'}
               </Text>
             </View>
-            <TouchableOpacity onPress={() => void loadToday()} style={styles.refreshBtn}>
-              <Text style={styles.refreshTxt}>↻</Text>
+            <TouchableOpacity
+              onPress={() => void loadToday()}
+              style={styles.refreshBtn}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+            >
+              <Ionicons name="refresh" size={ms(20)} color={colors.primary} />
             </TouchableOpacity>
           </View>
 
-          {/* Summary pills */}
           {todayRows.length > 0 && (
             <View style={styles.summaryRow}>
               {[
@@ -390,8 +372,10 @@ export default function CalendarScreen() {
                   data={todayRows}
                   renderItem={renderTodayItem}
                   keyExtractor={todayKeyExtractor}
-                  refreshControl={<RefreshControl refreshing={todayBusy} onRefresh={loadToday} tintColor={colors.primary} />}
-                  contentContainerStyle={{ paddingBottom: 24 }}
+                  refreshControl={
+                    <RefreshControl refreshing={todayBusy} onRefresh={loadToday} tintColor={colors.primary} />
+                  }
+                  contentContainerStyle={{ paddingBottom: ms(24) }}
                 />
               )
           }
@@ -419,8 +403,10 @@ export default function CalendarScreen() {
                     data={histItems}
                     renderItem={renderHistItem}
                     keyExtractor={histKeyExtractor}
-                    refreshControl={<RefreshControl refreshing={histBusy} onRefresh={loadHistory} tintColor={colors.primary} />}
-                    contentContainerStyle={{ paddingBottom: 24 }}
+                    refreshControl={
+                      <RefreshControl refreshing={histBusy} onRefresh={loadHistory} tintColor={colors.primary} />
+                    }
+                    contentContainerStyle={{ paddingBottom: ms(24) }}
                   />
                 )
           }
@@ -434,52 +420,90 @@ export default function CalendarScreen() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
 
-  tabBar:       { flexDirection: 'row', backgroundColor: colors.card, borderBottomWidth: 1, borderBottomColor: colors.border, paddingHorizontal: spacing.h, paddingVertical: 8, gap: 8 },
-  tab:          { flex: 1, paddingVertical: spacing.v - 2, alignItems: 'center', borderRadius: radius.button, backgroundColor: colors.bg },
+  tabBar:       {
+    flexDirection: 'row',
+    backgroundColor: colors.card,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+    paddingHorizontal: spacing.h,
+    paddingVertical: ms(8),
+    gap: ms(8),
+  },
+  tab:          {
+    flex: 1,
+    paddingVertical: ms(10),
+    alignItems: 'center',
+    borderRadius: radius.button,
+    backgroundColor: colors.bg,
+    // Minimum touch target
+    minHeight: ms(40),
+    justifyContent: 'center',
+  },
   tabActive:    { backgroundColor: colors.primary },
-  tabTxt:       { fontSize: 13, fontWeight: weight.label, color: colors.textMuted },
+  tabTxt:       { fontSize: fs(13), fontWeight: weight.label, color: colors.textMuted },
   tabTxtActive: { color: '#ffffff', fontWeight: weight.heading },
 
-  sessionBar:  { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.card, paddingHorizontal: spacing.h, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: colors.border },
-  sessionBatch:{ fontWeight: weight.heading, fontSize: 14, color: colors.text },
-  sessionTime: { fontSize: 12, color: colors.textMuted, marginTop: 2 },
-  refreshBtn:  { padding: 8 },
-  refreshTxt:  { fontSize: 20, color: colors.primary },
+  sessionBar:   {
+    flexDirection: 'row', alignItems: 'center',
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.h, paddingVertical: ms(10),
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  sessionBatch: { fontWeight: weight.heading, fontSize: fs(14), color: colors.text },
+  sessionTime:  { fontSize: fs(12), color: colors.textMuted, marginTop: ms(2) },
+  refreshBtn:   { padding: ms(8), alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
 
-  summaryRow:  { flexDirection: 'row', gap: 10, paddingHorizontal: spacing.h, paddingVertical: 10, backgroundColor: colors.card, borderBottomWidth: 1, borderBottomColor: colors.border },
-  summaryPill: { flex: 1, alignItems: 'center', borderWidth: 1.5, borderRadius: radius.button + 2, paddingVertical: 8, backgroundColor: colors.card },
-  summaryNum:  { fontSize: 22, fontWeight: weight.number },
-  summaryLbl:  { fontSize: 11, color: colors.textMuted, marginTop: 1, fontWeight: weight.label },
+  summaryRow:   {
+    flexDirection: 'row', gap: ms(10),
+    paddingHorizontal: spacing.h, paddingVertical: ms(10),
+    backgroundColor: colors.card,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  summaryPill:  {
+    flex: 1,
+    alignItems: 'center',
+    borderWidth: 1.5,
+    borderRadius: radius.button + 2,
+    paddingVertical: ms(8),
+    backgroundColor: colors.card,
+    minWidth: 0,
+  },
+  summaryNum:   { fontSize: fs(20), fontWeight: weight.number },
+  summaryLbl:   { fontSize: fs(11), color: colors.textMuted, marginTop: ms(1), fontWeight: weight.label },
 
-  listRow: {
-    flexDirection: 'row', alignItems: 'center', gap: 10,
-    backgroundColor: colors.card, paddingHorizontal: spacing.h, paddingVertical: spacing.v,
+  listRow:      {
+    flexDirection: 'row', alignItems: 'center', gap: ms(10),
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.h, paddingVertical: spacing.v,
     borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
   },
-  dot: { width: 10, height: 10, borderRadius: 5, flexShrink: 0 },
+  dot:          { width: ms(10), height: ms(10), borderRadius: ms(5), flexShrink: 0 },
 
-  histHeader:     { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: colors.bg, paddingHorizontal: spacing.h, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.border },
-  histHeaderText: { fontSize: 12, fontWeight: weight.heading, color: colors.textSoft, textTransform: 'uppercase', letterSpacing: 0.4 },
-  histHeaderPill: { borderRadius: radius.pill, backgroundColor: colors.primarySoft, paddingHorizontal: 10, paddingVertical: 2 },
-  histHeaderPillTxt: { fontSize: 11, fontWeight: weight.heading, color: colors.primary },
+  histHeader:        {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    backgroundColor: colors.bg,
+    paddingHorizontal: spacing.h, paddingVertical: ms(8),
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  histHeaderText:    { fontSize: fs(12), fontWeight: weight.heading, color: colors.textSoft, textTransform: 'uppercase', letterSpacing: 0.4, flex: 1 },
+  histHeaderPill:    { borderRadius: radius.pill, backgroundColor: colors.primarySoft, paddingHorizontal: ms(10), paddingVertical: ms(2), marginLeft: ms(8) },
+  histHeaderPillTxt: { fontSize: fs(11), fontWeight: weight.heading, color: colors.primary },
 
-  nameRow:    { flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
-  memberName: { fontWeight: weight.heading, fontSize: 13, color: colors.text },
-  memberCode: { fontSize: 11, color: colors.textFaint, marginTop: 1 },
-  timesRow:   { marginTop: 2 },
-  times:      { fontSize: 11, color: colors.textFaint, marginTop: 2 },
+  nameRow:    { flexDirection: 'row', alignItems: 'center', gap: ms(5), flexWrap: 'wrap' },
+  memberName: { fontWeight: weight.heading, fontSize: fs(13), color: colors.text, flexShrink: 1 },
+  memberCode: { fontSize: fs(11), color: colors.textFaint, marginTop: ms(1) },
+  times:      { fontSize: fs(11), color: colors.textFaint, marginTop: ms(2) },
 
-  miniTag:    { borderRadius: 3, paddingHorizontal: 5, paddingVertical: 1 },
-  miniTagTxt: { color: '#ffffff', fontSize: 9, fontWeight: weight.heading },
-  lateTag:    { backgroundColor: colors.warningSoft, borderRadius: 3, paddingHorizontal: 5, paddingVertical: 1 },
-  lateTxt:    { color: '#b45309', fontSize: 9, fontWeight: weight.heading },
+  miniTag:    { borderRadius: ms(3), paddingHorizontal: ms(5), paddingVertical: ms(1) },
+  miniTagTxt: { color: '#ffffff', fontSize: fs(9), fontWeight: weight.heading },
+  lateTag:    { backgroundColor: colors.warningSoft, borderRadius: ms(3), paddingHorizontal: ms(5), paddingVertical: ms(1) },
+  lateTxt:    { color: '#b45309', fontSize: fs(9), fontWeight: weight.heading },
 
-  statusChip:    { borderRadius: radius.button - 2, paddingHorizontal: 8, paddingVertical: 3 },
-  statusChipTxt: { fontSize: 11, fontWeight: weight.heading },
+  statusChip:    { borderRadius: radius.button - 2, paddingHorizontal: ms(8), paddingVertical: ms(3), flexShrink: 0 },
+  statusChipTxt: { fontSize: fs(11), fontWeight: weight.heading },
 
-  errorBox:  { flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.h + 8 },
-  errorTxt:  { color: colors.textMuted, textAlign: 'center', fontSize: 14, marginBottom: 16 },
-  retryBtn:  { backgroundColor: colors.primary, borderRadius: radius.button, paddingHorizontal: 24, paddingVertical: 10, ...shadow.pill },
-  retryTxt:  { color: '#ffffff', fontWeight: weight.heading },
-  empty:     { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 14, paddingHorizontal: spacing.h },
+  errorBox:  { flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.h + ms(8) },
+  errorTxt:  { color: colors.textMuted, textAlign: 'center', fontSize: fs(14), marginBottom: ms(16) },
+  retryBtn:  { backgroundColor: colors.primary, borderRadius: radius.button, paddingHorizontal: ms(24), paddingVertical: ms(10), ...shadow.pill },
+  retryTxt:  { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(14) },
+  empty:     { color: colors.textFaint, textAlign: 'center', marginTop: ms(48), fontSize: fs(14), paddingHorizontal: spacing.h },
 });
