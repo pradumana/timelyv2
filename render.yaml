@@ -66,6 +66,10 @@ services:
     buildCommand: cd web && npm ci && npm run build
     staticPublishPath: web/dist
     autoDeploy: true
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
     envVars:
       # Baked into the JS bundle at build time by Vite
       - key: VITE_API_URL

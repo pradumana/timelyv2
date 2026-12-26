@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import { Stack } from 'expo-router';
+import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
@@ -29,12 +29,10 @@ function SplashScreen() {
 }
 
 function AppShell() {
-  const { ready } = useSession();
-  const insets = useSafeAreaInsets();
-
-  useEffect(() => {
-    if (ready) void ensureSchedulerRegistered();
-  }, [ready]);
+  const { ready, authenticated } = useSession();
+  const insets   = useSafeAreaInsets();
+  const router   = useRouter();
+  const segments = useSegments();
 
   // Load active server profile URL before any network call is made.
   useEffect(() => {
@@ -43,6 +41,28 @@ function AppShell() {
       updateClientBaseUrl(url);
     });
   }, []);
+
+  useEffect(() => {
+    if (ready) void ensureSchedulerRegistered();
+  }, [ready]);
+
+  useEffect(() => {
+    if (!ready) return;
+
+    // segments[0] is the current top-level segment: '(tabs)', 'login',
+    // 'session', 'index', or undefined.
+    const inAuthGroup = segments[0] === '(tabs)' || segments[0] === 'session';
+    const onLogin     = segments[0] === 'login';
+
+    if (authenticated && !inAuthGroup) {
+      // Logged in but not in the app — go to tabs.
+      router.replace('/(tabs)');
+    } else if (!authenticated && !onLogin) {
+      // Not logged in and not already on the login screen — go to login.
+      router.replace('/login');
+    }
+    // Otherwise we're already on the right screen — do nothing.
+  }, [ready, authenticated, segments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!ready) return <SplashScreen />;
 
