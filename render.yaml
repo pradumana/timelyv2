@@ -62,7 +62,7 @@ services:
         sync: false              # secret for POST /v1/admin/reseed — remove after first use
       # ── CORS (web dashboard) ───────────────────────────────────────────────
       - key: Cors__Origins
-        value: "http://localhost:5173,http://127.0.0.1:5173"  # override in Render dashboard with your Vercel URL after deploy
+        value: "http://localhost:5173,http://127.0.0.1:5173,https://timely-dashboard-rday.onrender.com"
       # ── push (optional; leave empty to run NoOpPushService) ─────────────────
       - key: Push__Fcm__CredentialJson
         sync: false
