@@ -3,7 +3,6 @@ import { StyleSheet, Text, View } from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { session } from '../src/auth/session';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
 import { SyncProvider } from '../src/sync/SyncContext';
 import SyncBar from '../src/components/SyncBar';
@@ -37,8 +36,7 @@ function AppShell() {
     if (ready) void ensureSchedulerRegistered();
   }, [ready]);
 
-  // Load active server profile URL and apply it to both the HTTP client
-  // and the token-refresh fetch before any network call is made.
+  // Load active server profile URL before any network call is made.
   useEffect(() => {
     void getActiveUrl().then((url) => {
       setCurrentApiUrl(url);
@@ -50,14 +48,11 @@ function AppShell() {
 
   return (
     <SyncProvider>
-      {/* paddingTop gives the status-bar / notch clear space */}
       <View style={[styles.root, { paddingTop: insets.top }]}>
         <StatusBar style="auto" />
         <SyncBar />
-        <Stack
-          screenOptions={{ headerShown: false }}
-          initialRouteName={session.snapshot.accessToken ? '(tabs)' : 'login'}
-        >
+        <Stack screenOptions={{ headerShown: false }}>
+          <Stack.Screen name="index" />
           <Stack.Screen name="login" />
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="session/[batchId]" options={{ presentation: 'card' }} />

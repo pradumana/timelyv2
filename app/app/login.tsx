@@ -18,7 +18,6 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
 import { api } from '../src/api/client';
 import { session } from '../src/auth/session';
 import { colors, fs, ms, radius, shadow, spacing, weight } from '../src/components/theme';
@@ -76,7 +75,6 @@ const Field = memo(function Field({
 });
 
 export default function LoginScreen() {
-  const router = useRouter();
   const [code,     setCode]     = useState('');
   const [password, setPassword] = useState('');
   const [busy,     setBusy]     = useState(false);
@@ -86,10 +84,18 @@ export default function LoginScreen() {
     setBusy(true);
     try {
       const auth = await api.login({ employeeCode: code.trim(), password });
+      // Apply session — the root EntryGate subscribes to session changes and
+      // will navigate to (tabs) automatically. Do NOT call router.replace here
+      // to avoid a double-navigation race that blanks the screen.
       await session.apply(auth);
-      router.replace('/(tabs)');
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Login failed';
+      const isAxiosError = (err: unknown): err is { response?: { data?: { message?: string; title?: string } }; message?: string } =>
+        typeof err === 'object' && err !== null && 'message' in err;
+      let message = 'Login failed. Check your employee code and password.';
+      if (isAxiosError(e)) {
+        const serverMsg = e.response?.data?.message ?? e.response?.data?.title;
+        message = serverMsg ?? e.message ?? message;
+      }
       Alert.alert('Login failed', message);
     } finally {
       setBusy(false);
