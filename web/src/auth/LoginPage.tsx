@@ -19,7 +19,16 @@ export default function LoginPage() {
       await login(code.trim(), password);
       // Read role from the token that was just stored
       const token = localStorage.getItem('timely.admin.access');
-      const role  = token ? JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')  + '==')).role : 'admin';
+      let role = 'admin';
+      if (token) {
+        try {
+          const payload = token.split('.')[1];
+          // Proper base64url → base64 conversion
+          const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+          const padded  = base64.padEnd(base64.length + (4 - base64.length % 4) % 4, '=');
+          role = JSON.parse(atob(padded)).role ?? 'admin';
+        } catch { /* keep default */ }
+      }
       nav(role === 'trainer' ? '/tracker' : '/', { replace: true });
     } catch (err: unknown) {
       let msg = 'Login failed';
