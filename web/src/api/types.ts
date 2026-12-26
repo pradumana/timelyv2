@@ -30,6 +30,9 @@ export interface AttendanceSummary {
 }
 export interface AttendanceReport { rows: AttendanceSummary[]; page: number; pageSize: number; total: number }
 
+// Raw shape returned by the backend
+export interface SyncStatsRaw { period: string; stats: { outcome: string; count: number }[] }
+// Derived shape used in the dashboard
 export interface SyncStats { total: number; synced: number; pending: number; failed: number; quarantined: number }
 
 // ── Batch Tracker ─────────────────────────────────────────────────────────────

@@ -96,7 +96,15 @@ export const api = {
       http.get('/v1/admin/tracker', { params: { batchId, from, to } }).then(r => r.data),
   },
   sync: {
-    stats:       () => http.get('/v1/admin/sync/stats').then(r => r.data),
+    stats: () => http.get<import('./types').SyncStatsRaw>('/v1/admin/sync/stats').then(r => {
+      const map: Record<string, number> = {};
+      for (const { outcome, count } of r.data.stats) map[outcome] = count;
+      const synced      = map['synced']   ?? 0;
+      const pending     = map['pending']  ?? 0;
+      const failed      = map['failed']   ?? 0;
+      const quarantined = map['rejected'] ?? 0;
+      return { total: synced + pending + failed + quarantined, synced, pending, failed, quarantined };
+    }),
     quarantined: () => http.get('/v1/admin/sync/quarantined').then(r => r.data),
   },
 };
