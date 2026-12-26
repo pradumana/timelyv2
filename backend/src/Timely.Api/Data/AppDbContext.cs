@@ -63,7 +63,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         {
             e.HasIndex(x => new { x.TenantId, x.Code }).IsUnique();
             e.HasIndex(x => x.UpdatedAt);
-            e.HasOne<Center>().WithMany().HasForeignKey(x => x.CenterId);
+            e.HasOne(x => x.Center).WithMany().HasForeignKey(x => x.CenterId);
         });
 
         b.Entity<Member>(e =>

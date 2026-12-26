@@ -66,6 +66,8 @@ public sealed class Member
     public string? LastName { get; set; }
     public Guid BatchId { get; set; }
     public string? Status { get; set; }
+    /// <summary>Attendance percentage synced from CMIS. Null until CMIS integration is live.</summary>
+    public double? AttendancePercentage { get; set; }
     public DateTime UpdatedAt { get; set; }
 }
 

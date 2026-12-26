@@ -58,9 +58,11 @@ CREATE TABLE IF NOT EXISTS members (
   last_name text,
   batch_id uuid NOT NULL REFERENCES batches(id),
   status text,
+  attendance_percentage double precision,
   updated_at timestamptz NOT NULL,
   CONSTRAINT uq_members_tenant_code UNIQUE (tenant_id, code));
 CREATE INDEX IF NOT EXISTS ix_members_updated ON members (updated_at);
+CREATE INDEX IF NOT EXISTS ix_members_updated_id ON members (tenant_id, updated_at, id);
 CREATE INDEX IF NOT EXISTS ix_members_batch ON members (tenant_id, batch_id);
 
 -- Trainer-to-batch assignment. A trainer only sees and marks attendance for

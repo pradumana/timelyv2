@@ -9,7 +9,7 @@ public sealed record CenterDto(Guid Id, string Code, string Name, double? Latitu
 public sealed record BatchDto(Guid Id, string Code, string Name, Guid CenterId, DateOnly StartsOn, DateOnly? EndsOn,
     DateTime UpdatedAt);
 public sealed record MemberDto(Guid Id, string Code, string FirstName, string? LastName, Guid BatchId,
-    string? Status, DateTime UpdatedAt);
+    string? Status, double? AttendancePercentage, DateTime UpdatedAt);
 
 public sealed record ReferenceResponse(
     IReadOnlyList<CenterDto> Centers,
@@ -110,7 +110,7 @@ public static class ReferenceEndpoints
                 .OrderBy(m => m.UpdatedAt).ThenBy(m => m.Id)
                 .Take(limit + 1)
                 .Select(m => new MemberDto(m.Id, m.Code, m.FirstName, m.LastName,
-                    m.BatchId, m.Status, m.UpdatedAt))
+                    m.BatchId, m.Status, m.AttendancePercentage, m.UpdatedAt))
                 .ToListAsync(ct);
 
             var hasMore = members.Count > limit;
