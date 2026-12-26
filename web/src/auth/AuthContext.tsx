@@ -23,7 +23,8 @@ function decodeUser(token: string): AuthUser | null {
   try {
     const part = token.split('.')[1];
     if (!part) return null;
-    const json = atob(part.replace(/-/g, '+').replace(/_/g, '/') + '==');
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(b64.padEnd(b64.length + (4 - b64.length % 4) % 4, '='));
     const c = JSON.parse(json) as Record<string, unknown>;
     return {
       id:               String(c.sub ?? c.userId ?? ''),
