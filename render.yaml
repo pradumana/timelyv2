@@ -1,35 +1,31 @@
-# Render Blueprint — Timely v2 API
+# Render Blueprint — Timely v2
 # Docs: https://render.com/docs/blueprint-spec
 #
-# One Docker web service. The image is built by infra/api.Dockerfile with the
-# repository root as build context. Secrets below are marked `sync: false`;
-# Render prompts for them when the blueprint is applied, and `generateValue`
-# creates a strong one-time value automatically.
+# Two services:
+#   1. timely-api      — Docker web service (ASP.NET Core + background workers)
+#   2. timely-dashboard — Static site (React + Vite admin dashboard)
 #
-# Before applying: have the Supabase DB password (reset it in the Supabase
-# dashboard if lost) and a fresh pair of Storage S3 access keys ready.
+# Before applying: have the Supabase DB password and S3 keys ready.
 services:
+  # ── 1. API ────────────────────────────────────────────────────────────────
   - type: web
     name: timely-api
     runtime: docker
     dockerfilePath: ./infra/api.Dockerfile
     dockerContext: .
     plan: starter
-    region: frankfurt            # closest Render region to Supabase eu-west-2
+    region: frankfurt
     healthCheckPath: /health
     autoDeploy: true
     envVars:
-      # ── runtime ────────────────────────────────────────────────────────────
       - key: ASPNETCORE_ENVIRONMENT
         value: Production
-      # ── database (Supabase Postgres, session pooler) ───────────────────────
       - key: Database__Provider
         value: npgsql
       - key: ConnectionStrings__Default
-        sync: false              # Host=aws-1-eu-west-2.pooler.supabase.com;Port=5432;Database=postgres;Username=postgres.xkubwdzgklbkhmilovop;Password=<DB_PASSWORD>;SSL Mode=Require
-      # ── auth ───────────────────────────────────────────────────────────────
+        sync: false
       - key: Auth__SigningKey
-        generateValue: true      # random secret, ≥32 chars, stable for the service lifetime
+        generateValue: true
       - key: Auth__Issuer
         value: timely-api
       - key: Auth__Audience
@@ -38,7 +34,6 @@ services:
         value: "15"
       - key: Auth__RefreshTokenDays
         value: "14"
-      # ── photo storage (Supabase Storage S3 endpoint) ───────────────────────
       - key: Photos__Provider
         value: s3
       - key: Photos__S3__Bucket
@@ -50,19 +45,28 @@ services:
       - key: Photos__S3__Region
         value: eu-west-2
       - key: Photos__S3__AccessKey
-        sync: false              # Storage → S3 Connection → access key
+        sync: false
       - key: Photos__S3__SecretKey
         sync: false
-      # ── first-boot seed (disabled — data already seeded, re-enable only to reset) ──
       - key: Seed__Enabled
         value: "false"
       - key: Seed__TrainerPassword
-        sync: false              # password for the seeded TRAINER01 login
+        sync: false
       - key: Seed__ReseedKey
-        sync: false              # secret for POST /v1/admin/reseed — remove after first use
-      # ── CORS (web dashboard) ───────────────────────────────────────────────
+        sync: false
       - key: Cors__Origins
         value: "http://localhost:5173,http://127.0.0.1:5173,https://timely-dashboard-rday.onrender.com"
-      # ── push (optional; leave empty to run NoOpPushService) ─────────────────
       - key: Push__Fcm__CredentialJson
         sync: false
+
+  # ── 2. Admin dashboard ────────────────────────────────────────────────────
+  - type: web
+    name: timely-dashboard
+    runtime: static
+    buildCommand: cd web && npm ci && npm run build
+    staticPublishPath: web/dist
+    autoDeploy: true
+    envVars:
+      # Baked into the JS bundle at build time by Vite
+      - key: VITE_API_URL
+        value: https://timelyv2.onrender.com
