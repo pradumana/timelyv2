@@ -53,9 +53,9 @@ services:
         sync: false              # Storage → S3 Connection → access key
       - key: Photos__S3__SecretKey
         sync: false
-      # ── first-boot seed (set to "false" after TRAINER01 logs in) ───────────
+      # ── first-boot seed (disabled — data already seeded, re-enable only to reset) ──
       - key: Seed__Enabled
-        value: "true"
+        value: "false"
       - key: Seed__TrainerPassword
         sync: false              # password for the seeded TRAINER01 login
       - key: Seed__ReseedKey
