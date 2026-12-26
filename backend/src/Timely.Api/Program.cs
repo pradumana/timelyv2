@@ -41,18 +41,25 @@ builder.Services.AddSingleton<TokenService>();
 builder.Services.AddScoped<AttendanceIngestor>();
 
 // ── CORS for the web dashboard ───────────────────────────────────────────────
-// Origins come from config ("Cors:Origins" / CORS__ORIGINS env) as a comma-
-// separated list. Defaults cover the Vite dev server; production sets the
-// deployed dashboard origin(s). Without this the website cannot call the API
-// cross-origin at all.
 var corsOrigins = (builder.Configuration["Cors:Origins"]
     ?? "http://localhost:5173,http://127.0.0.1:5173")
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
-    .WithOrigins(corsOrigins)
-    .SetIsOriginAllowedToAllowWildcardSubdomains()
-    .AllowAnyHeader()
-    .AllowAnyMethod()));
+
+var allowAll = corsOrigins.Contains("*");
+builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
+{
+    if (allowAll)
+    {
+        p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
+    }
+    else
+    {
+        p.WithOrigins(corsOrigins)
+         .SetIsOriginAllowedToAllowWildcardSubdomains()
+         .AllowAnyHeader()
+         .AllowAnyMethod();
+    }
+}));
 
 // ── Photo storage ────────────────────────────────────────────────────────────
 var photoProvider = builder.Configuration["Photos:Provider"] ?? "local";

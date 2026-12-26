@@ -49,7 +49,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const data = await api.auth.login({ employeeCode, password });
     localStorage.setItem('timely.admin.access',  data.accessToken);
     localStorage.setItem('timely.admin.refresh', data.refreshToken);
-    setUser(decodeUser(data.accessToken));
+    const decoded = decodeUser(data.accessToken);
+    if (!decoded) throw new Error('Server returned an invalid token. Contact support.');
+    setUser(decoded);
   }
 
   async function logout() {

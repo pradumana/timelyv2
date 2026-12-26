@@ -55,7 +55,7 @@ services:
       - key: Seed__ReseedKey
         sync: false
       - key: Cors__Origins
-        value: "http://localhost:5173,http://127.0.0.1:5173,https://timely-dashboard-rday.onrender.com"
+        value: "http://localhost:5173,http://127.0.0.1:5173,https://timely-dashboard-rday.onrender.com,https://timely-dashboard.onrender.com"
       - key: Push__Fcm__CredentialJson
         sync: false
 
