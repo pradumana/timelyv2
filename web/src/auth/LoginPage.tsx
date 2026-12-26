@@ -4,7 +4,7 @@ import { useAuth } from './AuthContext';
 import styles from './LoginPage.module.css';
 
 export default function LoginPage() {
-  const { login, user } = useAuth();
+  const { login } = useAuth();
   const nav = useNavigate();
   const [code,     setCode]     = useState('');
   const [password, setPassword] = useState('');
