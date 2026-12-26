@@ -28,7 +28,7 @@ import {
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
-  todayPunchStates, getSessionStart, voidPunchIn,
+  todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, voidPunchIn,
   type MemberPunchState,
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
@@ -246,6 +246,7 @@ const MemberRow = memo(function MemberRow({
       style={[
         styles.row,
         item.rowDimmed && styles.rowInactive,
+        item.checked && !item.left && styles.rowPresent,
         selected && styles.rowSelected,
       ]}
       onPress={handlePress}
@@ -267,7 +268,8 @@ const MemberRow = memo(function MemberRow({
             style={[
               styles.name,
               item.member.status === 'dropout' && styles.nameDropout,
-              item.left && styles.nameLeft,
+              item.left    && styles.nameLeft,
+              item.checked && !item.left && styles.namePresent,
             ]}
             numberOfLines={1}
           >
@@ -411,20 +413,27 @@ export default function SessionScreen() {
     if (!batchId) return;
     const today = istDayKey(utcNowIso());
     const ids = mems.filter((m) => m.batchId === batchId).map((m) => m.id);
-    if (!ids.length) { setPunchStates(new Map()); setSessionStart(null); setSessionEnd(null); sessionEndRef.current = null; return; }
-    const [states, start] = await Promise.all([
+    if (!ids.length) {
+      setPunchStates(new Map());
+      setSessionStart(null);
+      setSessionEnd(null);
+      sessionEndRef.current = null;
+      return;
+    }
+    const [states, start, persistedEnd] = await Promise.all([
       todayPunchStates(ids, today),
       getSessionStart(batchId, today),
+      getSessionEnd(batchId, today),
     ]);
     setPunchStates(states);
     setSessionStart(start);
-    // Keep whichever session-end is later: the one we stored when End Session was
-    // tapped (sessionEndRef) or one derived from punch-out times. Never clear a
-    // manually set end by overwriting with null.
+    // Best end: persisted DB value wins over derived (punch_out times)
+    // because the DB value is explicitly set by the trainer tapping End Session.
     const derived = deriveSessionEnd(states);
-    const best = derived && sessionEndRef.current
+    const best = persistedEnd ?? (derived && sessionEndRef.current
       ? (derived > sessionEndRef.current ? derived : sessionEndRef.current)
-      : derived ?? sessionEndRef.current;
+      : derived ?? sessionEndRef.current);
+    if (best && !sessionEndRef.current) sessionEndRef.current = best;
     setSessionEnd(best);
   }, [batchId]);
 
@@ -479,16 +488,16 @@ export default function SessionScreen() {
 
   const { checkedCount, leftCount } = useMemo(() => {
     let checked = 0, left = 0;
-    for (const m of members) {
+    for (const m of activeMembers) {
       const s = punchStates.get(m.id);
       if (s?.punchedIn && !s.anyPunchOut) checked++;
       if (s?.punchedOut) left++;
     }
     return { checkedCount: checked, leftCount: left };
-  }, [members, punchStates]);
+  }, [activeMembers, punchStates]);
 
   const presentTotal = checkedCount + leftCount;
-  const absentCount  = members.length - presentTotal;
+  const absentCount  = activeMembers.length - presentTotal;
 
   const sessionOpen  = sessionStart !== null;
   const graceOpen    = graceSecsLeft !== null && !sessionEnd; // never show grace if session ended
@@ -554,6 +563,8 @@ export default function SessionScreen() {
           const endTime = utcNowIso();
           sessionEndRef.current = endTime;
           setSessionEnd(endTime);
+          // Persist end so reload/refresh never clears it for this IST day
+          await recordSessionEnd(batch.id, today, endTime);
           await refreshStates(members);
           refreshPending();
           flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
@@ -896,7 +907,7 @@ export default function SessionScreen() {
         <SearchBar
           value={query}
           onChange={(t) => { setQuery(t); if (t) setFilterAbsent(false); if (t) clearSelection(); }}
-          placeholder={filterAbsent ? `${absentCount} absent students…` : `Search ${members.length} students…`}
+          placeholder={filterAbsent ? `${absentCount} absent students…` : `Search ${activeMembers.length} students…`}
         />
       </View>
       {/* Absent-filter chip */}
@@ -913,10 +924,10 @@ export default function SessionScreen() {
       {/* Stats bar */}
       <View style={styles.statsBar}>
         {[
-          { label: 'Enrolled', value: members.length, color: colors.text    },
-          { label: 'Present',  value: presentTotal,   color: colors.success },
-          { label: 'Absent',   value: absentCount,    color: colors.danger  },
-          { label: 'Left',     value: leftCount,      color: colors.neutral },
+          { label: 'Enrolled', value: activeMembers.length, color: colors.text    },
+          { label: 'Present',  value: presentTotal,         color: colors.success },
+          { label: 'Absent',   value: absentCount,          color: colors.danger  },
+          { label: 'Left',     value: leftCount,            color: colors.neutral },
         ].map(({ label, value, color }, i, arr) => (
           <View key={label} style={[styles.statCell, i < arr.length - 1 && styles.statCellBorder]}>
             <Text style={[styles.statNum, { color }]}>{value}</Text>
@@ -951,17 +962,15 @@ export default function SessionScreen() {
             </View>
           </AnimatedPressable>
         ) : (
-          <AnimatedPressable
-            style={[styles.primaryBtn, { backgroundColor: colors.neutral }]}
-            onPress={() => void startSession()}
-            disabled={busy}
-            scaleTo={0.97}
-          >
+          /* Session ended for today — show locked state, no re-open */
+          <View style={[styles.primaryBtn, styles.primaryBtnLocked]}>
             <View style={styles.btnInner}>
-              <Ionicons name="refresh" size={ms(16)} color="#ffffff" />
-              <Text style={styles.primaryBtnTxt} numberOfLines={1}>Re-open Session</Text>
+              <Ionicons name="lock-closed" size={ms(16)} color={colors.textMuted} />
+              <Text style={[styles.primaryBtnTxt, { color: colors.textMuted }]} numberOfLines={1}>
+                Session complete for today
+              </Text>
             </View>
-          </AnimatedPressable>
+          </View>
         )}
 
         <AnimatedPressable
@@ -975,12 +984,12 @@ export default function SessionScreen() {
         >
           <View style={styles.btnInner}>
             <Ionicons
-              name="stop"
+              name={sessionEnded ? 'checkmark-circle' : 'stop'}
               size={ms(15)}
-              color={sessionEnded ? colors.neutral : colors.danger}
+              color={sessionEnded ? colors.success : colors.danger}
             />
             <Text
-              style={[styles.endBtnTxt, sessionEnded && { color: colors.neutral }]}
+              style={[styles.endBtnTxt, sessionEnded && { color: colors.success }]}
               numberOfLines={1}
             >
               {sessionEnded ? 'Ended' : 'End Session'}
@@ -1107,7 +1116,8 @@ const styles = StyleSheet.create({
     // Minimum touch target height
     minHeight: ms(48),
   },
-  primaryBtnDone: { backgroundColor: colors.success },
+  primaryBtnDone:   { backgroundColor: colors.success },
+  primaryBtnLocked: { backgroundColor: colors.neutralSoft, borderWidth: 1, borderColor: colors.border },
   primaryBtnTxt:  { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(13), flexShrink: 1 },
   btnInner:       { flexDirection: 'row', alignItems: 'center', gap: ms(6), paddingHorizontal: ms(4) },
   endBtn:         {
@@ -1139,9 +1149,11 @@ const styles = StyleSheet.create({
   },
   rowInactive:  { opacity: 0.55 },
   rowSelected:  { backgroundColor: colors.primarySoft },
+  rowPresent:   { backgroundColor: '#f0fdf4' }, // very light green tint
 
   nameRow:     { flexDirection: 'row', alignItems: 'center', gap: ms(5), flexWrap: 'wrap' },
   name:        { fontWeight: weight.heading, fontSize: fs(14), color: colors.text, flexShrink: 1 },
+  namePresent: { color: colors.success },
   nameDropout: { color: colors.danger },
   nameLeft:    { color: colors.neutral },
   metaRow:     { flexDirection: 'row', alignItems: 'center', gap: ms(10), marginTop: ms(2) },

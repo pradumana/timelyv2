@@ -14,7 +14,7 @@ import {
 } from 'react';
 import { AppState } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
-import { pendingCount } from '../db/outbox';
+import { pendingCount, resetBackoff } from '../db/outbox';
 import { drainOutbox, type DrainReport } from './engine';
 
 export type SyncState = 'idle' | 'syncing' | 'ok' | 'failed' | 'auth_error';
@@ -102,6 +102,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     drainingRef.current = true;
     setSyncState('syncing');
     try {
+      // On manual tap, reset backoff on all failed rows so they are due immediately.
+      // This makes "tap to sync" actually work even when rows are in exponential backoff.
+      await resetBackoff();
       const report = await drainOutbox();
       await refreshPending();
       const { text, state } = messageFor(report, pendingRef.current);

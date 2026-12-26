@@ -210,8 +210,9 @@ export default function DashboardScreen() {
 
     const result: BatchCard[] = [];
     for (const batch of visible) {
-      const allMembers = cached.members.filter((m) => m.batchId === batch.id);
-      const memberIds  = allMembers.map((m) => m.id);
+      const allMembers    = cached.members.filter((m) => m.batchId === batch.id);
+      const activeMembers = allMembers.filter((m) => !m.status || m.status === 'active');
+      const memberIds     = activeMembers.map((m) => m.id);
       const [states, sessionStart] = await Promise.all([
         memberIds.length ? todayPunchStates(memberIds, today) : Promise.resolve(new Map()),
         getSessionStart(batch.id, today),
@@ -221,12 +222,21 @@ export default function DashboardScreen() {
         if (s.punchedIn && !s.anyPunchOut) presentCount++;
         if (s.punchedOut) leftCount++;
       }
-      const graceMs       = GRACE_MINUTES * 60_000;
-      const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
-      const graceOpen     = elapsed !== null && elapsed < graceMs;
-      const graceSecsLeft = graceOpen ? Math.ceil((graceMs - elapsed!) / 1_000) : null;
+      const graceMs            = GRACE_MINUTES * 60_000;
+      const elapsed            = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
+      const graceOpen          = elapsed !== null && elapsed < graceMs;
+      const graceSecsLeft      = graceOpen ? Math.ceil((graceMs - elapsed!) / 1_000) : null;
       const sessionElapsedSecs = elapsed !== null ? Math.floor(elapsed / 1_000) : null;
-      result.push({ batch, totalEnrolled: allMembers.length, presentCount, leftCount, sessionStart, sessionElapsedSecs, graceOpen, graceSecsLeft });
+      result.push({
+        batch,
+        totalEnrolled: activeMembers.length,
+        presentCount,
+        leftCount,
+        sessionStart,
+        sessionElapsedSecs,
+        graceOpen,
+        graceSecsLeft,
+      });
     }
     setCards(result);
   }, [assignedBatchIds]);

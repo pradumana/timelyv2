@@ -229,6 +229,19 @@ export async function pendingCount(): Promise<number> {
   return rows[0]?.n ?? 0;
 }
 
+/**
+ * Reset next_retry_at to 0 for all failed rows so they are immediately due.
+ * Called on manual "tap to sync" so backoff doesn't block user-initiated drains.
+ */
+export async function resetBackoff(): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE attendance_outbox SET next_retry_at = 0, updated_at = ?
+      WHERE state = 'failed'`,
+    [utcNowIso()],
+  );
+}
+
 export async function purgeSynced(): Promise<void> {
   const db = await openDb();
   const cutoff = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
@@ -355,4 +368,31 @@ export async function getSessionStart(batchId: string, istDay: string): Promise<
     [batchId, istDay],
   );
   return rows[0]?.started_at_iso ?? null;
+}
+
+/**
+ * Records the moment the trainer tapped "End Session" for a batch on a day.
+ * Once set, the session is locked — no re-open until a new IST day.
+ * Idempotent: only records the first end of the day.
+ */
+export async function recordSessionEnd(batchId: string, istDay: string, endedAt: string): Promise<void> {
+  const db = await openDb();
+  // The column may not exist on older installs — the migration in db.ts adds it.
+  await db.runAsync(
+    `UPDATE session_starts SET ended_at_iso = ? WHERE batch_id = ? AND local_day = ? AND ended_at_iso IS NULL`,
+    [endedAt, batchId, istDay],
+  );
+}
+
+/**
+ * Returns the session end ISO timestamp for a batch on a given IST day,
+ * or null if the session has not been ended yet.
+ */
+export async function getSessionEnd(batchId: string, istDay: string): Promise<string | null> {
+  const db = await openDb();
+  const rows = await db.getAllAsync<{ ended_at_iso: string | null }>(
+    `SELECT ended_at_iso FROM session_starts WHERE batch_id = ? AND local_day = ?`,
+    [batchId, istDay],
+  );
+  return rows[0]?.ended_at_iso ?? null;
 }

@@ -67,6 +67,8 @@ const MIGRATIONS: string[] = [
   // column already exists on a fresh install — SQLite will error, so we wrap
   // this in a try/catch in the migration runner rather than here.
   `ALTER TABLE members ADD COLUMN attendance_percentage REAL`,
+  // Add ended_at_iso to session_starts so "End Session" is persisted for the day.
+  `ALTER TABLE session_starts ADD COLUMN ended_at_iso TEXT`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
