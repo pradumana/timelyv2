@@ -1,17 +1,7 @@
-/**
- * Dashboard — today's sessions.
- *
- * Responsive: all fixed px values replaced with fs()/ms() so the layout
- * works from 320px phones to tablets.
- */
-
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Animated, StyleSheet, Text, View,
-} from 'react-native';
-import { FlashList } from '@shopify/flash-list';
-import Ionicons from '@expo/vector-icons/Ionicons';
-import { useRouter } from 'expo-router';
+import { Animated, FlatList, RefreshControl, StyleSheet, Text, View } from 'react-native';
+import { useFocusEffect, useRouter } from 'expo-router';
+import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto } from '../../src/api/types';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import { todayPunchStates, getSessionStart } from '../../src/db/outbox';
@@ -19,202 +9,163 @@ import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso, formatIst } from '../../src/lib/time';
 import { GRACE_MINUTES } from '../../src/features/attendance/punch';
-import { colors, fs, ms, radius, shadow, spacing, weight } from '../../src/components/theme';
+import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
 import SkeletonLoader from '../../src/components/SkeletonLoader';
-import Toast from '../../src/components/Toast';
 
+// ─── Types ────────────────────────────────────────────────────────────────────
 interface BatchCard {
   batch: BatchDto;
-  totalEnrolled: number;
+  totalActive: number;
   presentCount: number;
   leftCount: number;
   sessionStart: string | null;
-  sessionElapsedSecs: number | null;
   graceOpen: boolean;
   graceSecsLeft: number | null;
+  elapsedSecs: number | null;
 }
 
-function fmtElapsedDash(secs: number): string {
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function fmtElapsed(secs: number): string {
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
-  if (h > 0) return `${h}h ${m}m running`;
-  if (m > 0) return `${m}m running`;
-  return `${secs}s running`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m`;
+  return `${secs}s`;
 }
 
-// ── Animated pieces ───────────────────────────────────────────────────────────
-
+// ─── Animated progress bar ────────────────────────────────────────────────────
 function ProgressBar({ pct, color }: { pct: number; color: string }) {
-  const progress = useRef(new Animated.Value(0)).current;
-
+  const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    Animated.timing(progress, {
-      toValue: Math.max(pct, 2) / 100,
-      duration: 450,
-      useNativeDriver: true,
-    }).start();
-  }, [pct, progress]);
-
+    Animated.timing(anim, { toValue: Math.max(pct / 100, 0.02), duration: 450, useNativeDriver: true }).start();
+  }, [pct, anim]);
   return (
-    <View style={styles.progressTrack}>
-      <Animated.View
-        style={[
-          styles.progressFill,
-          { backgroundColor: color },
-          { transform: [{ scaleX: progress }] },
-        ]}
-      />
+    <View style={s.progressTrack}>
+      <Animated.View style={[s.progressFill, { backgroundColor: color, transform: [{ scaleX: anim }] }]} />
     </View>
   );
 }
 
+// ─── Grace pill with pulse ────────────────────────────────────────────────────
 function GracePill({ label }: { label: string }) {
   const scale = useRef(new Animated.Value(1)).current;
-
   useEffect(() => {
-    Animated.loop(
-      Animated.sequence([
-        Animated.timing(scale, { toValue: 1.07, duration: 550, useNativeDriver: true }),
-        Animated.timing(scale, { toValue: 1,    duration: 550, useNativeDriver: true }),
-      ])
-    ).start();
+    Animated.loop(Animated.sequence([
+      Animated.timing(scale, { toValue: 1.06, duration: 600, useNativeDriver: true }),
+      Animated.timing(scale, { toValue: 1,    duration: 600, useNativeDriver: true }),
+    ])).start();
   }, [scale]);
-
   return (
-    <Animated.View style={[styles.gracePill, { transform: [{ scale }] }]}>
-      <View style={styles.graceDot} />
-      <Text style={styles.gracePillTxt} numberOfLines={1}>{label}</Text>
+    <Animated.View style={[s.gracePill, { transform: [{ scale }] }]}>
+      <View style={s.graceDot} />
+      <Text style={s.graceTxt} numberOfLines={1}>{label}</Text>
     </Animated.View>
   );
 }
 
-// ── Row ───────────────────────────────────────────────────────────────────────
-
+// ─── Batch card row (memoized) ────────────────────────────────────────────────
 const BatchCardRow = memo(function BatchCardRow({
   card, onPress,
-}: {
-  card: BatchCard;
-  onPress: (batchId: string) => void;
-}) {
-  const pct    = card.totalEnrolled > 0 ? Math.round((card.presentCount / card.totalEnrolled) * 100) : 0;
+}: { card: BatchCard; onPress: (id: string) => void }) {
+  const pct    = card.totalActive > 0 ? Math.round((card.presentCount / card.totalActive) * 100) : 0;
   const pctClr = pct >= 75 ? colors.success : pct >= 50 ? colors.warning : colors.danger;
 
-  const graceLabel =
-    card.graceSecsLeft !== null
-      ? `Grace ${Math.floor(card.graceSecsLeft / 60)}m ${card.graceSecsLeft % 60}s`
-      : card.sessionStart
-        ? 'Grace closed'
-        : null;
+  const graceLabel = card.graceSecsLeft !== null
+    ? `Grace ${Math.floor(card.graceSecsLeft / 60)}m ${card.graceSecsLeft % 60}s`
+    : card.sessionStart ? 'Grace closed' : null;
 
   return (
-    <AnimatedPressable
-      style={styles.card}
-      onPress={() => onPress(card.batch.id)}
-      activeOpacity={0.9}
-    >
-      {/* Solid-color header band */}
-      <View style={styles.cardAccentRow}>
-        <View style={[styles.cardAccent, { backgroundColor: colors.primary }]} />
-        <View style={[styles.cardAccent, { backgroundColor: pctClr }]} />
-        <View style={[styles.cardAccent, { backgroundColor: colors.primarySoft }]} />
+    <AnimatedPressable style={s.card} onPress={() => onPress(card.batch.id)} scaleTo={0.98}>
+      {/* Colour band */}
+      <View style={s.band}>
+        <View style={[s.bandSlice, { backgroundColor: colors.primary }]} />
+        <View style={[s.bandSlice, { backgroundColor: pctClr }]} />
+        <View style={[s.bandSlice, { backgroundColor: colors.primarySoft }]} />
       </View>
 
-      <View style={styles.cardHeader}>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={styles.cardTitle} numberOfLines={2}>{card.batch.name}</Text>
-          <Text style={styles.cardCode}>{card.batch.code}</Text>
+      {/* Header */}
+      <View style={s.cardHead}>
+        <View style={{ flex: 1 }}>
+          <Text style={s.cardTitle} numberOfLines={2}>{card.batch.name}</Text>
+          <Text style={s.cardCode}>{card.batch.code}</Text>
         </View>
         {card.graceSecsLeft !== null
-          ? <GracePill label={graceLabel ?? ''} />
+          ? <GracePill label={graceLabel!} />
           : graceLabel
-            ? (
-              <View style={styles.graceClosedPill}>
-                <Text style={styles.graceClosedTxt} numberOfLines={1}>{graceLabel}</Text>
-              </View>
-            )
+            ? <View style={s.graceClosedPill}><Text style={s.graceClosedTxt}>{graceLabel}</Text></View>
             : null}
       </View>
 
+      {/* Progress */}
       <ProgressBar pct={pct} color={pctClr} />
 
-      <View style={styles.statsRow}>
-        {[
-          { label: 'Enrolled', value: card.totalEnrolled,                    color: colors.textSoft },
-          { label: 'Present',  value: card.presentCount,                     color: colors.primary },
-          { label: 'Absent',   value: card.totalEnrolled - card.presentCount, color: colors.danger },
-          { label: 'Left',     value: card.leftCount,                         color: colors.neutral },
-        ].map(({ label, value, color }) => (
-          <View key={label} style={styles.chip}>
-            <Text style={[styles.chipVal, { color }]}>{value}</Text>
-            <Text style={styles.chipLbl}>{label}</Text>
+      {/* Stats */}
+      <View style={s.statsRow}>
+        {([
+          { lbl: 'Enrolled', val: card.totalActive,                     clr: colors.textSoft },
+          { lbl: 'Present',  val: card.presentCount,                    clr: colors.primary  },
+          { lbl: 'Absent',   val: card.totalActive - card.presentCount, clr: colors.danger   },
+          { lbl: 'Left',     val: card.leftCount,                       clr: colors.neutral  },
+        ] as const).map(({ lbl, val, clr }) => (
+          <View key={lbl} style={s.chip}>
+            <Text style={[s.chipVal, { color: clr }]}>{val}</Text>
+            <Text style={s.chipLbl}>{lbl}</Text>
           </View>
         ))}
       </View>
 
-      <View style={styles.cardFooter}>
-        <Text style={styles.sessionStatus} numberOfLines={1}>
+      {/* Footer */}
+      <View style={s.cardFoot}>
+        <Text style={s.sessionTxt} numberOfLines={1}>
           {card.sessionStart
-            ? `Started ${formatIst(card.sessionStart)}${card.sessionElapsedSecs != null ? `  ·  ${fmtElapsedDash(card.sessionElapsedSecs)}` : ''}`
-            : 'Not started'}
+            ? `Started ${formatIst(card.sessionStart)}${card.elapsedSecs ? `  ·  ${fmtElapsed(card.elapsedSecs)}` : ''}`
+            : 'Not started — tap to begin'}
         </Text>
-        <View style={styles.tapHintRow}>
-          <Text style={styles.tapHint}>Tap to mark</Text>
-          <Ionicons name="arrow-forward" size={ms(12)} color={colors.primary} />
-        </View>
+        <Text style={s.tapHint}>Mark →</Text>
       </View>
     </AnimatedPressable>
   );
 });
 
-// ── Screen ────────────────────────────────────────────────────────────────────
-
+// ─── Screen ───────────────────────────────────────────────────────────────────
 export default function DashboardScreen() {
   const router  = useRouter();
   const { state } = useSession();
+  const { triggerSync } = useSyncStatus();
 
-  const [cards,   setCards]   = useState<BatchCard[]>([]);
-  const [busy,    setBusy]    = useState(false);
-  const [notice,  setNotice]  = useState<{ text: string; ok: boolean } | null>(null);
-  const [nowMs,   setNowMs]   = useState(Date.now());
-  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { pending, triggerSync, syncEpoch } = useSyncStatus();
+  const [cards,  setCards]  = useState<BatchCard[]>([]);
+  const [busy,   setBusy]   = useState(false);
+  const [online, setOnline] = useState(true);
+  const [nowMs,  setNowMs]  = useState(Date.now());
 
-  const headerOpacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => { const id = setInterval(() => setNowMs(Date.now()), 1_000); return () => clearInterval(id); }, []);
   useEffect(() => {
-    Animated.timing(headerOpacity, { toValue: 1, duration: 180, useNativeDriver: true }).start();
-  }, [headerOpacity]);
-
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(id);
+    const unsub = NetInfo.addEventListener((s) => setOnline(s.isConnected === true && s.isInternetReachable !== false));
+    return unsub;
   }, []);
 
-  const assignedBatchIds = useMemo((): Set<string> | null => {
+  const assignedIds = useMemo((): Set<string> | null => {
     const ids = state.user?.assignedBatchIds;
     return ids == null ? null : new Set(ids);
   }, [state.user]);
 
-  function flash(text: string, ok = true) {
-    setNotice({ text, ok });
-    if (noticeTimer.current) clearTimeout(noticeTimer.current);
-    noticeTimer.current = setTimeout(() => setNotice(null), 4_000);
-  }
-
+  // Build batch cards from local SQLite — always fast, no network needed
   const buildCards = useCallback(async () => {
     const cached = await loadCached();
     const today  = istDayKey(utcNowIso());
-    const visible = assignedBatchIds === null
+    const visible = assignedIds === null
       ? cached.batches
-      : cached.batches.filter((b) => assignedBatchIds.has(b.id));
+      : cached.batches.filter((b) => assignedIds.has(b.id));
 
     const result: BatchCard[] = [];
     for (const batch of visible) {
-      const allMembers    = cached.members.filter((m) => m.batchId === batch.id);
-      const activeMembers = allMembers.filter((m) => !m.status || m.status === 'active');
-      const memberIds     = activeMembers.map((m) => m.id);
+      const active = cached.members.filter(
+        (m) => m.batchId === batch.id && (!m.status || m.status === 'active'),
+      );
+      const ids = active.map((m) => m.id);
       const [states, sessionStart] = await Promise.all([
-        memberIds.length ? todayPunchStates(memberIds, today) : Promise.resolve(new Map()),
+        ids.length ? todayPunchStates(ids, today) : Promise.resolve(new Map()),
         getSessionStart(batch.id, today),
       ]);
       let presentCount = 0, leftCount = 0;
@@ -222,184 +173,114 @@ export default function DashboardScreen() {
         if (s.punchedIn && !s.anyPunchOut) presentCount++;
         if (s.punchedOut) leftCount++;
       }
-      const graceMs            = GRACE_MINUTES * 60_000;
-      const elapsed            = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
-      const graceOpen          = elapsed !== null && elapsed < graceMs;
-      const graceSecsLeft      = graceOpen ? Math.ceil((graceMs - elapsed!) / 1_000) : null;
-      const sessionElapsedSecs = elapsed !== null ? Math.floor(elapsed / 1_000) : null;
+      const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
+      const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000;
+      const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed!) / 1_000) : null;
       result.push({
-        batch,
-        totalEnrolled: activeMembers.length,
-        presentCount,
-        leftCount,
-        sessionStart,
-        sessionElapsedSecs,
-        graceOpen,
-        graceSecsLeft,
+        batch, totalActive: active.length, presentCount, leftCount,
+        sessionStart, graceOpen, graceSecsLeft,
+        elapsedSecs: elapsed !== null ? Math.floor(elapsed / 1_000) : null,
       });
     }
     setCards(result);
-  }, [assignedBatchIds]);
+  }, [assignedIds]);
 
   const reload = useCallback(async () => {
     setBusy(true);
     try {
       await buildCards();
-      try { await refreshReference(); await buildCards(); }
-      catch { flash('Showing cached data — could not reach server.', false); }
+      try { await refreshReference(); await buildCards(); } catch { /* use cache */ }
     } finally { setBusy(false); }
   }, [buildCards]);
 
+  // Reload on mount
   useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Re-build cards whenever the outbox changes (punch recorded or synced).
-  // syncEpoch is bumped by SyncContext after every pendingCount change.
-  // Skip epoch=0 (initial mount) since reload() already handles that.
-  const isFirstEpoch = useRef(true);
-  useEffect(() => {
-    if (isFirstEpoch.current) { isFirstEpoch.current = false; return; }
-    void buildCards();
-  }, [syncEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Rebuild cards every time user focuses this tab (returns from session screen)
+  useFocusEffect(useCallback(() => { void buildCards(); }, [buildCards]));
 
+  // Live countdown — recompute from nowMs tick without SQLite
   const liveCards = useMemo(() => cards.map((c) => {
     if (!c.sessionStart) return c;
     const elapsed       = nowMs - new Date(c.sessionStart).getTime();
     const graceOpen     = elapsed < GRACE_MINUTES * 60_000;
     const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed) / 1_000) : null;
-    const effectivelyEnded = c.leftCount > 0 && c.leftCount >= c.totalEnrolled;
-    return {
-      ...c,
-      sessionElapsedSecs: Math.floor(elapsed / 1_000),
-      graceOpen: effectivelyEnded ? false : graceOpen,
-      graceSecsLeft: effectivelyEnded ? null : graceSecsLeft,
-    };
+    return { ...c, graceOpen, graceSecsLeft, elapsedSecs: Math.floor(elapsed / 1_000) };
   }), [cards, nowMs]);
 
-  const openBatch = useCallback(
-    (batchId: string) => { router.push(`/session/${batchId}` as never); },
-    [router],
-  );
-
-  const renderCard = useCallback(
-    ({ item }: { item: BatchCard }) => <BatchCardRow card={item} onPress={openBatch} />,
-    [openBatch],
-  );
+  const openBatch = useCallback((id: string) => router.push(`/session/${id}` as never), [router]);
+  const renderCard = useCallback(({ item }: { item: BatchCard }) => <BatchCardRow card={item} onPress={openBatch} />, [openBatch]);
 
   const dateLabel = useMemo(() => new Intl.DateTimeFormat('en-IN', {
     timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'long',
   }).format(new Date()), []);
 
-  const header = (
-    <Animated.View style={[{ backgroundColor: colors.bg }, { opacity: headerOpacity }]}>
-      {assignedBatchIds !== null && assignedBatchIds.size === 0 && (
-        <View style={styles.warnBanner}>
-          <Text style={styles.warnText}>No batch assigned — contact your admin.</Text>
+  return (
+    <View style={s.root}>
+      {!online && (
+        <View style={s.offlineBanner}>
+          <Text style={s.offlineTxt}>Offline — attendance saved locally</Text>
         </View>
       )}
-      <Text style={styles.sectionLabel}>Today&apos;s Sessions · {dateLabel}</Text>
-    </Animated.View>
-  );
-
-  return (
-    <View style={styles.root}>
-      <FlashList
+      <FlatList
         data={liveCards}
         renderItem={renderCard}
-        keyExtractor={(item: BatchCard) => item.batch.id}
-        getItemType={() => 'card'}
-        ListHeaderComponent={header}
+        keyExtractor={(c) => c.batch.id}
+        refreshControl={<RefreshControl refreshing={busy} onRefresh={reload} tintColor={colors.primary} />}
+        ListHeaderComponent={
+          <View>
+            {assignedIds !== null && assignedIds.size === 0 && (
+              <View style={s.warnBanner}><Text style={s.warnTxt}>No batch assigned — contact your admin.</Text></View>
+            )}
+            <Text style={s.sectionLbl}>Today's Sessions · {dateLabel}</Text>
+          </View>
+        }
         ListEmptyComponent={
           busy
-            ? <SkeletonLoader rows={4} style={{ paddingTop: spacing.v }} />
-            : <Text style={styles.empty}>No batches assigned.</Text>
+            ? <SkeletonLoader rows={3} style={{ paddingTop: 8 }} />
+            : <Text style={s.empty}>No batches assigned.</Text>
         }
-        contentContainerStyle={{ paddingBottom: ms(32) }}
-        onRefresh={reload}
-        refreshing={busy}
+        contentContainerStyle={{ paddingBottom: 32 }}
+        initialNumToRender={10}
+        removeClippedSubviews
       />
-      <Toast message={notice?.text ?? null} type={notice && !notice.ok ? 'warn' : 'ok'} />
     </View>
   );
 }
 
-// ── Styles ────────────────────────────────────────────────────────────────────
-const styles = StyleSheet.create({
+// ─── Styles ───────────────────────────────────────────────────────────────────
+const s = StyleSheet.create({
   root:         { flex: 1, backgroundColor: colors.bg },
-  warnBanner:   {
-    backgroundColor: colors.warningSoft,
-    marginHorizontal: spacing.h,
-    borderRadius: radius.button,
-    padding: ms(10),
-    marginBottom: ms(4),
-  },
-  warnText:     { color: '#92400e', fontSize: fs(13), textAlign: 'center' },
-  sectionLabel: {
-    fontSize: fs(12),
-    fontWeight: weight.heading,
-    color: colors.textMuted,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-    paddingHorizontal: spacing.h,
-    paddingTop: spacing.v,
-    paddingBottom: ms(8),
-  },
+  offlineBanner:{ backgroundColor: '#1f2937', padding: 7 },
+  offlineTxt:   { color: '#fff', fontSize: 12, textAlign: 'center' },
+  warnBanner:   { backgroundColor: colors.warningSoft, marginHorizontal: spacing.h, borderRadius: radius.button, padding: 10, marginBottom: 4 },
+  warnTxt:      { color: '#92400e', fontSize: 13, textAlign: 'center' },
+  sectionLbl:   { fontSize: 11, fontWeight: weight.heading, color: colors.textMuted, textTransform: 'uppercase', letterSpacing: 0.5, paddingHorizontal: spacing.h, paddingTop: 12, paddingBottom: 8 },
 
-  card:         {
-    backgroundColor: colors.card,
-    marginHorizontal: spacing.h,
-    marginBottom: spacing.v,
-    borderRadius: radius.card,
-    ...shadow.card,
-    overflow: 'hidden',
-  },
-  cardAccentRow:{ flexDirection: 'row', height: ms(5) },
-  cardAccent:   { flex: 1 },
-  cardHeader:   {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    paddingHorizontal: spacing.h,
-    paddingTop: spacing.v,
-    marginBottom: ms(10),
-  },
-  cardTitle:    { fontSize: fs(15), fontWeight: weight.heading, color: colors.text, flexShrink: 1 },
-  cardCode:     { fontSize: fs(12), color: colors.textMuted, marginTop: ms(2), fontWeight: weight.body },
+  card:         { backgroundColor: colors.card, marginHorizontal: spacing.h, marginBottom: spacing.v, borderRadius: radius.card, ...shadow.card, overflow: 'hidden' },
+  band:         { flexDirection: 'row', height: 5 },
+  bandSlice:    { flex: 1 },
+  cardHead:     { flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: spacing.h, paddingTop: spacing.v, marginBottom: 10 },
+  cardTitle:    { fontSize: 15, fontWeight: weight.heading, color: colors.text, flexShrink: 1 },
+  cardCode:     { fontSize: 12, color: colors.textMuted, marginTop: 2 },
 
-  gracePill:       {
-    flexDirection: 'row', alignItems: 'center', gap: ms(5),
-    borderRadius: radius.pill,
-    backgroundColor: colors.success,
-    paddingHorizontal: ms(8), paddingVertical: ms(5),
-    marginLeft: ms(8), flexShrink: 0,
-  },
-  graceDot:        { width: ms(6), height: ms(6), borderRadius: ms(3), backgroundColor: '#ffffff' },
-  gracePillTxt:    { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(11) },
-  graceClosedPill: {
-    borderRadius: radius.pill,
-    backgroundColor: colors.neutralSoft,
-    paddingHorizontal: ms(8), paddingVertical: ms(5),
-    marginLeft: ms(8), flexShrink: 0,
-  },
-  graceClosedTxt:  { color: colors.textMuted, fontWeight: weight.label, fontSize: fs(11) },
+  gracePill:       { flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: radius.pill, backgroundColor: colors.success, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8 },
+  graceDot:        { width: 6, height: 6, borderRadius: 3, backgroundColor: '#fff' },
+  graceTxt:        { color: '#fff', fontWeight: weight.label, fontSize: 11 },
+  graceClosedPill: { borderRadius: radius.pill, backgroundColor: colors.neutralSoft, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8 },
+  graceClosedTxt:  { color: colors.textMuted, fontWeight: weight.label, fontSize: 11 },
 
-  progressTrack:{ height: ms(6), backgroundColor: colors.track, borderRadius: ms(3), marginBottom: spacing.v, marginHorizontal: spacing.h, overflow: 'hidden' },
-  progressFill: { height: ms(6), borderRadius: ms(3), width: '100%', transformOrigin: 'left' },
+  progressTrack:{ height: 6, backgroundColor: colors.border, marginHorizontal: spacing.h, borderRadius: 3, marginBottom: spacing.v, overflow: 'hidden' },
+  progressFill: { height: 6, borderRadius: 3, width: '100%', transformOrigin: 'left' },
 
   statsRow:     { flexDirection: 'row', paddingHorizontal: spacing.h, marginBottom: spacing.v },
   chip:         { flex: 1, alignItems: 'center' },
-  chipVal:      { fontSize: fs(19), fontWeight: weight.number },
-  chipLbl:      { fontSize: fs(10), color: colors.textMuted, marginTop: ms(1), fontWeight: weight.label },
+  chipVal:      { fontSize: 20, fontWeight: weight.number },
+  chipLbl:      { fontSize: 10, color: colors.textMuted, marginTop: 2, fontWeight: weight.label },
 
-  cardFooter:   {
-    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
-    borderTopWidth: 1, borderTopColor: colors.bg,
-    paddingTop: ms(8), paddingBottom: spacing.v, paddingHorizontal: spacing.h,
-  },
-  sessionStatus:{ fontSize: fs(12), color: colors.textMuted, flexShrink: 1 },
-  tapHint:      { fontSize: fs(12), color: colors.primary, fontWeight: weight.label },
-  tapHintRow:   { flexDirection: 'row', alignItems: 'center', gap: ms(3), flexShrink: 0 },
+  cardFoot:     { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.bg, paddingTop: 8, paddingBottom: spacing.v, paddingHorizontal: spacing.h },
+  sessionTxt:   { fontSize: 12, color: colors.textMuted, flexShrink: 1 },
+  tapHint:      { fontSize: 12, color: colors.primary, fontWeight: weight.label },
 
-  empty:        {
-    color: colors.textFaint, textAlign: 'center',
-    marginTop: ms(48), fontSize: fs(15), paddingHorizontal: spacing.h,
-  },
+  empty:        { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 14, paddingHorizontal: spacing.h },
 });

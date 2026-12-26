@@ -400,15 +400,6 @@ export default function SessionScreen() {
     noticeTimer.current = setTimeout(() => setNotice(null), 4_500);
   }
 
-  function deriveSessionEnd(states: Map<string, MemberPunchState>): string | null {
-    let latest: string | null = null;
-    for (const s of states.values()) {
-      if (s.punchedOut && s.punchOutTime && (!latest || s.punchOutTime > latest))
-        latest = s.punchOutTime;
-    }
-    return latest;
-  }
-
   const refreshStates = useCallback(async (mems: MemberDto[]) => {
     if (!batchId) return;
     const today = istDayKey(utcNowIso());
@@ -427,14 +418,11 @@ export default function SessionScreen() {
     ]);
     setPunchStates(states);
     setSessionStart(start);
-    // Best end: persisted DB value wins over derived (punch_out times)
-    // because the DB value is explicitly set by the trainer tapping End Session.
-    const derived = deriveSessionEnd(states);
-    const best = persistedEnd ?? (derived && sessionEndRef.current
-      ? (derived > sessionEndRef.current ? derived : sessionEndRef.current)
-      : derived ?? sessionEndRef.current);
-    if (best && !sessionEndRef.current) sessionEndRef.current = best;
-    setSessionEnd(best);
+    // Session end: only use persisted DB value (explicitly set by trainer).
+    // Never derive from punch_out times — corrective punch_outs and old sessions
+    // would falsely show the session as ended.
+    sessionEndRef.current = persistedEnd;
+    setSessionEnd(persistedEnd);
   }, [batchId]);
 
   const reload = useCallback(async () => {
