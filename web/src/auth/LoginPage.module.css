@@ -10,3 +10,6 @@
 .error { color: var(--danger); font-size: .8125rem; margin: 0; }
 .btn { padding: .875rem; background: var(--primary); color: #fff; border: none; border-radius: 8px; font-size: 1rem; font-weight: 700; cursor: pointer; margin-top: .25rem; transition: opacity .15s; }
 .btn:disabled { opacity: .7; cursor: not-allowed; }
+.hint { margin-top: 1.5rem; padding: .875rem; background: var(--bg); border-radius: 8px; font-size: .78rem; color: var(--text-muted); text-align: left; line-height: 1.6; }
+.hint p { margin: 0; }
+.hint strong { color: var(--text); }
