@@ -92,13 +92,98 @@ internal static class PhotoKey
     }
 }
 
-// ─── S3 Implementation ───────────────────────────────────────────────────────
+// ─── Supabase REST Storage Implementation ────────────────────────────────────
+// Uses Supabase's native Storage REST API instead of the S3-compatible API.
+// The S3 compat API requires rotating access keys from the dashboard; the
+// REST API accepts the service_role JWT directly — simpler and never expires.
+//
+// Upload:   POST /storage/v1/object/{bucket}/{key}
+// View URL: GET  /storage/v1/object/sign/{bucket}/{key}  (returns signed URL)
+
+public sealed class SupabaseRestPhotoOptions
+{
+    /// <summary>e.g. https://xkubwdzgklbkhmilovop.supabase.co</summary>
+    public string ProjectUrl { get; set; } = "";
+    /// <summary>The service_role JWT from Supabase Project Settings → API.</summary>
+    public string ServiceRoleKey { get; set; } = "";
+    public string Bucket { get; set; } = "timely-photos";
+    /// <summary>Signed URL TTL in seconds. Default 86400 (24 h).</summary>
+    public int SignedUrlTtlSeconds { get; set; } = 86_400;
+}
+
+public sealed class SupabaseRestPhotoService(
+    SupabaseRestPhotoOptions options,
+    ILogger<SupabaseRestPhotoService> log) : IPhotoService
+{
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
+
+    public async Task<string> StoreAsync(
+        Guid tenantId, Guid eventId, string batchCode, DateOnly serverDay,
+        Stream imageStream, CancellationToken ct)
+    {
+        var key = PhotoKey.Build(tenantId, batchCode, serverDay, eventId);
+
+        // Convert to AVIF in memory, then upload.
+        await using var avifStream = new MemoryStream();
+        await AvifConverter.ConvertAsync(imageStream, avifStream, ct);
+        avifStream.Position = 0;
+        var bytes = avifStream.ToArray();
+
+        // PUT to Supabase Storage REST API (upsert=true makes it idempotent).
+        var url = $"{options.ProjectUrl}/storage/v1/object/{options.Bucket}/{key}";
+        using var req = new HttpRequestMessage(HttpMethod.Post, url);
+        req.Headers.Add("Authorization", $"Bearer {options.ServiceRoleKey}");
+        req.Headers.Add("x-upsert", "true");
+        req.Content = new ByteArrayContent(bytes);
+        req.Content.Headers.ContentType =
+            new System.Net.Http.Headers.MediaTypeHeaderValue("image/avif");
+
+        using var resp = await Http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            throw new InvalidOperationException(
+                $"Supabase storage upload failed: HTTP {(int)resp.StatusCode} — {body}");
+        }
+
+        log.LogInformation("stored photo {Key} ({Bytes} bytes avif)", key, bytes.Length);
+        return key;
+    }
+
+    public async Task<string> CreateViewUrlAsync(string objectKey, CancellationToken ct)
+    {
+        // POST to the sign endpoint to get a short-lived URL.
+        var url = $"{options.ProjectUrl}/storage/v1/object/sign/{options.Bucket}/{objectKey}";
+        using var req = new HttpRequestMessage(HttpMethod.Post, url);
+        req.Headers.Add("Authorization", $"Bearer {options.ServiceRoleKey}");
+        req.Content = new StringContent(
+            System.Text.Json.JsonSerializer.Serialize(new { expiresIn = options.SignedUrlTtlSeconds }),
+            System.Text.Encoding.UTF8, "application/json");
+
+        using var resp = await Http.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadFromJsonAsync<SignedUrlResponse>(ct);
+        return $"{options.ProjectUrl}/storage/v1{json!.SignedUrl}";
+    }
+
+    public async Task<bool> ExistsAsync(string objectKey, CancellationToken ct)
+    {
+        var url = $"{options.ProjectUrl}/storage/v1/object/info/{options.Bucket}/{objectKey}";
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Add("Authorization", $"Bearer {options.ServiceRoleKey}");
+        using var resp = await Http.SendAsync(req, ct);
+        return resp.IsSuccessStatusCode;
+    }
+
+    private sealed record SignedUrlResponse(
+        [property: System.Text.Json.Serialization.JsonPropertyName("signedURL")]
+        string SignedUrl);
+}
+
+// ─── S3 Implementation (kept for self-hosted / non-Supabase deployments) ─────
 
 public sealed class S3PhotoService(S3PhotoOptions options, ILogger<S3PhotoService> log) : IPhotoService
 {
-    // 24-hour TTL — long enough for the web dashboard to display photos across
-    // an entire working day without broken-image fallbacks. Internal tooling only;
-    // the signed URL cannot be used without knowing the object key anyway.
     private static readonly TimeSpan ViewTtl = TimeSpan.FromHours(24);
 
     private AmazonS3Client CreateClient() => new(
@@ -129,7 +214,6 @@ public sealed class S3PhotoService(S3PhotoOptions options, ILogger<S3PhotoServic
             Key = key,
             InputStream = avifStream,
             ContentType = "image/avif",
-            // Store the original event id as metadata for auditing.
             Metadata = { ["x-amz-meta-event-id"] = eventId.ToString() },
         };
         await client.PutObjectAsync(req, ct);

@@ -10,11 +10,6 @@ public static class PhotoEndpoints
     // Max body size for a photo upload: 15 MB (before AVIF conversion, raw JPEG/PNG).
     private const long MaxUploadBytes = 15 * 1024 * 1024;
 
-    // Accepted MIME types for the raw upload.
-    // HEIC/HEIF added for iOS devices with "High Efficiency" camera format enabled.
-    // The app normalises to JPEG before upload (expo-image-manipulator), so HEIC
-    // should be rare in production — but we accept it here as a defence-in-depth
-    // fallback in case the client-side normalisation fails.
     private static readonly HashSet<string> AllowedContentTypes =
         new(["image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif"],
             StringComparer.OrdinalIgnoreCase);

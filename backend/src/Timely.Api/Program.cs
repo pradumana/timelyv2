@@ -70,7 +70,21 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
 
 // ── Photo storage ────────────────────────────────────────────────────────────
 var photoProvider = builder.Configuration["Photos:Provider"] ?? "local";
-if (photoProvider.Equals("s3", StringComparison.OrdinalIgnoreCase))
+if (photoProvider.Equals("supabase", StringComparison.OrdinalIgnoreCase))
+{
+    var sbOpts = new SupabaseRestPhotoOptions
+    {
+        ProjectUrl     = builder.Configuration["Photos:Supabase:ProjectUrl"]   ?? "",
+        ServiceRoleKey = builder.Configuration["Photos:Supabase:ServiceRoleKey"] ?? "",
+        Bucket         = builder.Configuration["Photos:Supabase:Bucket"]       ?? "timely-photos",
+    };
+    if (string.IsNullOrEmpty(sbOpts.ProjectUrl) || string.IsNullOrEmpty(sbOpts.ServiceRoleKey))
+        throw new InvalidOperationException(
+            "Photos:Supabase:ProjectUrl and Photos:Supabase:ServiceRoleKey are required when Photos:Provider=supabase");
+    builder.Services.AddSingleton(sbOpts);
+    builder.Services.AddSingleton<IPhotoService, SupabaseRestPhotoService>();
+}
+else if (photoProvider.Equals("s3", StringComparison.OrdinalIgnoreCase))
 {
     var s3Opts = builder.Configuration.GetSection("Photos:S3").Get<S3PhotoOptions>() ?? new();
     builder.Services.AddSingleton(s3Opts);
