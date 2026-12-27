@@ -21,6 +21,12 @@ on:
         required: false
         default: '0'
 
+# Grant the GITHUB_TOKEN the minimum permissions this workflow needs.
+# contents:write  — create releases and upload release assets
+# actions:read    — allow the runner to read workflow metadata (default anyway)
+permissions:
+  contents: write
+
 # Cancel any in-progress run for the same branch so a fast-follow push does
 # not waste runner minutes finishing a stale build.
 concurrency:

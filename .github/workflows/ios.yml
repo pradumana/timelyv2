@@ -20,6 +20,9 @@ on:
         required: false
         default: '0'
 
+permissions:
+  contents: write
+
 concurrency:
   group: ios-${{ github.ref }}
   cancel-in-progress: true
