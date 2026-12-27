@@ -69,6 +69,21 @@ const MIGRATIONS: string[] = [
   `ALTER TABLE members ADD COLUMN attendance_percentage REAL`,
   // Add ended_at_iso to session_starts so "End Session" is persisted for the day.
   `ALTER TABLE session_starts ADD COLUMN ended_at_iso TEXT`,
+  // Photo upload queue — persists the local JPEG path until the upload is
+  // confirmed by the server and photo_object_key is patched on the event row.
+  // Rows are never deleted until upload succeeds; the local file is kept too.
+  // State machine: pending → uploading → done | failed (quarantined at 10 attempts).
+  `CREATE TABLE IF NOT EXISTS photo_queue (
+     event_id       TEXT PRIMARY KEY NOT NULL,
+     local_uri      TEXT NOT NULL,
+     attempts       INTEGER NOT NULL DEFAULT 0,
+     next_retry_at  INTEGER NOT NULL DEFAULT 0,
+     state          TEXT    NOT NULL DEFAULT 'pending',
+     created_at     TEXT    NOT NULL,
+     updated_at     TEXT    NOT NULL
+   )`,
+  // Fast scan: "give me all pending/failed photos whose retry time has passed".
+  `CREATE INDEX IF NOT EXISTS ix_photo_queue_due ON photo_queue (state, next_retry_at)`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;

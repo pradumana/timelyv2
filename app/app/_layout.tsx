@@ -68,7 +68,15 @@ function AppShell() {
 
   return (
     <SyncProvider>
-      <View style={[styles.root, { paddingTop: insets.top }]}>
+      {/*
+        No paddingTop on the root View.
+        Expo Router's <Tabs headerShown: true> already handles the status-bar /
+        notch inset on its own header. Adding paddingTop here would double-stack
+        the inset and produce the large blank gap above "Home" that was reported.
+        The SyncBar sits above the Stack content but below the tab header, so
+        it is naturally below the status bar on all devices.
+      */}
+      <View style={styles.root}>
         <StatusBar style="auto" />
         <SyncBar />
         <Stack screenOptions={{ headerShown: false }}>

@@ -83,8 +83,13 @@ export const api = {
     // stream a local file. Axios serialises FormData correctly via XMLHttpRequest
     // which React Native's native bridge handles as a true file read — the server
     // receives raw image bytes, not a JSON object.
+    //
+    // The filename MUST include the correct extension so the multipart boundary
+    // parser on the server can infer the content-type even if the type field is
+    // missing or mismatched. 'photo.jpg' is safe because normaliseToJpeg always
+    // converts to JPEG before this point.
     const form = new FormData();
-    form.append('photo', { uri, type: contentType, name: 'photo' } as unknown as Blob);
+    form.append('photo', { uri, type: contentType, name: 'photo.jpg' } as unknown as Blob);
 
     const { data } = await http.post<{ objectKey: string }>(
       `/v1/photos/upload/${eventId}`,

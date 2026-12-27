@@ -1,54 +1,100 @@
+/**
+ * Photo capture → persist → queue → upload.
+ *
+ * The upload is decoupled from the punch flow in two stages:
+ *
+ *   Stage 1 (capture time, this module)
+ *     - Normalise camera asset to JPEG.
+ *     - Copy the JPEG into documentDirectory (survives kills and OS cache eviction).
+ *     - Insert a photo_queue row (idempotent, survives kills).
+ *     - Attempt an immediate upload — succeeds on a good network connection.
+ *       On failure (offline, 404 because the punch hasn't landed yet, any error)
+ *       the row stays in the queue; the local file is NOT deleted.
+ *
+ *   Stage 2 (after every outbox drain, engine.ts → drainPhotoQueue)
+ *     - Re-attempts every pending photo whose attendance_events row is confirmed
+ *       synced, eliminating the 404 race.
+ *     - Deletes the local file only after the server confirms the upload.
+ *     - Increments attempt counter with exponential backoff; quarantines at 10.
+ */
+
 import * as Camera from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
+import { enqueuePendingPhoto, markPhotoDone } from '../../db/photoQueue';
 import { api } from '../../api/client';
 import { attachEnrichment } from '../../db/outbox';
+import * as FileSystem from 'expo-file-system/legacy';
 
 export interface CaptureResult { objectKey: string; localUri: string }
 
+// ─── JPEG normalisation ───────────────────────────────────────────────────────
+
 /**
- * Normalise any image asset to JPEG using expo-image-manipulator.
+ * Re-encode any image format as JPEG at 82% quality.
  *
- * iOS camera returns HEIC/HEIF on devices where "High Efficiency" is enabled
- * in Settings → Camera → Formats. The backend accepts HEIC in its allowlist,
- * but Magick.NET on Linux (Render/Docker) is built without the HEIC codec —
- * ImageMagick cannot decode HEIC unless libheif is compiled in.
- *
- * Converting to JPEG client-side before upload:
- *   - Guarantees the backend always receives a format it can decode.
- *   - Reduces file size (HEIC ≈ 3–5 MB, JPEG q85 ≈ 1–2 MB for a typical class photo).
- *   - Makes content-type detection trivial and deterministic.
- *
- * We always normalise regardless of original format so the upload path is
- * uniform across iOS and Android.
+ * iOS camera writes HEIC when "High Efficiency" is selected in Settings.
+ * Magick.NET on the backend (Linux/Docker) cannot decode HEIC without libheif,
+ * so we always convert client-side. This also unifies content-type handling.
  */
 async function normaliseToJpeg(uri: string): Promise<string> {
   try {
     const result = await ImageManipulator.manipulateAsync(
       uri,
-      [], // no geometric transforms — just re-encode
+      [],
       { format: ImageManipulator.SaveFormat.JPEG, compress: 0.82 },
     );
     return result.uri;
   } catch {
-    // Fallback: use original URI. The server may still be able to handle it,
-    // and the punch was already recorded — the photo is best-effort.
+    // Fallback: use original URI. The punch is already recorded; best effort.
     return uri;
   }
 }
 
+// ─── Shared upload helper ─────────────────────────────────────────────────────
+
 /**
- * Camera capture → normalise to JPEG → upload → attach to outbox row.
+ * Attempt an immediate upload of a photo that is already persisted locally.
  *
- * Strategy (Android + iOS):
- *   1. Request camera permission via expo-camera (reliable on Android API 34+).
- *   2. If granted  → open camera via ImagePicker.launchCameraAsync.
- *   3. If denied   → fall back to image library (emulator / no camera device).
- *   4. Normalise asset to JPEG (strips HEIC, ensures consistent upload format).
- *   5. Upload to server.
- *   6. Any failure → return null; the punch still records without a photo.
+ * Returns the objectKey on success, null on any failure (the queue row was
+ * already written before this is called, so failure is safe to swallow here).
+ */
+async function attemptImmediateUpload(
+  eventId: string,
+  persistedUri: string,
+): Promise<string | null> {
+  try {
+    const { objectKey } = await api.uploadPhoto(eventId, persistedUri);
+    // Confirm: patch the outbox payload so re-uploads send photo_object_key.
+    await attachEnrichment(eventId, { photoObjectKey: objectKey });
+    // Success — delete the local file now; drainPhotoQueue won't re-upload.
+    await FileSystem.deleteAsync(persistedUri, { idempotent: true }).catch(() => undefined);
+    // Mark the queue row done so the drain loop skips it.
+    await markPhotoDone(eventId);
+    console.log(`[Photo] immediate upload OK for event ${eventId} → ${objectKey}`);
+    return objectKey;
+  } catch (err: unknown) {
+    const e = err as { response?: { status?: number; data?: unknown }; message?: string };
+    const status = e.response?.status;
+    // Log the real failure reason — this is what was previously swallowed.
+    console.log(
+      `[Photo] immediate upload deferred for event ${eventId} — HTTP ${status ?? 'network'} "${e.message ?? ''}" — queued for retry`,
+      e.response?.data ?? '',
+    );
+    // Don't delete the local file; leave the queue row as 'pending' for drainPhotoQueue.
+    return null;
+  }
+}
+
+// ─── Public API ───────────────────────────────────────────────────────────────
+
+/**
+ * Camera capture flow for a single punch-in.
  *
- * Photo upload is best-effort — it must never block or fail the punch flow.
+ * Returns CaptureResult if the upload succeeded immediately, or
+ * { objectKey: '', localUri } if the photo is queued for a later retry.
+ * Always returns non-null when a photo was taken (the punch still records
+ * even if null is returned — this never blocks the punch flow).
  */
 export async function captureAndUploadPhoto(eventId: string): Promise<CaptureResult | null> {
   try {
@@ -81,13 +127,20 @@ export async function captureAndUploadPhoto(eventId: string): Promise<CaptureRes
 
     if (!asset?.uri) return null;
 
-    // Normalise to JPEG before upload — strips HEIC, unifies format.
+    // 1. Normalise to JPEG — deterministic format, strips HEIC.
     const jpegUri = await normaliseToJpeg(asset.uri);
 
-    const { objectKey } = await api.uploadPhoto(eventId, jpegUri);
-    await attachEnrichment(eventId, { photoObjectKey: objectKey });
-    return { objectKey, localUri: jpegUri };
-  } catch {
+    // 2. Persist to documentDirectory and enqueue — survives app kill from here.
+    const persistedUri = await enqueuePendingPhoto(eventId, jpegUri);
+
+    // 3. Attempt immediate upload (fast path; queued retry covers the rest).
+    const objectKey = await attemptImmediateUpload(eventId, persistedUri);
+
+    return objectKey
+      ? { objectKey, localUri: persistedUri }
+      : { objectKey: '', localUri: persistedUri }; // queued; objectKey set later by drain
+  } catch (err) {
+    console.error(`[Photo] captureAndUploadPhoto error for event ${eventId}`, err);
     return null;
   }
 }
@@ -107,10 +160,14 @@ export async function pickAndUploadPhoto(eventId: string): Promise<CaptureResult
     if (result.canceled || !result.assets?.[0]?.uri) return null;
 
     const jpegUri = await normaliseToJpeg(result.assets[0].uri);
-    const { objectKey } = await api.uploadPhoto(eventId, jpegUri);
-    await attachEnrichment(eventId, { photoObjectKey: objectKey });
-    return { objectKey, localUri: jpegUri };
-  } catch {
+    const persistedUri = await enqueuePendingPhoto(eventId, jpegUri);
+    const objectKey = await attemptImmediateUpload(eventId, persistedUri);
+
+    return objectKey
+      ? { objectKey, localUri: persistedUri }
+      : { objectKey: '', localUri: persistedUri };
+  } catch (err) {
+    console.error(`[Photo] pickAndUploadPhoto error for event ${eventId}`, err);
     return null;
   }
 }

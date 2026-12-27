@@ -167,9 +167,9 @@ function fmtElapsed(secs: number): string {
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
   const s = secs % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
+  if (h > 0) return `${h}h ${m}m elapsed`;
+  if (m > 0) return `${m}m ${s}s elapsed`;
+  return `${s}s elapsed`;
 }
 
 const SESSION_DURATION_MIN = 420;
@@ -304,9 +304,10 @@ const MemberRow = memo(function MemberRow({
           {item.histPct !== null && (
             <Text style={[styles.histPct, { color: histColor }]}>{item.histPct.toFixed(0)}% hist.</Text>
           )}
+          {item.timeLabel && (
+            <Text style={styles.timeNote} numberOfLines={1}>{item.timeLabel}</Text>
+          )}
         </View>
-
-        {item.timeLabel && <Text style={styles.timeNote}>{item.timeLabel}</Text>}
       </View>
 
       {item.rowDisabled && item.member.status !== 'dropout' && (
@@ -390,7 +391,7 @@ export default function SessionScreen() {
   const [filterAbsent,  setFilterAbsent]  = useState(false);
   const [selection,     setSelection]     = useState<Set<string>>(new Set());
   const [multiBusy,     setMultiBusy]     = useState(false);
-  const { triggerSync, refreshPending } = useSyncStatus();
+  const { triggerSync, refreshPending, bumpEpoch } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
   const inFlight        = useRef<Set<string>>(new Set());
@@ -531,6 +532,7 @@ export default function SessionScreen() {
       sessionEndRef.current = null;
       setSessionEnd(null);
       await refreshStates(members);
+      bumpEpoch();
       refreshPending();
       triggerSync();
       flash(`${unmarked.length || activeNow.length} students checked present — grace window open`, 'ok');
@@ -571,6 +573,7 @@ export default function SessionScreen() {
           // local lock is immediate; the server call prevents late offline marks.
           void api.endSession(batch.id, today).catch(() => undefined);
           await refreshStates(members);
+          bumpEpoch();
           refreshPending();
           flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
         } finally {
@@ -591,6 +594,7 @@ export default function SessionScreen() {
     try {
       if (!ps?.punchedIn) {
         const outcome = await capturePunch({ kind: 'punch_in', member, batch });
+        bumpEpoch();
         refreshPending();
         triggerSync();
         void captureAndUploadPhoto(outcome.eventId).catch(() => null);
@@ -605,6 +609,7 @@ export default function SessionScreen() {
       } else if (!ps.anyPunchOut) {
         const voided = await voidPunchIn(member.id, today);
         if (voided) {
+          bumpEpoch();
           refreshPending();
           await refreshStates(members);
           flash(`${member.firstName} unchecked — marked absent`, 'info');
@@ -618,6 +623,7 @@ export default function SessionScreen() {
             onConfirm: async () => {
               setDialog(null);
               await capturePunch({ kind: 'punch_out', member, batch });
+              bumpEpoch();
               refreshPending();
               await refreshStates(members);
               flash(`${member.firstName} corrected — marked absent`, 'warn');
@@ -708,6 +714,7 @@ export default function SessionScreen() {
       // ── Punch in all selected members sharing the one photo + GPS ─────────
       const { eventIds, skipped } = await captureMultiPunchIn(selectedMembers, batch, photoUri);
 
+      bumpEpoch();
       refreshPending();
       triggerSync();
 
@@ -860,15 +867,17 @@ export default function SessionScreen() {
       // All active present — no-op, button is cosmetic
       return;
     }
+    if (absentCount === 0) return; // nothing to review
     // Session running with absents — toggle absent filter to show only absent students
     setFilterAbsent((v) => !v);
   }
 
   function startBtnLabel(): string {
     if (!sessionOpen) return 'Start Session';
-    if (presentTotal === activeMembers.length && activeMembers.length > 0) return 'All Present';
-    if (filterAbsent) return 'Show All';
-    return `Check ${absentCount} Absent`;
+    if (presentTotal === activeMembers.length && activeMembers.length > 0) return 'All Present ✓';
+    if (filterAbsent) return 'Show All Students';
+    if (absentCount > 0) return `Review absentees (${absentCount})`;
+    return 'All Present ✓';
   }
 
   return (
@@ -927,13 +936,12 @@ export default function SessionScreen() {
         </View>
       )}
 
-      {/* Stats bar */}
+      {/* Stats bar — "Left" stat hidden per spec; data is tracked internally */}
       <View style={styles.statsBar}>
         {[
           { label: 'Enrolled', value: activeMembers.length, color: colors.text    },
           { label: 'Present',  value: presentTotal,         color: colors.success },
           { label: 'Absent',   value: absentCount,          color: colors.danger  },
-          { label: 'Left',     value: leftCount,            color: colors.neutral },
         ].map(({ label, value, color }, i, arr) => (
           <View key={label} style={[styles.statCell, i < arr.length - 1 && styles.statCellBorder]}>
             <Text style={[styles.statNum, { color }]}>{value}</Text>
@@ -949,22 +957,33 @@ export default function SessionScreen() {
             style={[
               styles.primaryBtn,
               presentTotal === members.length && members.length > 0 && styles.primaryBtnDone,
+              activeMembers.length === 0 && styles.primaryBtnLocked,
             ]}
-            onPress={handleStartBtn}
-            disabled={busy}
+            onPress={activeMembers.length === 0 ? undefined : handleStartBtn}
+            disabled={busy || activeMembers.length === 0}
             scaleTo={0.97}
           >
             <View style={styles.btnInner}>
               <Ionicons
-                name={!sessionOpen
-                  ? 'play'
-                  : presentTotal === activeMembers.length && activeMembers.length > 0
-                    ? 'checkmark-done'
-                    : filterAbsent ? 'list-outline' : 'checkbox-outline'}
+                name={activeMembers.length === 0
+                  ? 'people-outline'
+                  : !sessionOpen
+                    ? 'play'
+                    : presentTotal === activeMembers.length && activeMembers.length > 0
+                      ? 'checkmark-done'
+                      : filterAbsent ? 'list-outline' : 'checkbox-outline'}
                 size={ms(16)}
-                color="#ffffff"
+                color={activeMembers.length === 0 ? colors.textMuted : '#ffffff'}
               />
-              <Text style={styles.primaryBtnTxt} numberOfLines={1}>{startBtnLabel()}</Text>
+              <Text
+                style={[
+                  styles.primaryBtnTxt,
+                  activeMembers.length === 0 && { color: colors.textMuted },
+                ]}
+                numberOfLines={1}
+              >
+                {activeMembers.length === 0 ? 'No students enrolled' : startBtnLabel()}
+              </Text>
             </View>
           </AnimatedPressable>
         ) : (
@@ -1079,7 +1098,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     ...shadow.pill,
   },
-  bannerAccentBar: { width: ms(5), alignItems: 'center', justifyContent: 'center' },
+  bannerAccentBar: { width: ms(5), alignItems: 'center', justifyContent: 'center', borderTopLeftRadius: radius.card, borderBottomLeftRadius: radius.card },
   bannerTitle:     { fontWeight: weight.heading, fontSize: fs(13) },
   bannerSub:       { fontSize: fs(12), color: colors.textSoft, marginTop: ms(3) },
   bannerTextWrap:  { paddingHorizontal: spacing.v, paddingVertical: ms(10), flex: 1, minWidth: 0 },
@@ -1113,7 +1132,7 @@ const styles = StyleSheet.create({
     paddingVertical: ms(10),
   },
   primaryBtn:     {
-    flex: 2,
+    flex: 3,
     backgroundColor: colors.primary,
     borderRadius: radius.button,
     paddingVertical: ms(13),
@@ -1148,7 +1167,7 @@ const styles = StyleSheet.create({
 
   row: {
     flexDirection: 'row', alignItems: 'center',
-    paddingVertical: spacing.v, paddingHorizontal: spacing.h,
+    paddingVertical: ms(8), paddingHorizontal: spacing.h,
     borderBottomWidth: 1, borderBottomColor: colors.bg,
     gap: ms(10),
     backgroundColor: colors.card,
@@ -1165,7 +1184,7 @@ const styles = StyleSheet.create({
   metaRow:     { flexDirection: 'row', alignItems: 'center', gap: ms(10), marginTop: ms(2) },
   code:        { color: colors.textMuted, fontSize: fs(12) },
   histPct:     { fontSize: fs(12), fontWeight: weight.heading },
-  timeNote:    { color: colors.textFaint, fontSize: fs(11), marginTop: ms(3) },
+  timeNote:    { color: colors.textMuted, fontSize: fs(12), marginTop: ms(3) },
   doneHint:    { fontSize: fs(11), color: colors.textFaint, marginLeft: ms(4), flexShrink: 0 },
 
   selectionCircle:       {

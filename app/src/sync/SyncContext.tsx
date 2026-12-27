@@ -28,6 +28,8 @@ export interface SyncStatusValue {
   syncEpoch: number;
   triggerSync(): Promise<void>;
   refreshPending(): Promise<void>;
+  /** Force a syncEpoch bump even when the pending count hasn't changed. Use after any local mark. */
+  bumpEpoch(): void;
 }
 
 const SyncContext = createContext<SyncStatusValue | null>(null);
@@ -37,35 +39,39 @@ const MESSAGE_TTL_MS = 4_500;
 function messageFor(report: DrainReport, pendingAfter: number): { text: string; state: SyncState } {
   if (report.authError) {
     return {
-      text: `${pendingAfter} record${pendingAfter !== 1 ? 's' : ''} pending — sign-in issue, will retry`,
+      text: pendingAfter > 0
+        ? `${pendingAfter} mark${pendingAfter !== 1 ? 's' : ''} pending — sign-in issue, will retry`
+        : 'Sign-in issue — will retry',
       state: 'auth_error',
     };
   }
   if (report.uploaded > 0 && report.failed === 0 && report.quarantined === 0) {
     return {
-      text: `Synced ${report.uploaded} event${report.uploaded !== 1 ? 's' : ''}`,
+      text: pendingAfter > 0
+        ? `Synced ${report.uploaded} · ${pendingAfter} mark${pendingAfter !== 1 ? 's' : ''} pending`
+        : `Synced`,
       state: 'ok',
     };
   }
   if (report.uploaded > 0 && report.failed > 0) {
     return {
-      text: `Synced ${report.uploaded}, ${report.failed} failed — will retry`,
+      text: `Synced ${report.uploaded}, ${report.failed} mark${report.failed !== 1 ? 's' : ''} failed — will retry`,
       state: 'failed',
     };
   }
   if (report.failed > 0) {
     return {
-      text: `${report.failed} event${report.failed !== 1 ? 's' : ''} failed — will retry automatically`,
+      text: `${report.failed} mark${report.failed !== 1 ? 's' : ''} failed — will retry automatically`,
       state: 'failed',
     };
   }
   if (pendingAfter > 0) {
     return {
-      text: `${pendingAfter} record${pendingAfter !== 1 ? 's' : ''} pending — will sync automatically`,
+      text: `${pendingAfter} mark${pendingAfter !== 1 ? 's' : ''} pending — will sync automatically`,
       state: 'idle',
     };
   }
-  return { text: 'All records synced', state: 'ok' };
+  return { text: 'Synced', state: 'ok' };
 }
 
 export function SyncProvider({ children }: { children: ReactNode }) {
@@ -94,6 +100,14 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       // drain — signals screens to rebuild their local-data views.
       setSyncEpoch((e) => e + 1);
     }
+  }, []);
+
+  /** Force a syncEpoch bump even if the pending count hasn't changed.
+   *  Used by the session screen immediately after enqueuing a punch so the
+   *  home tab rebuilds its present-count without waiting for the drain to
+   *  change the pending count. */
+  const bumpEpoch = useCallback(() => {
+    setSyncEpoch((e) => e + 1);
   }, []);
 
   const triggerSync = useCallback(async () => {
@@ -149,7 +163,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
 
   return (
     <SyncContext.Provider
-      value={{ pending, syncState, lastMessage, online, syncEpoch, triggerSync, refreshPending }}
+      value={{ pending, syncState, lastMessage, online, syncEpoch, triggerSync, refreshPending, bumpEpoch }}
     >
       {children}
     </SyncContext.Provider>

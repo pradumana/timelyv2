@@ -21,7 +21,9 @@ function barVisuals(
   if (!online) {
     return {
       bg: '#1f2937',
-      label: 'Offline — attendance saved, will sync when connected',
+      label: pending > 0
+        ? `${pending} mark${pending !== 1 ? 's' : ''} pending · will sync when online`
+        : 'Offline — attendance saved locally',
       icon: 'cloud-offline-outline',
     };
   }
@@ -30,16 +32,22 @@ function barVisuals(
     return { bg: '#7c3aed', label: 'Sign-in issue — records kept, will retry', icon: 'lock-closed-outline' };
   }
   if (syncState === 'failed') {
-    return { bg: '#92400e', label: 'Sync failed — will retry automatically', icon: 'alert-circle-outline' };
+    return {
+      bg: '#92400e',
+      label: pending > 0
+        ? `${pending} mark${pending !== 1 ? 's' : ''} pending · Retry`
+        : 'Sync failed — will retry automatically',
+      icon: 'alert-circle-outline',
+    };
   }
   if (pending > 0) {
     return {
       bg: '#1e3a5f',
-      label: `${pending} record${pending !== 1 ? 's' : ''} pending — tap to sync`,
+      label: `${pending} mark${pending !== 1 ? 's' : ''} pending · Retry`,
       icon: 'cloud-upload-outline',
     };
   }
-  return { bg: '#065f46', label: 'All records synced', icon: 'checkmark-circle-outline' };
+  return { bg: '#065f46', label: 'Synced', icon: 'checkmark-circle-outline' };
 }
 
 export default function SyncBar() {

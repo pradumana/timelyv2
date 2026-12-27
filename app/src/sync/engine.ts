@@ -5,10 +5,42 @@ import {
   applyAcks, dueBatch, markAttemptFailed, markAuthFailed, markUploading,
   purgeSynced, resetStuckUploading,
 } from '../db/outbox';
+import { drainPhotoQueue, type PhotoDrainReport } from '../db/photoQueue';
+
+/** Structured error log — printed to Metro/LogBox and readable in Sentry/Datadog. */
+function logSyncError(context: string, err: unknown): void {
+  if (err && typeof err === 'object') {
+    const e = err as {
+      response?: { status?: number; data?: unknown };
+      status?: number;
+      code?: string;
+      message?: string;
+    };
+    const status  = e.response?.status ?? e.status ?? 'no-status';
+    const code    = e.code ?? 'no-code';
+    const message = e.message ?? String(err);
+    const body    = e.response?.data;
+    console.error(`[Sync] ${context} — HTTP ${status} code=${code} msg="${message}"`, body ?? '');
+  } else {
+    console.error(`[Sync] ${context}`, err);
+  }
+}
 
 // Fast-network bulk drain: 100 events per chunk, up to 200 chunks (20 000 events).
 export const CHUNK_SIZE = 100;
 const MAX_CHUNKS_PER_DRAIN = 200;
+
+/** Guard: a batch response with zero results for a non-empty payload is a server bug — treat as failure. */
+function validateBatchResponse(
+  sentCount: number,
+  results: { id: string; outcome: string }[],
+): boolean {
+  if (sentCount > 0 && results.length === 0) {
+    console.error(`[Sync] Server returned 0 acks for ${sentCount} events — treating as failure`);
+    return false;
+  }
+  return true;
+}
 
 export interface DrainReport {
   uploaded: number;
@@ -16,6 +48,7 @@ export interface DrainReport {
   quarantined: number;
   authError: boolean;
   rejectedBatchIds: string[];   // batch IDs whose events were rejected — triggers JWT rotation
+  photos: PhotoDrainReport;
 }
 
 let draining = false;
@@ -40,10 +73,10 @@ function isAuthError(err: unknown): boolean {
  * next drain attempt uses fresh claims — without asking the user to log out.
  */
 export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_foreground'): Promise<DrainReport> {
-  if (draining) return { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [] };
+  if (draining) return { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [], photos: { uploaded: 0, skipped: 0, failed: 0 } };
   draining = true;
 
-  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [] };
+  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [], photos: { uploaded: 0, skipped: 0, failed: 0 } };
 
   try {
     await resetStuckUploading(2 * 60_000);
@@ -60,6 +93,14 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
 
       try {
         const res = await api.attendanceBatch(events);
+
+        // Guard: zero acks for a non-empty payload is a server-side bug.
+        if (!validateBatchResponse(rows.length, res.results)) {
+          await markAttemptFailed(rows.map((r) => ({ ...r })));
+          report.failed += rows.length;
+          break;
+        }
+
         await applyAcks(res.results);
 
         const accepted  = res.results.filter((r) => r.outcome !== 'rejected');
@@ -86,6 +127,7 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
         }
 
       } catch (err) {
+        logSyncError(`chunk upload (${rows.length} events)`, err);
         if (isAuthError(err)) {
           await markAuthFailed(rows);
           report.authError = true;
@@ -100,6 +142,18 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
     }
 
     await purgeSynced();
+
+    // Drain the photo queue after the event drain so every uploaded event
+    // has a row in attendance_events by the time we try to attach a photo.
+    // This eliminates the 404 race: drainPhotoQueue skips any photo whose
+    // outbox row is not yet 'synced', so it will be retried next cycle.
+    try {
+      report.photos = await drainPhotoQueue();
+    } catch (photoErr) {
+      console.error('[PhotoQueue] drain error', photoErr);
+      // Photo drain failure must never abort the event drain report.
+    }
+
     return report;
   } finally {
     draining = false;

@@ -7,7 +7,7 @@ import { loadCached, refreshReference } from '../../src/sync/reference';
 import { todayPunchStates, batchSessionStates } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
-import { istDayKey, utcNowIso, formatIst } from '../../src/lib/time';
+import { istDayKey, utcNowIso } from '../../src/lib/time';
 import { GRACE_MINUTES } from '../../src/features/attendance/punch';
 import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
@@ -18,7 +18,10 @@ interface BatchCard {
   batch: BatchDto;
   totalActive: number;
   presentCount: number;
+  /** Active students who punched in and then out. */
   leftCount: number;
+  /** Dropout students who are currently marked present. */
+  dropoutPresentCount: number;
   sessionStart: string | null;
   /** ISO timestamp set when the trainer tapped "End Session"; null = still open. */
   sessionEnd: string | null;
@@ -31,38 +34,48 @@ interface BatchCard {
 function fmtElapsed(secs: number): string {
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m`;
-  return `${secs}s`;
+  if (h > 0) return `${h}h ${m}m elapsed`;
+  if (m > 0) return `${m}m elapsed`;
+  return `${secs}s elapsed`;
+}
+
+/** Format IST time only, with optional date if not today. */
+function fmtSessionStart(isoUtc: string): string {
+  const d = new Date(isoUtc);
+  const todayStr = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+  const sessionDateStr = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(d);
+  const timeStr = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
+  }).format(d);
+  if (sessionDateStr === todayStr) return `Started ${timeStr}`;
+  // Different day — include the date
+  const dateLabel = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short',
+  }).format(d);
+  return `Started ${timeStr}, ${dateLabel}`;
 }
 
 // ─── Animated progress bar ────────────────────────────────────────────────────
-function ProgressBar({ pct, color }: { pct: number; color: string }) {
+function ProgressBar({ pct, color, empty }: { pct: number; color: string; empty?: boolean }) {
   const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    Animated.timing(anim, { toValue: Math.max(pct / 100, 0.02), duration: 450, useNativeDriver: true }).start();
-  }, [pct, anim]);
+    // If 0 students enrolled, show a flat grey track — no fill at all.
+    Animated.timing(anim, {
+      toValue: empty ? 0 : Math.max(pct / 100, 0),
+      duration: 450,
+      useNativeDriver: true,
+    }).start();
+  }, [pct, anim, empty]);
   return (
     <View style={s.progressTrack}>
-      <Animated.View style={[s.progressFill, { backgroundColor: color, transform: [{ scaleX: anim }] }]} />
+      {!empty && (
+        <Animated.View style={[s.progressFill, { backgroundColor: color, transform: [{ scaleX: anim }] }]} />
+      )}
     </View>
-  );
-}
-
-// ─── Grace pill with pulse ────────────────────────────────────────────────────
-function GracePill({ label }: { label: string }) {
-  const scale = useRef(new Animated.Value(1)).current;
-  useEffect(() => {
-    Animated.loop(Animated.sequence([
-      Animated.timing(scale, { toValue: 1.06, duration: 600, useNativeDriver: true }),
-      Animated.timing(scale, { toValue: 1,    duration: 600, useNativeDriver: true }),
-    ])).start();
-  }, [scale]);
-  return (
-    <Animated.View style={[s.gracePill, { transform: [{ scale }] }]}>
-      <View style={s.graceDot} />
-      <Text style={s.graceTxt} numberOfLines={1}>{label}</Text>
-    </Animated.View>
   );
 }
 
@@ -70,71 +83,84 @@ function GracePill({ label }: { label: string }) {
 const BatchCardRow = memo(function BatchCardRow({
   card, onPress,
 }: { card: BatchCard; onPress: (id: string) => void }) {
-  const pct    = card.totalActive > 0 ? Math.round((card.presentCount / card.totalActive) * 100) : 0;
+  const noStudents = card.totalActive === 0;
+  const pct    = !noStudents ? Math.round((card.presentCount / card.totalActive) * 100) : 0;
   const pctClr = pct >= 75 ? colors.success : pct >= 50 ? colors.warning : colors.danger;
 
   // absent = enrolled - present (currently checked in) - left
-  // A student who left is not "absent" — they attended and left.
   const absentCount = card.totalActive - card.presentCount - card.leftCount;
 
   const sessionEnded = card.sessionEnd !== null;
 
-  const graceLabel = card.graceSecsLeft !== null
-    ? `Grace ${Math.floor(card.graceSecsLeft / 60)}m ${card.graceSecsLeft % 60}s`
-    : card.sessionStart ? 'Grace closed' : null;
+  // Single state badge — one of: Not started / Grace / Live / Ended
+  function stateBadge() {
+    if (sessionEnded) return { label: 'Ended', bg: colors.neutralSoft, fg: colors.textMuted };
+    if (card.graceSecsLeft !== null) {
+      const m = Math.floor(card.graceSecsLeft / 60);
+      const s = card.graceSecsLeft % 60;
+      return { label: `Grace ${m}m ${s}s`, bg: colors.successSoft, fg: colors.success };
+    }
+    if (card.sessionStart) return { label: 'Live', bg: colors.dangerSoft, fg: colors.danger };
+    return { label: 'Not started', bg: colors.warningSoft, fg: colors.warning };
+  }
+
+  const badge = stateBadge();
+
+  // Present label: "3" for active only, "3 (+1 dropout)" when a dropout is present
+  const presentLabel = card.dropoutPresentCount > 0
+    ? `${card.presentCount} (+${card.dropoutPresentCount} dropout)`
+    : String(card.presentCount);
 
   return (
     <AnimatedPressable style={s.card} onPress={() => onPress(card.batch.id)} scaleTo={0.98}>
-      {/* Colour band */}
-      <View style={s.band}>
-        <View style={[s.bandSlice, { backgroundColor: colors.primary }]} />
-        <View style={[s.bandSlice, { backgroundColor: pctClr }]} />
-        <View style={[s.bandSlice, { backgroundColor: colors.primarySoft }]} />
-      </View>
-
       {/* Header */}
       <View style={s.cardHead}>
         <View style={{ flex: 1 }}>
           <Text style={s.cardTitle} numberOfLines={2}>{card.batch.name}</Text>
           <Text style={s.cardCode}>{card.batch.code}</Text>
         </View>
-        {sessionEnded ? (
-          <View style={s.endedPill}><Text style={s.endedTxt}>Session Ended</Text></View>
-        ) : card.graceSecsLeft !== null
-          ? <GracePill label={graceLabel!} />
-          : graceLabel
-            ? <View style={s.graceClosedPill}><Text style={s.graceClosedTxt}>{graceLabel}</Text></View>
-            : null}
+        <View style={[s.stateBadge, { backgroundColor: badge.bg }]}>
+          {badge.label === 'Live' && <View style={[s.liveDot, { backgroundColor: badge.fg }]} />}
+          <Text style={[s.stateBadgeTxt, { color: badge.fg }]}>{badge.label}</Text>
+        </View>
       </View>
 
       {/* Progress */}
-      <ProgressBar pct={pct} color={pctClr} />
+      {noStudents
+        ? <Text style={s.noStudentsTxt}>No students enrolled</Text>
+        : <ProgressBar pct={pct} color={pctClr} />
+      }
 
-      {/* Stats */}
-      <View style={s.statsRow}>
-        {([
-          { lbl: 'Enrolled', val: card.totalActive,  clr: colors.textSoft },
-          { lbl: 'Present',  val: card.presentCount, clr: colors.primary  },
-          { lbl: 'Absent',   val: absentCount,        clr: colors.danger   },
-          { lbl: 'Left',     val: card.leftCount,     clr: colors.neutral  },
-        ] as const).map(({ lbl, val, clr }) => (
-          <View key={lbl} style={s.chip}>
-            <Text style={[s.chipVal, { color: clr }]}>{val}</Text>
-            <Text style={s.chipLbl}>{lbl}</Text>
-          </View>
-        ))}
-      </View>
+      {/* Stats — no "Left" per spec (data kept, just not shown) */}
+      {!noStudents && (
+        <View style={s.statsRow}>
+          {([
+            { lbl: 'Enrolled', val: String(card.totalActive),  clr: colors.textSoft },
+            { lbl: 'Present',  val: presentLabel,              clr: colors.success  },
+            { lbl: 'Absent',   val: String(absentCount),       clr: colors.danger   },
+          ] as const).map(({ lbl, val, clr }) => (
+            <View key={lbl} style={s.chip}>
+              <Text style={[s.chipVal, { color: clr }]} numberOfLines={1}>{val}</Text>
+              <Text style={s.chipLbl}>{lbl}</Text>
+            </View>
+          ))}
+        </View>
+      )}
 
       {/* Footer */}
       <View style={s.cardFoot}>
         <Text style={s.sessionTxt} numberOfLines={1}>
           {card.sessionStart
-            ? `Started ${formatIst(card.sessionStart)}${card.elapsedSecs ? `  ·  ${fmtElapsed(card.elapsedSecs)}` : ''}`
-            : 'Not started — tap to begin'}
+            ? `${fmtSessionStart(card.sessionStart)}${card.elapsedSecs ? `  ·  ${fmtElapsed(card.elapsedSecs)}` : ''}`
+            : noStudents
+              ? 'No students enrolled'
+              : 'Not started — tap to begin'}
         </Text>
         {sessionEnded
           ? <Text style={s.endedHint}>View Attendance →</Text>
-          : <Text style={s.tapHint}>Mark →</Text>}
+          : !noStudents
+            ? <Text style={s.tapHint}>Mark Attendance</Text>
+            : null}
       </View>
     </AnimatedPressable>
   );
@@ -175,8 +201,9 @@ export default function DashboardScreen() {
     if (visible.length === 0) { setCards([]); return; }
 
     // ── Bulk query 1: all active member IDs for all visible batches ───────────
-    // Build a map of batchId → active members using the already-loaded cached list.
+    // Build a map of batchId → active + dropout members using the already-loaded cached list.
     const activeMembersByBatch = new Map<string, typeof cached.members>();
+    const dropoutMembersByBatch = new Map<string, typeof cached.members>();
     for (const batch of visible) {
       activeMembersByBatch.set(
         batch.id,
@@ -184,16 +211,23 @@ export default function DashboardScreen() {
           (m) => m.batchId === batch.id && (!m.status || m.status === 'active'),
         ),
       );
+      dropoutMembersByBatch.set(
+        batch.id,
+        cached.members.filter((m) => m.batchId === batch.id && m.status === 'dropout'),
+      );
     }
 
-    // All active member IDs across all batches — one todayPunchStates call.
+    // All active + dropout member IDs across all batches — one todayPunchStates call.
     const allActiveIds = [...activeMembersByBatch.values()].flatMap((ms) => ms.map((m) => m.id));
+    const allDropoutIds = [...dropoutMembersByBatch.values()].flatMap((ms) => ms.map((m) => m.id));
 
     // ── Bulk query 2: session start/end for all visible batches in one query ──
     const batchIds = visible.map((b) => b.id);
 
     const [allStates, sessionStateMap] = await Promise.all([
-      allActiveIds.length ? todayPunchStates(allActiveIds, today) : Promise.resolve(new Map()),
+      (allActiveIds.length + allDropoutIds.length) > 0
+        ? todayPunchStates([...allActiveIds, ...allDropoutIds], today)
+        : Promise.resolve(new Map()),
       batchSessionStates(batchIds, today),
     ]);
 
@@ -201,22 +235,27 @@ export default function DashboardScreen() {
     const result: BatchCard[] = [];
     for (const batch of visible) {
       const active     = activeMembersByBatch.get(batch.id) ?? [];
+      const dropouts   = dropoutMembersByBatch.get(batch.id) ?? [];
       const sessionSt  = sessionStateMap.get(batch.id);
       const sessionStart = sessionSt?.startedAt ?? null;
       const sessionEnd   = sessionSt?.endedAt   ?? null;
 
-      let presentCount = 0, leftCount = 0;
+      let presentCount = 0, leftCount = 0, dropoutPresentCount = 0;
       for (const m of active) {
         const s = allStates.get(m.id);
         if (s?.punchedIn && !s.anyPunchOut) presentCount++;
         if (s?.punchedOut) leftCount++;
+      }
+      for (const m of dropouts) {
+        const s = allStates.get(m.id);
+        if (s?.punchedIn) dropoutPresentCount++;
       }
 
       const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
       const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000 && sessionEnd === null;
       const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed!) / 1_000) : null;
       result.push({
-        batch, totalActive: active.length, presentCount, leftCount,
+        batch, totalActive: active.length, presentCount, leftCount, dropoutPresentCount,
         sessionStart, sessionEnd,
         graceOpen, graceSecsLeft,
         elapsedSecs: elapsed !== null ? Math.floor(elapsed / 1_000) : null,
@@ -310,20 +349,18 @@ const s = StyleSheet.create({
   sectionLbl:   { fontSize: 11, fontWeight: weight.heading, color: colors.textMuted, textTransform: 'uppercase', letterSpacing: 0.5, paddingHorizontal: spacing.h, paddingTop: 12, paddingBottom: 8 },
 
   card:         { backgroundColor: colors.card, marginHorizontal: spacing.h, marginBottom: spacing.v, borderRadius: radius.card, ...shadow.card, overflow: 'hidden' },
-  band:         { flexDirection: 'row', height: 5 },
-  bandSlice:    { flex: 1 },
   cardHead:     { flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: spacing.h, paddingTop: spacing.v, marginBottom: 10 },
   cardTitle:    { fontSize: 15, fontWeight: weight.heading, color: colors.text, flexShrink: 1 },
   cardCode:     { fontSize: 12, color: colors.textMuted, marginTop: 2 },
 
-  gracePill:       { flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: radius.pill, backgroundColor: colors.success, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8 },
-  graceDot:        { width: 6, height: 6, borderRadius: 3, backgroundColor: '#fff' },
-  graceTxt:        { color: '#fff', fontWeight: weight.label, fontSize: 11 },
-  graceClosedPill: { borderRadius: radius.pill, backgroundColor: colors.neutralSoft, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8 },
-  graceClosedTxt:  { color: colors.textMuted, fontWeight: weight.label, fontSize: 11 },
+  // Single state badge (replaces grace/ended/closed pills)
+  stateBadge:    { flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8, flexShrink: 0 },
+  stateBadgeTxt: { fontWeight: weight.label, fontSize: 11 },
+  liveDot:       { width: 6, height: 6, borderRadius: 3 },
 
-  progressTrack:{ height: 6, backgroundColor: colors.border, marginHorizontal: spacing.h, borderRadius: 3, marginBottom: spacing.v, overflow: 'hidden' },
-  progressFill: { height: 6, borderRadius: 3, width: '100%', transformOrigin: 'left' },
+  progressTrack:  { height: 6, backgroundColor: colors.border, marginHorizontal: spacing.h, borderRadius: 3, marginBottom: spacing.v, overflow: 'hidden' },
+  progressFill:   { height: 6, borderRadius: 3, width: '100%', transformOrigin: 'left' },
+  noStudentsTxt:  { fontSize: 12, color: colors.textFaint, marginHorizontal: spacing.h, marginBottom: spacing.v, fontStyle: 'italic' },
 
   statsRow:     { flexDirection: 'row', paddingHorizontal: spacing.h, marginBottom: spacing.v },
   chip:         { flex: 1, alignItems: 'center' },
@@ -332,10 +369,8 @@ const s = StyleSheet.create({
 
   cardFoot:     { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.bg, paddingTop: 8, paddingBottom: spacing.v, paddingHorizontal: spacing.h },
   sessionTxt:   { fontSize: 12, color: colors.textMuted, flexShrink: 1 },
-  tapHint:      { fontSize: 12, color: colors.primary, fontWeight: weight.label },
+  tapHint:      { fontSize: 12, color: '#ffffff', fontWeight: weight.heading, backgroundColor: colors.primary, paddingHorizontal: 10, paddingVertical: 4, borderRadius: radius.button },
 
-  endedPill:    { borderRadius: radius.pill, backgroundColor: colors.neutralSoft, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8 },
-  endedTxt:     { color: colors.textMuted, fontWeight: weight.label, fontSize: 11 },
   endedHint:    { fontSize: 12, color: colors.textMuted, fontWeight: weight.label },
 
   empty:        { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 14, paddingHorizontal: spacing.h },
