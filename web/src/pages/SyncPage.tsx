@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { CheckCircle2, AlertTriangle } from 'lucide-react';
 import { api } from '../api/client';
 import type { SyncStats } from '../api/types';
 import Badge from '../components/Badge';
@@ -6,31 +7,47 @@ import Spinner from '../components/Spinner';
 import styles from './SyncPage.module.css';
 
 export default function SyncPage() {
-  const { data: stats, isLoading: statsLoading } = useQuery<SyncStats>({
+  const { data: stats, isLoading: statsLoading, dataUpdatedAt } = useQuery<SyncStats>({
     queryKey: ['sync-stats'],
     queryFn: api.sync.stats,
     refetchInterval: 15_000,
   });
-  const { data: quarantined = [], isLoading: qLoading } = useQuery<unknown[]>({
+  const { data: quarantinedRaw = [], isLoading: qLoading } = useQuery<unknown[]>({
     queryKey: ['sync-quarantined'],
     queryFn: api.sync.quarantined,
+    refetchInterval: 30_000,
   });
+
+  const quarantined = quarantinedRaw as Record<string, string>[];
+
+  const lastUpdated = dataUpdatedAt
+    ? new Intl.DateTimeFormat('en-IN', {
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true,
+      }).format(dataUpdatedAt)
+    : null;
 
   return (
     <div className={styles.root}>
-      <h1 className={styles.heading}>Sync Status</h1>
-      <p className={styles.sub}>Live outbox health across all trainers</p>
+      <div className={styles.headerRow}>
+        <div>
+          <h1 className={styles.heading}>Sync Status</h1>
+          <p className={styles.sub}>
+            Live outbox health across all trainers
+            {lastUpdated && <span className={styles.refreshNote}> · updated {lastUpdated}</span>}
+          </p>
+        </div>
+      </div>
 
       {statsLoading
         ? <Spinner size={28} />
         : stats && (
           <div className={styles.statGrid}>
             {[
-              { label: 'Total events',  value: stats.total,       color: 'var(--primary)' },
-              { label: 'Synced',        value: stats.synced,      color: 'var(--success)' },
-              { label: 'Pending',       value: stats.pending,     color: 'var(--warning)' },
-              { label: 'Failed',        value: stats.failed,      color: 'var(--danger)'  },
-              { label: 'Quarantined',   value: stats.quarantined, color: '#7c3aed'        },
+              { label: 'Total events',  value: stats.total        ?? 0, color: 'var(--primary)' },
+              { label: 'Synced',        value: stats.synced       ?? 0, color: 'var(--success)' },
+              { label: 'Pending',       value: stats.pending      ?? 0, color: 'var(--warning)' },
+              { label: 'Failed',        value: stats.failed       ?? 0, color: 'var(--danger)'  },
+              { label: 'Quarantined',   value: stats.quarantined  ?? 0, color: '#7c3aed'        },
             ].map(({ label, value, color }) => (
               <div key={label} className={styles.statCard}>
                 <div className={styles.statVal} style={{ color }}>{value.toLocaleString()}</div>
@@ -46,27 +63,58 @@ export default function SyncPage() {
       {qLoading
         ? <Spinner />
         : quarantined.length === 0
-          ? <div className={styles.empty}>✅ No quarantined events — everything is healthy.</div>
+          ? (
+            <div className={styles.empty}>
+              <CheckCircle2 size={32} color="var(--success)" />
+              <span>No quarantined events — everything is healthy.</span>
+            </div>
+          )
           : (
             <div className={styles.tableWrap}>
               <table className={styles.table}>
                 <thead>
-                  <tr><th>Event ID</th><th>Member</th><th>Kind</th><th>Outcome</th><th>At</th></tr>
+                  <tr>
+                    <th>Event ID</th>
+                    <th>Member</th>
+                    <th>Kind</th>
+                    <th>Outcome</th>
+                    <th>Reason</th>
+                    <th>At (IST)</th>
+                  </tr>
                 </thead>
                 <tbody>
-                  {(quarantined as Record<string,string>[]).map((r, i) => (
+                  {quarantined.map((r, i) => (
                     <tr key={i}>
                       <td className={styles.mono}>{(r.id ?? r.eventId ?? '').slice(0, 8)}…</td>
-                      <td>{r.memberId ? (r.memberId as string).slice(0, 8) + '…' : '—'}</td>
+                      <td className={styles.mono}>{r.memberId ? (r.memberId).slice(0, 8) + '…' : '—'}</td>
                       <td><Badge label={r.kind ?? 'unknown'} /></td>
                       <td><Badge label="rejected" /></td>
-                      <td className={styles.mono}>{r.serverTimestamp ? new Date(r.serverTimestamp).toLocaleString('en-IN') : '—'}</td>
+                      <td style={{ color: 'var(--danger)', fontSize: '.8125rem' }}>
+                        {r.reason ?? r.rejectReason ?? '—'}
+                      </td>
+                      <td className={styles.mono}>
+                        {r.serverTimestamp
+                          ? new Date(r.serverTimestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+                          : r.at
+                            ? new Date(r.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+                            : '—'}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           )}
+
+      {!statsLoading && stats && (stats.failed ?? 0) > 0 && (
+        <div className={styles.alertBox}>
+          <AlertTriangle size={16} />
+          <span>
+            {stats.failed} event{stats.failed !== 1 ? 's' : ''} failed in the last 24 hours.
+            These may retry automatically; check back in a few minutes.
+          </span>
+        </div>
+      )}
     </div>
   );
 }

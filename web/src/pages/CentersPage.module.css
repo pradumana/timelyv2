@@ -8,8 +8,8 @@
 .cardTop { display: flex; align-items: center; gap: .625rem; }
 .codeChip { background: var(--primary-soft); color: var(--primary); font-size: .75rem; font-weight: 700; padding: .2rem .6rem; border-radius: 999px; flex-shrink: 0; }
 .name { font-weight: 600; font-size: .9375rem; color: var(--text); }
-.gps { font-size: .8125rem; color: var(--text-muted); }
+.gps { font-size: .8125rem; color: var(--text-muted); display: flex; align-items: center; gap: .3rem; }
 .geofence { color: var(--text-faint); }
-.editBtn { align-self: flex-start; background: none; border: 1.5px solid var(--border); color: var(--text-muted); font-size: .8125rem; font-weight: 600; padding: .3rem .75rem; border-radius: 7px; cursor: pointer; margin-top: .25rem; transition: border-color .15s, color .15s; }
+.editBtn { align-self: flex-start; background: none; border: 1.5px solid var(--border); color: var(--text-muted); font-size: .8125rem; font-weight: 600; padding: .3rem .75rem; border-radius: 7px; cursor: pointer; margin-top: .25rem; transition: border-color .15s, color .15s; display: flex; align-items: center; }
 .editBtn:hover { border-color: var(--primary); color: var(--primary); }
 .empty { color: var(--text-faint); font-size: .9375rem; padding: 1rem 0; }

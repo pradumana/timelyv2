@@ -287,6 +287,26 @@ public static class AdminEndpoints
                     center.GeofenceRadiusMeters));
         });
 
+        group.MapPatch("/centers/{centerId:guid}", async (
+            Guid centerId, CreateCenterRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var center = await db.Centers.SingleOrDefaultAsync(c => c.TenantId == tenantId && c.Id == centerId, ct);
+            if (center is null) return Results.NotFound();
+            var code = req?.Code?.Trim();
+            var name = req?.Name?.Trim();
+            if (!string.IsNullOrWhiteSpace(code)) center.Code = code;
+            if (!string.IsNullOrWhiteSpace(name)) center.Name = name;
+            if (req?.Latitude is { } lat) center.Latitude = lat;
+            if (req?.Longitude is { } lon) center.Longitude = lon;
+            if (req?.GeofenceRadiusMeters is { } rad) center.GeofenceRadiusMeters = rad;
+            center.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new CenterDto(center.Id, center.Code, center.Name,
+                center.Latitude, center.Longitude, center.GeofenceRadiusMeters));
+        });
+
         // ── Batches ──────────────────────────────────────────────────────────────
         // Aggregates (member/trainer counts) translate to correlated subqueries —
         // one SQL statement, no N+1, no client-side loop over batches.

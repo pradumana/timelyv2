@@ -16,6 +16,7 @@
 
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { Download } from 'lucide-react';
 import { api } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import type { BatchRow, AttendanceReport, AttendanceSummary, MemberPage } from '../api/types';
@@ -261,7 +262,7 @@ export default function BatchTrackerPage() {
         </div>
         {selectedBatch && studentRows.length > 0 && (
           <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={handleDownload}>
-            ⬇ Download CSV
+            <Download size={15} style={{ marginRight: 6 }} />Download CSV
           </button>
         )}
       </div>

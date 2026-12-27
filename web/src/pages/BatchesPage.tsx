@@ -1,21 +1,33 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Pencil, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { BatchRow, MemberPage, CenterDto } from '../api/types';
+import type { BatchRow, MemberPage, MemberRow, CenterDto } from '../api/types';
 import Badge from '../components/Badge';
 import Modal from '../components/Modal';
 import Spinner from '../components/Spinner';
 import fStyles from '../components/FormField.module.css';
 import styles from './BatchesPage.module.css';
 
+function extractError(e: unknown): string {
+  return (e as { response?: { data?: { error?: string } }; message?: string })
+    ?.response?.data?.error ?? (e as Error)?.message ?? 'An error occurred';
+}
+
 export default function BatchesPage() {
   const qc = useQueryClient();
   const [selected, setSelected] = useState<BatchRow | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
+  const [editingBatch, setEditingBatch] = useState<BatchRow | null>(null);
+  const [editingMember, setEditingMember] = useState<MemberRow | null>(null);
   const [form, setForm] = useState({ code: '', name: '', centerId: '', startsOn: '', endsOn: '' });
+  const [editBatchForm, setEditBatchForm] = useState({ name: '', centerId: '', startsOn: '', endsOn: '' });
   const [memberForm, setMemberForm] = useState({ code: '', firstName: '', lastName: '', status: 'active' });
+  const [editMemberForm, setEditMemberForm] = useState({ firstName: '', lastName: '', status: 'active' });
   const [formErr, setFormErr] = useState('');
+  const [editBatchErr, setEditBatchErr] = useState('');
+  const [editMemberErr, setEditMemberErr] = useState('');
 
   const { data: batches = [], isLoading } = useQuery<BatchRow[]>({
     queryKey: ['batches'],
@@ -31,16 +43,74 @@ export default function BatchesPage() {
     enabled: !!selected,
   });
 
+  function validateCreateForm() {
+    if (!form.code.trim()) return 'Batch code is required.';
+    if (!form.name.trim()) return 'Name is required.';
+    if (!form.centerId) return 'Center is required.';
+    if (!form.startsOn) return 'Start date is required.';
+    return '';
+  }
+
   const createBatch = useMutation({
-    mutationFn: () => api.batches.create({ ...form, centerId: form.centerId }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['batches'] }); setShowCreate(false); setForm({ code: '', name: '', centerId: '', startsOn: '', endsOn: '' }); },
-    onError: (e: Error) => setFormErr(e.message),
+    mutationFn: () => {
+      const err = validateCreateForm();
+      if (err) return Promise.reject(new Error(err));
+      return api.batches.create({ ...form, centerId: form.centerId });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['batches'] });
+      setShowCreate(false);
+      setForm({ code: '', name: '', centerId: '', startsOn: '', endsOn: '' });
+      setFormErr('');
+    },
+    onError: (e: unknown) => setFormErr(extractError(e)),
+  });
+
+  const updateBatch = useMutation({
+    mutationFn: () => {
+      if (!editBatchForm.name.trim()) return Promise.reject(new Error('Name is required.'));
+      return api.batches.update(editingBatch!.id, {
+        name: editBatchForm.name.trim() || undefined,
+        centerId: editBatchForm.centerId || undefined,
+        startsOn: editBatchForm.startsOn || undefined,
+        endsOn: editBatchForm.endsOn || undefined,
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['batches'] });
+      setEditingBatch(null);
+      setEditBatchErr('');
+    },
+    onError: (e: unknown) => setEditBatchErr(extractError(e)),
   });
 
   const addMember = useMutation({
     mutationFn: () => api.batches.addMember(selected!.id, memberForm),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['batch-members', selected?.id] }); setShowAddMember(false); setMemberForm({ code: '', firstName: '', lastName: '', status: 'active' }); },
-    onError: (e: Error) => setFormErr(e.message),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['batch-members', selected?.id] });
+      qc.invalidateQueries({ queryKey: ['batches'] });
+      setShowAddMember(false);
+      setMemberForm({ code: '', firstName: '', lastName: '', status: 'active' });
+      setFormErr('');
+    },
+    onError: (e: unknown) => setFormErr(extractError(e)),
+  });
+
+  const updateMember = useMutation({
+    mutationFn: () => {
+      if (!editMemberForm.firstName.trim()) return Promise.reject(new Error('First name is required.'));
+      return api.members.update(editingMember!.id, {
+        firstName: editMemberForm.firstName.trim() || undefined,
+        lastName: editMemberForm.lastName || undefined,
+        status: editMemberForm.status || undefined,
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['batch-members', selected?.id] });
+      setEditingMember(null);
+      setEditMemberErr('');
+    },
+    onError: (e: unknown) => setEditMemberErr(extractError(e)),
   });
 
   if (isLoading) return <div className={styles.center}><Spinner size={32} /></div>;
@@ -53,8 +123,13 @@ export default function BatchesPage() {
             <h1 className={styles.heading}>Batches</h1>
             <p className={styles.sub}>{batches.length} batch{batches.length !== 1 ? 'es' : ''}</p>
           </div>
-          <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => setShowCreate(true)}>+ New batch</button>
+          <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowCreate(true); setFormErr(''); }}>+ New batch</button>
         </div>
+
+        {batches.length === 0 && (
+          <p className={styles.empty}>No batches yet. Create your first batch.</p>
+        )}
+
         <div className={styles.list}>
           {batches.map(b => (
             <div
@@ -70,6 +145,18 @@ export default function BatchesPage() {
                 <span>{b.centerName}</span>
                 <span className={styles.chip}>{b.memberCount} members</span>
                 <span className={styles.chip}>{b.trainerCount} trainers</span>
+                <button
+                  className={styles.editRowBtn}
+                  title="Edit batch"
+                  onClick={e => {
+                    e.stopPropagation();
+                    setEditingBatch(b);
+                    setEditBatchForm({ name: b.name, centerId: b.centerId, startsOn: b.startsOn, endsOn: b.endsOn ?? '' });
+                    setEditBatchErr('');
+                  }}
+                >
+                  <Pencil size={13} />
+                </button>
               </div>
             </div>
           ))}
@@ -81,11 +168,15 @@ export default function BatchesPage() {
           <div className={styles.panelHeader}>
             <div>
               <div className={styles.panelTitle}>{selected.name}</div>
-              <div className={styles.panelSub}>{selected.code} · {selected.centerName}</div>
+              <div className={styles.panelSub}>
+                {selected.code} · {selected.centerName} · {members?.total ?? 0} members
+              </div>
             </div>
             <div style={{ display: 'flex', gap: '.5rem' }}>
               <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowAddMember(true); setFormErr(''); }}>+ Add member</button>
-              <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => setSelected(null)}>✕</button>
+              <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => setSelected(null)}>
+                <X size={16} />
+              </button>
             </div>
           </div>
 
@@ -98,6 +189,17 @@ export default function BatchesPage() {
                     <div className={styles.memberName}>{m.firstName} {m.lastName ?? ''}</div>
                     <div className={styles.memberCode}>{m.code}</div>
                     <Badge label={m.status ?? 'active'} />
+                    <button
+                      className={styles.memberEditBtn}
+                      title="Edit member"
+                      onClick={() => {
+                        setEditingMember(m);
+                        setEditMemberForm({ firstName: m.firstName, lastName: m.lastName ?? '', status: m.status ?? 'active' });
+                        setEditMemberErr('');
+                      }}
+                    >
+                      <Pencil size={13} />
+                    </button>
                   </div>
                 ))}
                 {members?.items.length === 0 && <p className={styles.empty}>No members yet</p>}
@@ -117,7 +219,12 @@ export default function BatchesPage() {
           ].map(({ key, label, type = 'text' }) => (
             <div key={key} className={fStyles.field}>
               <label className={fStyles.label}>{label}</label>
-              <input className={fStyles.input} type={type} value={(form as Record<string,string>)[key]} onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))} />
+              <input
+                className={fStyles.input}
+                type={type}
+                value={(form as Record<string, string>)[key]}
+                onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))}
+              />
             </div>
           ))}
           <div className={fStyles.field}>
@@ -137,6 +244,41 @@ export default function BatchesPage() {
         </Modal>
       )}
 
+      {/* Edit batch modal */}
+      {editingBatch && (
+        <Modal title={`Edit — ${editingBatch.name}`} onClose={() => setEditingBatch(null)}>
+          {[
+            { key: 'name',     label: 'Name' },
+            { key: 'startsOn', label: 'Start date', type: 'date' },
+            { key: 'endsOn',   label: 'End date (optional)', type: 'date' },
+          ].map(({ key, label, type = 'text' }) => (
+            <div key={key} className={fStyles.field}>
+              <label className={fStyles.label}>{label}</label>
+              <input
+                className={fStyles.input}
+                type={type}
+                value={(editBatchForm as Record<string, string>)[key]}
+                onChange={e => setEditBatchForm(f => ({ ...f, [key]: e.target.value }))}
+              />
+            </div>
+          ))}
+          <div className={fStyles.field}>
+            <label className={fStyles.label}>Center</label>
+            <select className={fStyles.select} value={editBatchForm.centerId} onChange={e => setEditBatchForm(f => ({ ...f, centerId: e.target.value }))}>
+              <option value="">Keep current…</option>
+              {centers.map(c => <option key={c.id} value={c.id}>{c.name} ({c.code})</option>)}
+            </select>
+          </div>
+          {editBatchErr && <p style={{ color: 'var(--danger)', fontSize: '.8125rem' }}>{editBatchErr}</p>}
+          <div className={fStyles.btnRow}>
+            <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => setEditingBatch(null)}>Cancel</button>
+            <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} disabled={updateBatch.isPending} onClick={() => updateBatch.mutate()}>
+              {updateBatch.isPending ? 'Saving…' : 'Save changes'}
+            </button>
+          </div>
+        </Modal>
+      )}
+
       {/* Add member modal */}
       {showAddMember && (
         <Modal title={`Add member to ${selected?.name}`} onClose={() => setShowAddMember(false)}>
@@ -147,13 +289,17 @@ export default function BatchesPage() {
           ].map(({ key, label }) => (
             <div key={key} className={fStyles.field}>
               <label className={fStyles.label}>{label}</label>
-              <input className={fStyles.input} value={(memberForm as Record<string,string>)[key]} onChange={e => setMemberForm(f => ({ ...f, [key]: e.target.value }))} />
+              <input
+                className={fStyles.input}
+                value={(memberForm as Record<string, string>)[key]}
+                onChange={e => setMemberForm(f => ({ ...f, [key]: e.target.value }))}
+              />
             </div>
           ))}
           <div className={fStyles.field}>
             <label className={fStyles.label}>Status</label>
             <select className={fStyles.select} value={memberForm.status} onChange={e => setMemberForm(f => ({ ...f, status: e.target.value }))}>
-              {['active','dropout','transferred','completed'].map(s => <option key={s} value={s}>{s}</option>)}
+              {['active', 'dropout', 'transferred', 'completed'].map(s => <option key={s} value={s}>{s}</option>)}
             </select>
           </div>
           {formErr && <p style={{ color: 'var(--danger)', fontSize: '.8125rem' }}>{formErr}</p>}
@@ -161,6 +307,38 @@ export default function BatchesPage() {
             <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => setShowAddMember(false)}>Cancel</button>
             <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} disabled={addMember.isPending} onClick={() => addMember.mutate()}>
               {addMember.isPending ? 'Adding…' : 'Add member'}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* Edit member modal */}
+      {editingMember && (
+        <Modal title={`Edit — ${editingMember.firstName} ${editingMember.lastName ?? ''}`} onClose={() => setEditingMember(null)}>
+          {[
+            { key: 'firstName', label: 'First name' },
+            { key: 'lastName',  label: 'Last name (optional)' },
+          ].map(({ key, label }) => (
+            <div key={key} className={fStyles.field}>
+              <label className={fStyles.label}>{label}</label>
+              <input
+                className={fStyles.input}
+                value={(editMemberForm as Record<string, string>)[key]}
+                onChange={e => setEditMemberForm(f => ({ ...f, [key]: e.target.value }))}
+              />
+            </div>
+          ))}
+          <div className={fStyles.field}>
+            <label className={fStyles.label}>Status</label>
+            <select className={fStyles.select} value={editMemberForm.status} onChange={e => setEditMemberForm(f => ({ ...f, status: e.target.value }))}>
+              {['active', 'dropout', 'transferred', 'completed'].map(s => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </div>
+          {editMemberErr && <p style={{ color: 'var(--danger)', fontSize: '.8125rem' }}>{editMemberErr}</p>}
+          <div className={fStyles.btnRow}>
+            <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => setEditingMember(null)}>Cancel</button>
+            <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} disabled={updateMember.isPending} onClick={() => updateMember.mutate()}>
+              {updateMember.isPending ? 'Saving…' : 'Save changes'}
             </button>
           </div>
         </Modal>

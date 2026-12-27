@@ -72,15 +72,19 @@ export const api = {
   centers: {
     list:   () => http.get('/v1/admin/centers').then(r => r.data),
     create: (body: unknown) => http.post('/v1/admin/centers', body).then(r => r.data),
-    update: (id: string, body: unknown) => http.put(`/v1/admin/centers/${id}`, body).then(r => r.data),
+    update: (id: string, body: unknown) => http.patch(`/v1/admin/centers/${id}`, body).then(r => r.data),
   },
   batches: {
     list:          () => http.get('/v1/admin/batches').then(r => r.data),
     create:        (body: unknown) => http.post('/v1/admin/batches', body).then(r => r.data),
+    update:        (id: string, body: unknown) => http.patch(`/v1/admin/batches/${id}`, body).then(r => r.data),
     members:       (batchId: string, page = 1, pageSize = 100) =>
       http.get(`/v1/admin/batches/${batchId}/members`, { params: { page, pageSize } }).then(r => r.data),
     addMember:     (batchId: string, body: unknown) =>
       http.post(`/v1/admin/batches/${batchId}/members`, body).then(r => r.data),
+  },
+  members: {
+    update: (id: string, body: unknown) => http.patch(`/v1/admin/members/${id}`, body).then(r => r.data),
   },
   attendance: {
     report: (params: { batchId?: string; from?: string; to?: string; page?: number; pageSize?: number }) =>

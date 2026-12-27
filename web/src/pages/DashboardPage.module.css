@@ -14,4 +14,9 @@
 .barTrack { flex: 1; height: 8px; background: var(--border); border-radius: 4px; overflow: hidden; }
 .barFill { height: 100%; border-radius: 4px; transition: width .4s; }
 .distPct { width: 36px; text-align: right; font-size: .8125rem; font-weight: 600; color: var(--text-muted); }
-.alertBox { background: var(--warning-soft); border: 1px solid #fcd34d; border-radius: 10px; padding: .875rem 1rem; display: flex; gap: .625rem; font-size: .875rem; color: #92400e; }
+.alertBox { background: var(--warning-soft); border: 1px solid #fcd34d; border-radius: 10px; padding: .875rem 1rem; display: flex; align-items: center; gap: .625rem; font-size: .875rem; color: #92400e; }
+.quickGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 1rem; margin-top: .75rem; }
+.quickCard { background: var(--card); border-radius: 12px; padding: 1.25rem; display: flex; flex-direction: column; align-items: flex-start; gap: .75rem; box-shadow: 0 1px 4px rgba(0,0,0,.06); text-decoration: none; color: var(--text); transition: box-shadow .15s, transform .15s; }
+.quickCard:hover { box-shadow: 0 4px 12px rgba(0,0,0,.1); transform: translateY(-2px); }
+.quickIcon { width: 44px; height: 44px; border-radius: 10px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.quickLabel { font-size: .9375rem; font-weight: 600; color: var(--text); }

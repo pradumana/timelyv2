@@ -15,5 +15,7 @@
 .chipX { background: none; border: none; color: var(--primary); cursor: pointer; font-size: .6875rem; padding: 0 0 0 .125rem; line-height: 1; }
 .chipX:hover { color: var(--danger); }
 .none { font-size: .8125rem; color: var(--text-faint); }
-.assignBtn { background: none; border: 1.5px solid var(--primary); color: var(--primary); font-size: .8125rem; font-weight: 600; padding: .375rem .75rem; border-radius: 8px; cursor: pointer; align-self: flex-start; transition: background .15s; }
+.assignBtn { background: none; border: 1.5px solid var(--primary); color: var(--primary); font-size: .8125rem; font-weight: 600; padding: .375rem .75rem; border-radius: 8px; cursor: pointer; align-self: flex-start; transition: background .15s; display: flex; align-items: center; }
 .assignBtn:hover { background: var(--primary-soft); }
+.deleteBtn { background: none; border: 1.5px solid var(--border); color: var(--text-muted); border-radius: 7px; padding: .3rem .4rem; cursor: pointer; display: flex; align-items: center; flex-shrink: 0; transition: border-color .15s, color .15s; }
+.deleteBtn:hover { border-color: var(--danger); color: var(--danger); }

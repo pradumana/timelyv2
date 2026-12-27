@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { MapPin, Pencil } from 'lucide-react';
 import { api } from '../api/client';
 import type { CenterDto } from '../api/types';
 import Modal from '../components/Modal';
@@ -13,6 +14,29 @@ type CenterForm = {
 };
 
 const EMPTY: CenterForm = { code: '', name: '', latitude: '', longitude: '', geofenceRadiusMeters: '' };
+
+function extractError(e: unknown): string {
+  return (e as { response?: { data?: { error?: string } }; message?: string })
+    ?.response?.data?.error ?? (e as Error)?.message ?? 'An error occurred';
+}
+
+function validateForm(form: CenterForm): string {
+  if (!form.code.trim()) return 'Center code is required.';
+  if (!form.name.trim()) return 'Name is required.';
+  if (form.latitude) {
+    const lat = parseFloat(form.latitude);
+    if (isNaN(lat) || lat < -90 || lat > 90) return 'Latitude must be between -90 and 90.';
+  }
+  if (form.longitude) {
+    const lon = parseFloat(form.longitude);
+    if (isNaN(lon) || lon < -180 || lon > 180) return 'Longitude must be between -180 and 180.';
+  }
+  if (form.geofenceRadiusMeters) {
+    const r = parseFloat(form.geofenceRadiusMeters);
+    if (isNaN(r) || r < 10 || r > 100000) return 'Geofence radius must be between 10 and 100,000 metres.';
+  }
+  return '';
+}
 
 export default function CentersPage() {
   const qc = useQueryClient();
@@ -49,15 +73,23 @@ export default function CentersPage() {
   }
 
   const create = useMutation({
-    mutationFn: () => api.centers.create(formPayload()),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['centers'] }); setShowCreate(false); },
-    onError: (e: Error) => setErr(e.message),
+    mutationFn: () => {
+      const validationErr = validateForm(form);
+      if (validationErr) return Promise.reject(new Error(validationErr));
+      return api.centers.create(formPayload());
+    },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['centers'] }); setShowCreate(false); setErr(''); },
+    onError: (e: unknown) => setErr(extractError(e)),
   });
 
   const update = useMutation({
-    mutationFn: () => api.centers.update(editing!.id, formPayload()),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['centers'] }); setEditing(null); },
-    onError: (e: Error) => setErr(e.message),
+    mutationFn: () => {
+      const validationErr = validateForm(form);
+      if (validationErr) return Promise.reject(new Error(validationErr));
+      return api.centers.update(editing!.id, formPayload());
+    },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['centers'] }); setEditing(null); setErr(''); },
+    onError: (e: unknown) => setErr(extractError(e)),
   });
 
   if (isLoading) return <div className={styles.center}><Spinner size={32} /></div>;
@@ -81,13 +113,16 @@ export default function CentersPage() {
             </div>
             {(c.latitude != null && c.longitude != null) && (
               <div className={styles.gps}>
-                📍 {c.latitude.toFixed(5)}, {c.longitude.toFixed(5)}
+                <MapPin size={13} style={{ flexShrink: 0 }} />
+                {c.latitude.toFixed(5)}, {c.longitude.toFixed(5)}
                 {c.geofenceRadiusMeters != null && (
                   <span className={styles.geofence}> · {c.geofenceRadiusMeters}m fence</span>
                 )}
               </div>
             )}
-            <button className={styles.editBtn} onClick={() => openEdit(c)}>Edit</button>
+            <button className={styles.editBtn} onClick={() => openEdit(c)}>
+              <Pencil size={13} style={{ marginRight: 4 }} />Edit
+            </button>
           </div>
         ))}
         {centers.length === 0 && <p className={styles.empty}>No centers yet.</p>}

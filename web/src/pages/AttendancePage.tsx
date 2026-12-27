@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { Download } from 'lucide-react';
 import { api } from '../api/client';
 import type { AttendanceReport, BatchRow } from '../api/types';
 import Badge from '../components/Badge';
@@ -39,13 +40,39 @@ export default function AttendancePage() {
   const [from,    setFrom]    = useState(daysAgo(7));
   const [to,      setTo]      = useState(today());
   const [page,    setPage]    = useState(1);
+  const [dateErr, setDateErr] = useState('');
 
-  const { data: batches = [] } = useQuery<BatchRow[]>({ queryKey: ['batches'], queryFn: api.batches.list });
+  const { data: batches = [], isLoading: batchesLoading } = useQuery<BatchRow[]>({
+    queryKey: ['batches'],
+    queryFn: api.batches.list,
+  });
+
+  function handleFromChange(val: string) {
+    setFrom(val);
+    setPage(1);
+    if (val && to && val > to) {
+      setDateErr('From date cannot be after To date.');
+    } else {
+      setDateErr('');
+    }
+  }
+
+  function handleToChange(val: string) {
+    setTo(val);
+    setPage(1);
+    if (from && val && from > val) {
+      setDateErr('From date cannot be after To date.');
+    } else {
+      setDateErr('');
+    }
+  }
+
+  const isDateValid = !dateErr && !!from && !!to;
 
   const { data: report, isLoading, error } = useQuery<AttendanceReport>({
     queryKey: ['attendance', batchId, from, to, page],
     queryFn: () => api.attendance.report({ batchId: batchId || undefined, from, to, page }),
-    enabled: true,
+    enabled: isDateValid,
   });
 
   const pageSize = report?.pageSize ?? 50;
@@ -59,7 +86,9 @@ export default function AttendancePage() {
           <p className={styles.sub}>Filter and export attendance records</p>
         </div>
         {report && report.rows.length > 0 && (
-          <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => exportCsv(report)}>⬇ Export CSV</button>
+          <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => exportCsv(report)}>
+            <Download size={15} style={{ marginRight: 6 }} />Export CSV
+          </button>
         )}
       </div>
 
@@ -67,20 +96,26 @@ export default function AttendancePage() {
       <div className={styles.filters}>
         <div className={fStyles.field} style={{ flex: 2 }}>
           <label className={fStyles.label}>Batch</label>
-          <select className={fStyles.select} value={batchId} onChange={e => { setBatchId(e.target.value); setPage(1); }}>
-            <option value="">All batches</option>
-            {batches.map(b => <option key={b.id} value={b.id}>{b.name} ({b.code})</option>)}
-          </select>
+          {batchesLoading
+            ? <div style={{ height: 40, display: 'flex', alignItems: 'center' }}><Spinner size={18} /></div>
+            : (
+              <select className={fStyles.select} value={batchId} onChange={e => { setBatchId(e.target.value); setPage(1); }}>
+                <option value="">All batches</option>
+                {batches.map(b => <option key={b.id} value={b.id}>{b.name} ({b.code})</option>)}
+              </select>
+            )}
         </div>
         <div className={fStyles.field}>
           <label className={fStyles.label}>From</label>
-          <input className={fStyles.input} type="date" value={from} onChange={e => { setFrom(e.target.value); setPage(1); }} />
+          <input className={fStyles.input} type="date" value={from} onChange={e => handleFromChange(e.target.value)} />
         </div>
         <div className={fStyles.field}>
           <label className={fStyles.label}>To</label>
-          <input className={fStyles.input} type="date" value={to} onChange={e => { setTo(e.target.value); setPage(1); }} />
+          <input className={fStyles.input} type="date" value={to} onChange={e => handleToChange(e.target.value)} />
         </div>
       </div>
+
+      {dateErr && <p style={{ color: 'var(--danger)', fontSize: '.875rem', marginBottom: '.75rem' }}>{dateErr}</p>}
 
       {isLoading && <div className={styles.center}><Spinner size={28} /></div>}
       {error && <p style={{ color: 'var(--danger)' }}>Could not load attendance data.</p>}
