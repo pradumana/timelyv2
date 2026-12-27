@@ -61,7 +61,7 @@ jobs:
       # ── 4. Install JS dependencies ────────────────────────────────────────────
       - name: Install npm dependencies
         working-directory: ${{ env.APP_DIR }}
-        run: npm ci --prefer-offline
+        run: npm ci --prefer-offline --legacy-peer-deps
 
       # ── 5. Compute versionCode from git commit count ──────────────────────────
       # versionCode = total commit count + manual offset input.

@@ -62,7 +62,7 @@ jobs:
       # ── 4. Install npm dependencies ────────────────────────────────────────────
       - name: Install npm dependencies
         working-directory: ${{ env.APP_DIR }}
-        run: npm ci --prefer-offline
+        run: npm ci --prefer-offline --legacy-peer-deps
 
       # ── 5. Compute build number ────────────────────────────────────────────────
       - name: Compute build number

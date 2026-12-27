@@ -47,7 +47,7 @@ jobs:
 
       - name: Install npm dependencies
         working-directory: ${{ env.APP_DIR }}
-        run: npm ci --prefer-offline
+        run: npm ci --prefer-offline --legacy-peer-deps
 
       - name: Compute versionCode
         id: version
@@ -136,7 +136,7 @@ jobs:
 
       - name: Install npm dependencies
         working-directory: ${{ env.APP_DIR }}
-        run: npm ci --prefer-offline
+        run: npm ci --prefer-offline --legacy-peer-deps
 
       - name: Compute build number
         id: version
