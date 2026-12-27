@@ -70,17 +70,31 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
 
 // ── Photo storage ────────────────────────────────────────────────────────────
 var photoProvider = builder.Configuration["Photos:Provider"] ?? "local";
-if (photoProvider.Equals("supabase", StringComparison.OrdinalIgnoreCase))
+
+// Auto-detect Supabase: if Provider=s3 but the ServiceUrl contains supabase.co,
+// use the REST API automatically — the S3 compat keys rotate and expire, but
+// the service_role JWT (from Photos:Supabase:ServiceRoleKey) never does.
+var s3ServiceUrl = builder.Configuration["Photos:S3:ServiceUrl"] ?? "";
+var isSupabaseS3 = s3ServiceUrl.Contains("supabase.co", StringComparison.OrdinalIgnoreCase);
+
+if (photoProvider.Equals("supabase", StringComparison.OrdinalIgnoreCase) || isSupabaseS3)
 {
+    // Supabase REST API path — works with both explicit "supabase" provider
+    // and auto-detected "s3" pointing at a supabase.co endpoint.
+    var projectUrl = builder.Configuration["Photos:Supabase:ProjectUrl"]
+        ?? (isSupabaseS3 ? s3ServiceUrl.Split("/storage")[0] : "");
+    var serviceKey = builder.Configuration["Photos:Supabase:ServiceRoleKey"] ?? "";
+    if (string.IsNullOrEmpty(serviceKey))
+        throw new InvalidOperationException(
+            "Photos:Supabase:ServiceRoleKey is required for Supabase storage");
     var sbOpts = new SupabaseRestPhotoOptions
     {
-        ProjectUrl     = builder.Configuration["Photos:Supabase:ProjectUrl"]   ?? "",
-        ServiceRoleKey = builder.Configuration["Photos:Supabase:ServiceRoleKey"] ?? "",
-        Bucket         = builder.Configuration["Photos:Supabase:Bucket"]       ?? "timely-photos",
+        ProjectUrl     = projectUrl,
+        ServiceRoleKey = serviceKey,
+        Bucket         = builder.Configuration["Photos:Supabase:Bucket"]
+                      ?? builder.Configuration["Photos:S3:Bucket"]
+                      ?? "timely-photos",
     };
-    if (string.IsNullOrEmpty(sbOpts.ProjectUrl) || string.IsNullOrEmpty(sbOpts.ServiceRoleKey))
-        throw new InvalidOperationException(
-            "Photos:Supabase:ProjectUrl and Photos:Supabase:ServiceRoleKey are required when Photos:Provider=supabase");
     builder.Services.AddSingleton(sbOpts);
     builder.Services.AddSingleton<IPhotoService, SupabaseRestPhotoService>();
 }
