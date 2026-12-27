@@ -199,25 +199,28 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                       $"${b+11},${b+12},${b+13},${b+14}," +
                       $"${b+15},${b+16},${b+17},${b+18})");
 
+            // Npgsql positional parameters: SQL uses $1,$2,... so parameter
+            // objects must have an empty name (positional), not "p1","p2"
+            // (named). Named params use @name syntax; $n uses positional.
             parms.AddRange([
-                new($"p{b+1}",  e.Id),
-                new($"p{b+2}",  tenantId),
-                new($"p{b+3}",  userId),
-                new($"p{b+4}",  (object?)e.MemberId ?? DBNull.Value),
-                new($"p{b+5}",  (object?)e.BatchId  ?? DBNull.Value),
-                new($"p{b+6}",  (object?)e.CenterId ?? DBNull.Value),
-                new($"p{b+7}",  e.Kind),
-                new($"p{b+8}",  e.ClientTimestamp),
-                new($"p{b+9}",  serverTs),
-                new($"p{b+10}", istDay),
-                new($"p{b+11}", (object?)e.Latitude           ?? DBNull.Value),
-                new($"p{b+12}", (object?)e.Longitude          ?? DBNull.Value),
-                new($"p{b+13}", (object?)e.GpsAccuracyMeters  ?? DBNull.Value),
-                new($"p{b+14}", (object?)e.PhotoObjectKey      ?? DBNull.Value),
-                new($"p{b+15}", (object?)e.Reason              ?? DBNull.Value),
-                new($"p{b+16}", e.Source),
-                new($"p{b+17}", e.IdempotencyKey!),
-                new($"p{b+18}", serverTs),
+                new NpgsqlParameter { Value = e.Id },
+                new NpgsqlParameter { Value = tenantId },
+                new NpgsqlParameter { Value = userId },
+                new NpgsqlParameter { Value = (object?)e.MemberId ?? DBNull.Value },
+                new NpgsqlParameter { Value = (object?)e.BatchId  ?? DBNull.Value },
+                new NpgsqlParameter { Value = (object?)e.CenterId ?? DBNull.Value },
+                new NpgsqlParameter { Value = e.Kind },
+                new NpgsqlParameter { Value = e.ClientTimestamp },
+                new NpgsqlParameter { Value = serverTs },
+                new NpgsqlParameter { Value = istDay },
+                new NpgsqlParameter { Value = (object?)e.Latitude          ?? DBNull.Value },
+                new NpgsqlParameter { Value = (object?)e.Longitude         ?? DBNull.Value },
+                new NpgsqlParameter { Value = (object?)e.GpsAccuracyMeters ?? DBNull.Value },
+                new NpgsqlParameter { Value = (object?)e.PhotoObjectKey    ?? DBNull.Value },
+                new NpgsqlParameter { Value = (object?)e.Reason            ?? DBNull.Value },
+                new NpgsqlParameter { Value = e.Source },
+                new NpgsqlParameter { Value = e.IdempotencyKey! },
+                new NpgsqlParameter { Value = serverTs },
             ]);
         }
 
