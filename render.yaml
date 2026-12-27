@@ -43,11 +43,16 @@ services:
       - key: Photos__S3__ForcePathStyle
         value: "true"
       - key: Photos__S3__Region
-        value: eu-west-2
+        value: us-east-1
       - key: Photos__S3__AccessKey
         sync: false
       - key: Photos__S3__SecretKey
         sync: false
+      # ServiceRoleKey triggers auto-detect: when S3 ServiceUrl is supabase.co,
+      # the backend switches to the REST API instead of S3 compat (which needs
+      # rotating keys). This key never expires.
+      - key: Photos__Supabase__ServiceRoleKey
+        value: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhrdWJ3ZHpna2xia2htaWxvdm9wIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NzQ0MDg2MSwiZXhwIjoyMTEzMDE2ODYxfQ.VnNyZEnl7zaiJy_WKv3j3W8d2u3_W78fb6xEN4pbnJs
       - key: Seed__Enabled
         value: "false"
       - key: Seed__TrainerPassword
