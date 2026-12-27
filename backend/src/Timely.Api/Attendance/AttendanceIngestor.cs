@@ -194,33 +194,35 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             var (_, e) = accepted[r];
             var b = r * ColCount;
             if (r > 0) sb.Append(',');
-            sb.Append($"(${b+1},${b+2},${b+3},${b+4},${b+5},${b+6}," +
-                      $"${b+7},${b+8},${b+9},${b+10}," +
-                      $"${b+11},${b+12},${b+13},${b+14}," +
-                      $"${b+15},${b+16},${b+17},${b+18})");
+            // Use named parameters (@p1, @p2, …) instead of positional ($1, $2, …).
+            // Positional parameters require an empty ParameterName on the NpgsqlParameter
+            // object; when the DbCommand is obtained via conn.CreateCommand() (rather than
+            // NpgsqlDataSource), Npgsql does not always honour empty-name params and the
+            // driver sends "0 parameters" to Postgres, causing error 08P01.
+            sb.Append($"(@p{b+1},@p{b+2},@p{b+3},@p{b+4},@p{b+5},@p{b+6}," +
+                      $"@p{b+7},@p{b+8},@p{b+9},@p{b+10}," +
+                      $"@p{b+11},@p{b+12},@p{b+13},@p{b+14}," +
+                      $"@p{b+15},@p{b+16},@p{b+17},@p{b+18})");
 
-            // Npgsql positional parameters: SQL uses $1,$2,... so parameter
-            // objects must have an empty name (positional), not "p1","p2"
-            // (named). Named params use @name syntax; $n uses positional.
             parms.AddRange([
-                new NpgsqlParameter { Value = e.Id },
-                new NpgsqlParameter { Value = tenantId },
-                new NpgsqlParameter { Value = userId },
-                new NpgsqlParameter { Value = (object?)e.MemberId ?? DBNull.Value },
-                new NpgsqlParameter { Value = (object?)e.BatchId  ?? DBNull.Value },
-                new NpgsqlParameter { Value = (object?)e.CenterId ?? DBNull.Value },
-                new NpgsqlParameter { Value = e.Kind },
-                new NpgsqlParameter { Value = e.ClientTimestamp },
-                new NpgsqlParameter { Value = serverTs },
-                new NpgsqlParameter { Value = istDay },
-                new NpgsqlParameter { Value = (object?)e.Latitude          ?? DBNull.Value },
-                new NpgsqlParameter { Value = (object?)e.Longitude         ?? DBNull.Value },
-                new NpgsqlParameter { Value = (object?)e.GpsAccuracyMeters ?? DBNull.Value },
-                new NpgsqlParameter { Value = (object?)e.PhotoObjectKey    ?? DBNull.Value },
-                new NpgsqlParameter { Value = (object?)e.Reason            ?? DBNull.Value },
-                new NpgsqlParameter { Value = e.Source },
-                new NpgsqlParameter { Value = e.IdempotencyKey! },
-                new NpgsqlParameter { Value = serverTs },
+                new NpgsqlParameter($"p{b+1}",  e.Id),
+                new NpgsqlParameter($"p{b+2}",  tenantId),
+                new NpgsqlParameter($"p{b+3}",  userId),
+                new NpgsqlParameter($"p{b+4}",  (object?)e.MemberId ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+5}",  (object?)e.BatchId  ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+6}",  (object?)e.CenterId ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+7}",  e.Kind),
+                new NpgsqlParameter($"p{b+8}",  e.ClientTimestamp),
+                new NpgsqlParameter($"p{b+9}",  serverTs),
+                new NpgsqlParameter($"p{b+10}", istDay),
+                new NpgsqlParameter($"p{b+11}", (object?)e.Latitude          ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+12}", (object?)e.Longitude         ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+13}", (object?)e.GpsAccuracyMeters ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+14}", (object?)e.PhotoObjectKey    ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+15}", (object?)e.Reason            ?? DBNull.Value),
+                new NpgsqlParameter($"p{b+16}", e.Source),
+                new NpgsqlParameter($"p{b+17}", e.IdempotencyKey!),
+                new NpgsqlParameter($"p{b+18}", serverTs),
             ]);
         }
 
