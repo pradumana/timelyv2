@@ -1,0 +1,161 @@
+name: Android APK
+
+# ── Triggers ───────────────────────────────────────────────────────────────────
+# Push to main/develop builds automatically.
+# Pull requests against main build for review.
+# Manual dispatch lets you pick the branch and bump the versionCode on demand.
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'app/**'
+      - '.github/workflows/android.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'app/**'
+  workflow_dispatch:
+    inputs:
+      version_code_offset:
+        description: 'Extra offset added to the auto versionCode (default 0)'
+        required: false
+        default: '0'
+
+# Cancel any in-progress run for the same branch so a fast-follow push does
+# not waste runner minutes finishing a stale build.
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Adjust if the app subdirectory ever moves.
+  APP_DIR: app
+
+jobs:
+  build:
+    name: Build release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Checkout ───────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history needed for auto versionCode from commit count
+
+      # ── 2. Node ───────────────────────────────────────────────────────────────
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+
+      # ── 3. Java (must be 17 for React Native 0.81 / Gradle 8.x) ─────────────
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      # ── 4. Install JS dependencies ────────────────────────────────────────────
+      - name: Install npm dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --prefer-offline
+
+      # ── 5. Compute versionCode from git commit count ──────────────────────────
+      # versionCode = total commit count + manual offset input.
+      # This guarantees every push to main increments the Play Store version
+      # automatically without any manual step.
+      - name: Compute versionCode
+        id: version
+        run: |
+          COMMITS=$(git rev-list --count HEAD)
+          OFFSET=${{ github.event.inputs.version_code_offset || '0' }}
+          VERSION_CODE=$((COMMITS + OFFSET))
+          echo "version_code=$VERSION_CODE" >> $GITHUB_OUTPUT
+          echo "Computed versionCode: $VERSION_CODE"
+
+      # ── 6. Write .env for the app ─────────────────────────────────────────────
+      # EXPO_PUBLIC_API_BASE_URL is used at JS bundle time (Metro inlines it).
+      # The secret is set in repo Settings → Secrets → Actions.
+      - name: Write app .env
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          echo "EXPO_PUBLIC_API_BASE_URL=${{ secrets.API_BASE_URL }}" > .env
+
+      # ── 7. Expo prebuild (generates android/ from app.config.ts) ─────────────
+      # --clean ensures the generated android/ folder is always in sync with
+      # app.config.ts, even if a stale checkout has an old android/ present.
+      - name: Expo prebuild (Android)
+        working-directory: ${{ env.APP_DIR }}
+        run: npx expo prebuild --platform android --clean --non-interactive
+
+      # ── 8. Inject versionCode into the generated build.gradle ─────────────────
+      - name: Patch versionCode
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          sed -i "s/versionCode [0-9]*/versionCode ${{ steps.version.outputs.version_code }}/" app/build.gradle
+          grep "versionCode" app/build.gradle
+
+      # ── 9. Decode release keystore ────────────────────────────────────────────
+      # Store the keystore as a base64 secret: 
+      #   base64 -i timely-release.keystore | pbcopy  (macOS)
+      #   base64 timely-release.keystore              (Linux)
+      # Then add it as ANDROID_KEYSTORE_BASE64 in repo secrets.
+      - name: Decode release keystore
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > app/timely-release.keystore
+
+      # ── 10. Build signed release APK ──────────────────────────────────────────
+      - name: Build release APK
+        working-directory: ${{ env.APP_DIR }}/android
+        env:
+          KEYSTORE_FILE: timely-release.keystore
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease \
+            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/app/android/app/$KEYSTORE_FILE" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
+            --no-daemon \
+            --stacktrace
+
+      # ── 11. Rename APK to include version info ─────────────────────────────────
+      - name: Rename APK
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          SRC="${{ env.APP_DIR }}/android/app/build/outputs/apk/release/app-release.apk"
+          DST="${{ env.APP_DIR }}/android/app/build/outputs/apk/release/timely-v${{ steps.version.outputs.version_code }}-${SHORT_SHA}.apk"
+          mv "$SRC" "$DST"
+          echo "APK_PATH=$DST" >> $GITHUB_ENV
+
+      # ── 12. Upload APK as workflow artifact ───────────────────────────────────
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: timely-android-v${{ steps.version.outputs.version_code }}
+          path: ${{ env.APK_PATH }}
+          retention-days: 30
+
+      # ── 13. Create GitHub Release on main pushes ──────────────────────────────
+      # Only creates a release when pushing to main (not on PRs or develop).
+      - name: Create GitHub Release
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-v${{ steps.version.outputs.version_code }}
+          name: "Android v${{ steps.version.outputs.version_code }}"
+          body: |
+            **Build:** ${{ github.sha }}
+            **Branch:** ${{ github.ref_name }}
+            **Triggered by:** ${{ github.actor }}
+          files: ${{ env.APK_PATH }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,23 +1,25 @@
 import { api } from '../api/client';
+import { session } from '../auth/session';
 import type { AttendanceEventIn } from '../api/types';
 import {
   applyAcks, dueBatch, markAttemptFailed, markAuthFailed, markUploading,
   purgeSynced, resetStuckUploading,
 } from '../db/outbox';
 
-// Fast-network bulk drain: larger chunks and a higher loop bound let a backlog
-// from an offline day clear in one drain; failures still respect backoff.
+// Fast-network bulk drain: 100 events per chunk, up to 200 chunks (20 000 events).
 export const CHUNK_SIZE = 100;
-// Raised from 50 → 200 (20 000 events) so a week-long offline backlog with a
-// large cohort clears in a single drain session rather than over multiple hours.
 const MAX_CHUNKS_PER_DRAIN = 200;
 
-export interface DrainReport { uploaded: number; failed: number; quarantined: number; authError: boolean }
+export interface DrainReport {
+  uploaded: number;
+  failed: number;
+  quarantined: number;
+  authError: boolean;
+  rejectedBatchIds: string[];   // batch IDs whose events were rejected — triggers JWT rotation
+}
 
 let draining = false;
 
-// Axios wraps HTTP errors; we detect 401 by status code so auth failures are
-// not counted as data failures and valid events are never quarantined.
 function isAuthError(err: unknown): boolean {
   if (err && typeof err === 'object') {
     const e = err as { response?: { status?: number }; status?: number };
@@ -27,14 +29,22 @@ function isAuthError(err: unknown): boolean {
 }
 
 /**
- * Single-writer outbox drain. The legacy app could run foreground JS,
- * a headless JS task, and background fetch uploads concurrently — this engine
- * is deliberately serialized and idempotent end-to-end.
+ * Single-writer outbox drain.
+ *
+ * Key guarantee: drainOutbox always returns quickly — it never blocks waiting
+ * for photo upload or GPS. Those are handled by punch.ts before/after this call.
+ *
+ * When the server returns "rejected" acks for a batch the trainer is supposed
+ * to be assigned to, it means their JWT batches claim is stale (they were
+ * assigned after their last login). We trigger a silent token rotation so the
+ * next drain attempt uses fresh claims — without asking the user to log out.
  */
 export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_foreground'): Promise<DrainReport> {
-  if (draining) return { uploaded: 0, failed: 0, quarantined: 0, authError: false };
+  if (draining) return { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [] };
   draining = true;
-  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0, authError: false };
+
+  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [] };
+
   try {
     await resetStuckUploading(2 * 60_000);
 
@@ -51,12 +61,36 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
       try {
         const res = await api.attendanceBatch(events);
         await applyAcks(res.results);
-        report.uploaded += res.results.filter((r) => r.outcome !== 'rejected').length;
-        report.quarantined += res.results.filter((r) => r.outcome === 'rejected').length;
+
+        const accepted  = res.results.filter((r) => r.outcome !== 'rejected');
+        const rejected  = res.results.filter((r) => r.outcome === 'rejected');
+
+        report.uploaded   += accepted.length;
+        report.quarantined += rejected.length;
+
+        // Collect batch IDs from rejected events so caller can decide whether
+        // to rotate the JWT (stale batches claim after re-assignment).
+        for (const rej of rejected) {
+          const row = rows.find((r) => r.event_id === rej.id.toString());
+          if (row) {
+            const payload = JSON.parse(row.payload) as AttendanceEventIn;
+            if (payload.batchId) report.rejectedBatchIds.push(payload.batchId);
+          }
+        }
+
+        // If this batch had rejections AND it's the only outcome (all events
+        // rejected, none accepted), silently rotate the token now. A mix of
+        // accepted + rejected means the data itself is bad — not a JWT issue.
+        if (rejected.length > 0 && accepted.length === 0) {
+          try { await session.rotateRefreshToken(); } catch { /* ok — will retry on next foreground */ }
+        }
+
       } catch (err) {
         if (isAuthError(err)) {
           await markAuthFailed(rows);
           report.authError = true;
+          // Silently rotate — the new token will be used on next drain.
+          try { await session.rotateRefreshToken(); } catch { /* ok */ }
         } else {
           await markAttemptFailed(rows.map((r) => ({ ...r })));
           report.failed += rows.length;

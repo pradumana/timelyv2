@@ -10,18 +10,28 @@ public static class PhotoEndpoints
     // Max body size for a photo upload: 15 MB (before AVIF conversion, raw JPEG/PNG).
     private const long MaxUploadBytes = 15 * 1024 * 1024;
 
+    // Accepted MIME types for the raw upload.
+    // HEIC/HEIF added for iOS devices with "High Efficiency" camera format enabled.
+    // The app normalises to JPEG before upload (expo-image-manipulator), so HEIC
+    // should be rare in production — but we accept it here as a defence-in-depth
+    // fallback in case the client-side normalisation fails.
     private static readonly HashSet<string> AllowedContentTypes =
-        new(["image/jpeg", "image/jpg", "image/png", "image/webp"], StringComparer.OrdinalIgnoreCase);
+        new(["image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif"],
+            StringComparer.OrdinalIgnoreCase);
 
     public static void MapPhotoEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/v1/photos").RequireAuthorization().WithTags("photos");
 
         // ── POST /v1/photos/upload/{eventId} ─────────────────────────────────
-        // Client streams the raw image body. The API converts to AVIF, stores
-        // at tenants/{tid}/batches/{batchCode}/{date}/{eventId}.avif, and patches
-        // the attendance_events row. Idempotent: re-uploading for the same event
-        // overwrites the stored file and updates the key.
+        // Accepts both:
+        //   • multipart/form-data  with a "photo" field  (new React Native path)
+        //   • raw image body                             (legacy / direct HTTP clients)
+        //
+        // Converts to AVIF, stores at:
+        //   tenants/{tid}/batches/{batchCode}/{date}/{eventId}.avif
+        // Patches attendance_events.photo_object_key.
+        // Idempotent: re-uploading for the same event overwrites and re-patches.
         group.MapPost("/upload/{eventId:guid}", async (
             Guid eventId,
             HttpRequest request,
@@ -30,18 +40,54 @@ public static class PhotoEndpoints
             IPhotoService photos,
             CancellationToken ct) =>
         {
-            // ── content-type guard ────────────────────────────────────────────
-            var contentType = request.ContentType ?? string.Empty;
-            if (!AllowedContentTypes.Contains(contentType.Split(';')[0].Trim()))
-                return Results.BadRequest(new { error = "Content-Type must be image/jpeg, image/png, or image/webp" });
+            // ── Determine effective content type and read the image stream ────
+            Stream imageStream;
+            string effectiveContentType;
 
-            // ── size guard ────────────────────────────────────────────────────
-            if (request.ContentLength > MaxUploadBytes)
-                return Results.StatusCode(413); // Payload Too Large
+            var rawContentType = request.ContentType ?? string.Empty;
+            var baseContentType = rawContentType.Split(';')[0].Trim();
+
+            if (baseContentType.Equals("multipart/form-data", StringComparison.OrdinalIgnoreCase))
+            {
+                // React Native FormData path: read the "photo" field from the form.
+                IFormFile? file = null;
+                try
+                {
+                    var form = await request.ReadFormAsync(ct);
+                    file = form.Files.GetFile("photo");
+                }
+                catch
+                {
+                    return Results.BadRequest(new { error = "Could not read multipart form data" });
+                }
+
+                if (file is null)
+                    return Results.BadRequest(new { error = "multipart field 'photo' is required" });
+
+                if (file.Length > MaxUploadBytes)
+                    return Results.StatusCode(413);
+
+                effectiveContentType = file.ContentType?.Split(';')[0].Trim() ?? "image/jpeg";
+                if (!AllowedContentTypes.Contains(effectiveContentType))
+                    return Results.BadRequest(new { error = "Content-Type must be image/jpeg, image/png, image/webp, image/heic, or image/heif" });
+
+                imageStream = file.OpenReadStream();
+            }
+            else
+            {
+                // Raw body path: legacy / direct HTTP clients.
+                if (!AllowedContentTypes.Contains(baseContentType))
+                    return Results.BadRequest(new { error = "Content-Type must be image/jpeg, image/png, image/webp, image/heic, or image/heif" });
+
+                if (request.ContentLength > MaxUploadBytes)
+                    return Results.StatusCode(413);
+
+                imageStream = new LimitedStream(request.Body, MaxUploadBytes);
+            }
 
             var (tenantId, _) = PrincipalIds(principal);
 
-            // ── load the event row to get batchCode + serverDay ───────────────
+            // ── Load the event row to get batchCode + serverDay ──────────────
             var row = await db.AttendanceEvents
                 .Where(e => e.TenantId == tenantId && e.Id == eventId)
                 .Select(e => new { e.BatchId, e.ServerDay })
@@ -50,35 +96,43 @@ public static class PhotoEndpoints
             if (row is null)
                 return Results.NotFound(new { error = "attendance event not found" });
 
-            // Resolve batch code (fall back to "UNKNOWN" if event has no BatchId).
             string batchCode;
             if (row.BatchId.HasValue)
             {
                 batchCode = await db.Batches
                     .Where(b => b.TenantId == tenantId && b.Id == row.BatchId.Value)
                     .Select(b => b.Code)
-                    .SingleOrDefaultAsync(ct) ?? "UNKNOWN";
+                    .SingleOrDefaultAsync(ct) ?? "trainer-uploads";
             }
             else
             {
-                batchCode = "UNKNOWN";
+                // No batch context — group under trainer-uploads instead of UNKNOWN
+                // so photos remain attributable via the event id.
+                batchCode = "trainer-uploads";
             }
 
-            // ── convert + store ───────────────────────────────────────────────
-            // Limit the stream so a rogue client cannot stream more than MaxUploadBytes.
-            var limitedBody = new LimitedStream(request.Body, MaxUploadBytes);
+            // ── Convert to AVIF and store ────────────────────────────────────
             string objectKey;
             try
             {
                 objectKey = await photos.StoreAsync(
-                    tenantId, eventId, batchCode, row.ServerDay, limitedBody, ct);
+                    tenantId, eventId, batchCode, row.ServerDay, imageStream, ct);
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("exceeds maximum"))
+            {
+                // LimitedStream overflow on the raw-body path.
+                return Results.StatusCode(413);
             }
             catch (MagickException)
             {
                 return Results.BadRequest(new { error = "uploaded file is not a recognised image format" });
             }
+            finally
+            {
+                await imageStream.DisposeAsync();
+            }
 
-            // ── patch attendance_events row ───────────────────────────────────
+            // ── Patch attendance_events row ──────────────────────────────────
             await db.AttendanceEvents
                 .Where(e => e.TenantId == tenantId && e.Id == eventId)
                 .ExecuteUpdateAsync(s => s.SetProperty(e => e.PhotoObjectKey, objectKey), ct);
@@ -143,18 +197,18 @@ public static class PhotoEndpoints
 }
 
 // ─── LimitedStream ────────────────────────────────────────────────────────────
-// Wraps a stream and throws if the caller tries to read past the limit.
-// Prevents out-of-memory on oversized uploads that bypass Content-Length.
-// Both Read overloads are implemented so Kestrel's Memory<byte> path is covered.
+// Wraps a stream and throws if the caller reads past the limit.
+// Used on the raw-body upload path only. The multipart path uses IFormFile
+// which enforces its own size limit via Kestrel's form options.
 
 internal sealed class LimitedStream(Stream inner, long limit) : Stream
 {
     private long _read;
 
-    public override bool CanRead => true;
-    public override bool CanSeek => false;
+    public override bool CanRead  => true;
+    public override bool CanSeek  => false;
     public override bool CanWrite => false;
-    public override long Length => throw new NotSupportedException();
+    public override long Length   => throw new NotSupportedException();
     public override long Position
     {
         get => throw new NotSupportedException();

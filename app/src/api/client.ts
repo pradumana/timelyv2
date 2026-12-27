@@ -69,20 +69,29 @@ export const api = {
   },
   async uploadPhoto(eventId: string, uri: string): Promise<{ objectKey: string }> {
     // Determine MIME type from URI extension.
+    // content:// URIs (Android media store) have no extension — default to JPEG,
+    // which is correct for camera captures on Android.
     const lower = uri.toLowerCase().split('?')[0] ?? '';
-    const contentType = lower.endsWith('.png')
-      ? 'image/png'
-      : lower.endsWith('.webp')
-        ? 'image/webp'
-        : 'image/jpeg';
+    const contentType =
+      lower.endsWith('.png')  ? 'image/png'  :
+      lower.endsWith('.webp') ? 'image/webp' :
+      lower.endsWith('.heic') ? 'image/heic' :
+      lower.endsWith('.heif') ? 'image/heif' :
+      'image/jpeg';
 
-    // React Native fetch accepts { uri, type, name } as a body for local files.
+    // FormData with { uri, type, name } is the React Native idiomatic way to
+    // stream a local file. Axios serialises FormData correctly via XMLHttpRequest
+    // which React Native's native bridge handles as a true file read — the server
+    // receives raw image bytes, not a JSON object.
+    const form = new FormData();
+    form.append('photo', { uri, type: contentType, name: 'photo' } as unknown as Blob);
+
     const { data } = await http.post<{ objectKey: string }>(
       `/v1/photos/upload/${eventId}`,
-      { uri, type: contentType, name: 'photo' } as unknown as BodyInit,
+      form,
       {
-        headers: { 'Content-Type': contentType },
-        timeout: 60_000, // longer timeout — conversion + upload
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 60_000,
       },
     );
     return data;

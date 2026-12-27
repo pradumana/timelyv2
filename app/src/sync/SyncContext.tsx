@@ -41,7 +41,7 @@ function messageFor(report: DrainReport, pendingAfter: number): { text: string; 
       state: 'auth_error',
     };
   }
-  if (report.uploaded > 0 && report.failed === 0) {
+  if (report.uploaded > 0 && report.failed === 0 && report.quarantined === 0) {
     return {
       text: `Synced ${report.uploaded} event${report.uploaded !== 1 ? 's' : ''}`,
       state: 'ok',
@@ -59,7 +59,6 @@ function messageFor(report: DrainReport, pendingAfter: number): { text: string; 
       state: 'failed',
     };
   }
-  // uploaded=0, failed=0, no authError — nothing was due (all in backoff) or already synced
   if (pendingAfter > 0) {
     return {
       text: `${pendingAfter} record${pendingAfter !== 1 ? 's' : ''} pending — will sync automatically`,

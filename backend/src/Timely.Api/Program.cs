@@ -14,6 +14,13 @@ using Timely.Api.Workers;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Allow multipart form uploads up to 20 MB (15 MB image + multipart overhead).
+// This covers the photo upload endpoint which uses FormData from React Native.
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o =>
+{
+    o.MultipartBodyLengthLimit = 20 * 1024 * 1024; // 20 MB
+});
+
 // Production provider: PostgreSQL (Npgsql). Dev smoke runs may select SQLite via
 // Database:Provider=sqlite to exercise the API without a database server.
 var provider = builder.Configuration["Database:Provider"] ?? "npgsql";

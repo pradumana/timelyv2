@@ -7,7 +7,7 @@ import { istDayKey, utcNowIso } from '../lib/time';
 // Rows survive restarts; only a 2xx per-event ack clears a row (legacy defect:
 // whole-batch marking on aggregate success).
 
-export type OutboxState = 'queued' | 'uploading' | 'synced' | 'failed' | 'quarantined';
+export type OutboxState = 'queued' | 'uploading' | 'synced' | 'failed' | 'quarantined' | 'voided';
 
 export interface OutboxRow {
   event_id: string;

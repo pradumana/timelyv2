@@ -44,8 +44,8 @@ public sealed class DayRollupWorker(
                 var db    = scope.ServiceProvider.GetRequiredService<AppDbContext>();
                 var clock = scope.ServiceProvider.GetRequiredService<IClock>();
 
-                var drained = await DrainQueueAsync(db, clock, stoppingToken);
-                if (drained > 0) delay = ActiveInterval; // keep going fast while there's work
+                var drained = await DrainQueueAsync(db, clock, logger, stoppingToken);
+                if (drained > 0) delay = ActiveInterval;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -57,7 +57,7 @@ public sealed class DayRollupWorker(
     }
 
     private static async Task<int> DrainQueueAsync(
-        AppDbContext db, IClock clock, CancellationToken ct)
+        AppDbContext db, IClock clock, ILogger logger, CancellationToken ct)
     {
         // Pull a batch of queue entries. Use raw SQL so the query works regardless
         // of whether the EF model has a RollupQueue DbSet configured.
@@ -73,13 +73,16 @@ public sealed class DayRollupWorker(
                     $"FROM rollup_queue ORDER BY id LIMIT {BatchSize}")
                 .ToListAsync(ct);
         }
-        catch
+        catch (Exception ex)
         {
-            // rollup_queue table may not exist in the dev SQLite path yet.
+            // rollup_queue table may not exist if the schema migration was not fully applied.
+            // Log a warning so the problem is discoverable in production logs instead of
+            // silently leaving attendance_days empty.
+            logger.LogWarning(ex,
+                "rollup_queue is not accessible — attendance_days will not be updated. " +
+                "Ensure schema.sql has been fully applied (CREATE TABLE rollup_queue).");
             return 0;
-        }
-
-        if (entries.Count == 0) return 0;
+        }        if (entries.Count == 0) return 0;
 
         // Recompute each affected member-day from the event log.
         var now = clock.UtcNow;

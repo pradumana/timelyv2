@@ -9,30 +9,27 @@ import { uuid, idempotencyKeyFor } from '../../lib/ulid';
 import { utcNowIso, istDayKey } from '../../lib/time';
 import { drainOutbox } from '../../sync/engine';
 
-// Individual punch: 3 s cap so a latecomer tap never stalls for 10 s indoors.
-// Bulk punch: same 3 s per-attempt inside a 10 s total loop (getBestLocation).
-const GPS_TIMEOUT_MS     = 10_000; // total budget for getBestLocation loop
-const GPS_SINGLE_WAIT_MS = 3_000;  // per-attempt cap used in both paths
-const GPS_ACCURACY_M = 50;
-const GPS_MAX_AGE_MS = 5 * 60_000;
+// Individual punch GPS: 3 s cap so a latecomer tap never stalls indoors.
+// Bulk punch GPS: 3 s per-attempt inside a 10 s total budget (getBestLocation).
+const GPS_TIMEOUT_MS     = 10_000;
+const GPS_SINGLE_WAIT_MS = 3_000;
+const GPS_ACCURACY_M     = 50;
+const GPS_MAX_AGE_MS     = 5 * 60_000;
 
 // Grace window: 15 minutes after session start.
 export const GRACE_MINUTES = 15;
 
 /**
- * Compute attendance reason for a punch_in based on when the session started.
- *
- * on_time  — within grace window (≤ 15 min after session start)
- * grace    — arriving during the last minute of the grace window (14–15 min)
- * late     — after grace window closed; reason includes how many minutes late
- * early    — session not started yet (trainer tapping individual before bulk)
+ * Attendance reason for a punch_in.
+ * on_time  — within the 15-min grace window
+ * late_Xmin — after grace window; X = minutes late
+ * early   — session not started yet (individual punch before bulk)
  */
 function punchInReason(sessionStartIso: string | null, nowIso: string): string {
   if (!sessionStartIso) return 'early';
   const diffMin = (new Date(nowIso).getTime() - new Date(sessionStartIso).getTime()) / 60_000;
   if (diffMin <= GRACE_MINUTES) return 'on_time';
-  const lateMin = Math.round(diffMin - GRACE_MINUTES);
-  return `late_${lateMin}min`;
+  return `late_${Math.round(diffMin - GRACE_MINUTES)}min`;
 }
 
 function newEvent(
@@ -65,7 +62,14 @@ export interface PunchOutcome { eventId: string; pendingAfter: number }
 
 /**
  * Single-member punch — used for latecomers / individual corrections.
- * Computes reason (on_time / late_Xmin) based on today's session start.
+ *
+ * Order of operations (fast path first):
+ *   1. Enqueue event into SQLite outbox  — instant, offline-safe
+ *   2. Drain outbox to server            — event reaches DB immediately
+ *   3. GPS enrichment (best-effort, 10s) — attaches location
+ *   4. Second drain                      — pushes enriched payload if still pending
+ *
+ * Drain happens BEFORE GPS so the event is not held hostage to slow GPS.
  */
 export async function capturePunch(params: {
   kind: PunchKind;
@@ -84,16 +88,38 @@ export async function capturePunch(params: {
 
   const event = newEvent(params.kind, params.member, params.batch, params.centerId, reason);
   await enqueuePunch(event);
-  void enrichThenSync(event.id);
+
+  // Drain first — event reaches the server without waiting for GPS.
+  void drainOutbox().catch(() => undefined);
+
+  // GPS enrichment runs after drain; fires a second drain only if enrichment
+  // actually changed something (location was obtained).
+  void (async () => {
+    const loc = await getBestLocation().catch(() => null);
+    if (loc) {
+      await attachEnrichment(event.id, {
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        gpsAccuracyMeters: loc.accuracy,
+      }).catch(() => undefined);
+      void drainOutbox().catch(() => undefined);
+    }
+  })();
+
   return { eventId: event.id, pendingAfter: await pendingCount() };
 }
 
 /**
  * Bulk punch-in ("Mark all present") — the common morning action.
  *
- * Records session start time on first call of the day so latecomers
- * marked individually afterwards get the correct reason computed.
- * All events get reason = 'on_time' because this IS the session start.
+ * Order of operations:
+ *   1. Enqueue all events                — instant
+ *   2. Drain immediately                 — all events reach the server now
+ *   3. GPS enrichment (best-effort)      — attaches location to already-uploaded events
+ *      If events were accepted, the server patches via photo/GPS PATCH (future).
+ *      If still pending (network hiccup), second drain sends enriched payload.
+ *
+ * Records session start time so individual latecomers get the correct reason.
  */
 export async function captureBulkPunchIn(
   members: MemberDto[],
@@ -102,28 +128,47 @@ export async function captureBulkPunchIn(
   const now = utcNowIso();
   const istDay = istDayKey(now);
 
-  // Record session start — idempotent, only saves the first call of the day.
   await recordSessionStart(batch.id, istDay);
 
   const events = members.map((m) => newEvent('punch_in', m, batch, null, 'on_time'));
   await enqueuePunches(events);
-  void enrichBulkThenSync(events.map((e) => e.id)).catch(() => undefined);
-  return events.map((e) => e.id);
+  const eventIds = events.map((e) => e.id);
+
+  // Drain immediately — do not wait for GPS.
+  void drainOutbox().catch(() => undefined);
+
+  // GPS enrichment fires after drain.
+  void (async () => {
+    const loc = await getBestLocation().catch(() => null);
+    if (!loc) return;
+    await Promise.all(eventIds.map((id) =>
+      attachEnrichment(id, {
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        gpsAccuracyMeters: loc.accuracy,
+      }).catch(() => undefined),
+    ));
+    // Second drain picks up enriched payloads for any events still pending
+    // (e.g. a network blip delayed the first drain).
+    void drainOutbox().catch(() => undefined);
+  })();
+
+  return eventIds;
 }
 
 /**
  * Multi-select punch-in — trainer selects several students and marks them
  * present with ONE shared GPS fix and ONE shared class photo.
  *
- * Flow:
- *   1. Enqueue a punch_in for every eligible member (already-present and
- *      already-left members are excluded by the caller — we guard here too).
- *   2. Fire GPS enrichment and photo upload concurrently, then attach results
- *      to every event in a single pass, then drain the outbox.
+ * Order of operations (drain-first):
+ *   1. Guard: skip members already punched in today
+ *   2. Enqueue all eligible punch_in events
+ *   3. Drain immediately  — events reach server without waiting for photo/GPS
+ *   4. GPS + photo upload concurrently (best-effort, independent of drain)
+ *   5. Attach enrichment to outbox rows still pending; second drain
  *
- * Returns the event IDs created so the caller can share the photo.
- * The photoEventId is the event whose photo upload result gets cloned to all
- * others via attachEnrichment — we capture it once and stamp every event.
+ * Photo upload is completely decoupled from the drain path.
+ * If photo upload fails the punches are already on the server.
  */
 export async function captureMultiPunchIn(
   members: MemberDto[],
@@ -135,46 +180,49 @@ export async function captureMultiPunchIn(
   const now    = utcNowIso();
   const istDay = istDayKey(now);
 
-  // Guard: skip members who are already punched in today (race condition safety).
+  // Guard: skip members who are already punched in today.
   const freshStates = await todayPunchStates(members.map((m) => m.id), istDay);
-  const eligible = members.filter((m) => {
-    const s = freshStates.get(m.id);
-    return !s?.punchedIn; // already-left members also have punchedIn=true
-  });
+  const eligible = members.filter((m) => !freshStates.get(m.id)?.punchedIn);
   const skipped = members.length - eligible.length;
   if (eligible.length === 0) return { eventIds: [], skipped };
 
   const sessionStart = await getSessionStart(batch.id, istDay);
-
   const events = eligible.map((m) =>
     newEvent('punch_in', m, batch, null, punchInReason(sessionStart, now)),
   );
   await enqueuePunches(events);
   const eventIds = events.map((e) => e.id);
 
-  // Enrich all events with GPS + shared photo concurrently — best-effort.
+  // ── Step 1: drain immediately — attendance is on the server before photo loads ──
+  void drainOutbox().catch(() => undefined);
+
+  // ── Step 2: GPS + photo enrichment (fully async, never blocks the punch) ───────
   void (async () => {
     try {
+      // GPS and photo upload run in parallel — both are best-effort.
       const [loc, photoKey] = await Promise.all([
         getBestLocation().catch(() => null),
-        (photoUri && eventIds.length > 0)
-          ? uploadPhotoForEvent(eventIds[0]!, photoUri)
-          : Promise.resolve(null),
+        photoUri ? uploadPhotoForEvent(eventIds[0]!, photoUri).catch(() => null) : Promise.resolve(null),
       ]);
+
+      if (!loc && !photoKey) return; // nothing to attach
+
       await Promise.all(eventIds.map((id) =>
         attachEnrichment(id, {
-          ...(loc ? { latitude: loc.latitude, longitude: loc.longitude, gpsAccuracyMeters: loc.accuracy } : {}),
+          ...(loc    ? { latitude: loc.latitude, longitude: loc.longitude, gpsAccuracyMeters: loc.accuracy } : {}),
           ...(photoKey ? { photoObjectKey: photoKey } : {}),
         }).catch(() => undefined),
       ));
-    } catch { /* best-effort */ }
-    await drainOutbox().catch(() => undefined);
+
+      // Second drain sends enriched payloads for events still in the outbox.
+      void drainOutbox().catch(() => undefined);
+    } catch { /* enrichment is best-effort */ }
   })();
 
   return { eventIds, skipped };
 }
 
-/** Upload a photo URI and return the server object key, or null on failure. */
+/** Upload a photo and return the server object key, or null on any failure. */
 async function uploadPhotoForEvent(eventId: string, localUri: string): Promise<string | null> {
   try {
     const { objectKey } = await api.uploadPhoto(eventId, localUri);
@@ -186,7 +234,7 @@ async function uploadPhotoForEvent(eventId: string, localUri: string): Promise<s
 
 /**
  * Bulk punch-out ("Mark all left") — end of session.
- * No reason needed for punch_out.
+ * Drain-first: same pattern as bulk punch-in.
  */
 export async function captureBulkPunchOut(
   members: MemberDto[],
@@ -194,20 +242,13 @@ export async function captureBulkPunchOut(
 ): Promise<string[]> {
   const events = members.map((m) => newEvent('punch_out', m, batch));
   await enqueuePunches(events);
-  void enrichBulkThenSync(events.map((e) => e.id)).catch(() => undefined);
-  return events.map((e) => e.id);
-}
+  const eventIds = events.map((e) => e.id);
 
-// ─── GPS enrichment ───────────────────────────────────────────────────────────
+  void drainOutbox().catch(() => undefined);
 
-async function enrichThenSync(eventId: string): Promise<void> {
-  await attachLocation(eventId).catch(() => false);
-  await drainOutbox().catch(() => undefined);
-}
-
-async function enrichBulkThenSync(eventIds: string[]): Promise<void> {
-  const loc = await getBestLocation().catch(() => null);
-  if (loc) {
+  void (async () => {
+    const loc = await getBestLocation().catch(() => null);
+    if (!loc) return;
     await Promise.all(eventIds.map((id) =>
       attachEnrichment(id, {
         latitude: loc.latitude,
@@ -215,9 +256,13 @@ async function enrichBulkThenSync(eventIds: string[]): Promise<void> {
         gpsAccuracyMeters: loc.accuracy,
       }).catch(() => undefined),
     ));
-  }
-  await drainOutbox().catch(() => undefined);
+    void drainOutbox().catch(() => undefined);
+  })();
+
+  return eventIds;
 }
+
+// ─── GPS helpers ──────────────────────────────────────────────────────────────
 
 interface LocResult { latitude: number; longitude: number; accuracy: number | null }
 
@@ -225,8 +270,6 @@ async function getBestLocation(): Promise<LocResult | null> {
   const { status } = await Location.requestForegroundPermissionsAsync();
   if (status !== Location.PermissionStatus.GRANTED) return null;
 
-  // Try to get a fresh fix within the total budget. Each attempt is capped at
-  // GPS_SINGLE_WAIT_MS so we don't block on a single OS call.
   const started = Date.now();
   while (Date.now() - started < GPS_TIMEOUT_MS) {
     const pos = await Promise.race([
@@ -242,26 +285,14 @@ async function getBestLocation(): Promise<LocResult | null> {
     }
   }
 
-  // Fall back to last-known position if it's fresh enough.
+  // Fall back to last-known if fresh enough.
   const last = await Location.getLastKnownPositionAsync().catch(() => null);
-  if (!last) return null;
-  if (Date.now() - last.timestamp > GPS_MAX_AGE_MS) return null;
+  if (!last || Date.now() - last.timestamp > GPS_MAX_AGE_MS) return null;
   return {
     latitude: last.coords.latitude,
     longitude: last.coords.longitude,
     accuracy: last.coords.accuracy ?? null,
   };
-}
-
-async function attachLocation(eventId: string): Promise<boolean> {
-  const loc = await getBestLocation();
-  if (!loc) return false;
-  await attachEnrichment(eventId, {
-    latitude: loc.latitude,
-    longitude: loc.longitude,
-    gpsAccuracyMeters: loc.accuracy,
-  });
-  return true;
 }
 
 /** Calendar data is always server-authoritative. */

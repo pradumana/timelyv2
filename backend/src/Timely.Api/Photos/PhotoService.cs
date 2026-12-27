@@ -96,7 +96,10 @@ internal static class PhotoKey
 
 public sealed class S3PhotoService(S3PhotoOptions options, ILogger<S3PhotoService> log) : IPhotoService
 {
-    private static readonly TimeSpan ViewTtl = TimeSpan.FromMinutes(60);
+    // 24-hour TTL — long enough for the web dashboard to display photos across
+    // an entire working day without broken-image fallbacks. Internal tooling only;
+    // the signed URL cannot be used without knowing the object key anyway.
+    private static readonly TimeSpan ViewTtl = TimeSpan.FromHours(24);
 
     private AmazonS3Client CreateClient() => new(
         new BasicAWSCredentials(options.AccessKey, options.SecretKey),
