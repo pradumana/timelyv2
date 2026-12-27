@@ -17,6 +17,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<SyncAudit> SyncAudits => Set<SyncAudit>();
     public DbSet<RollupQueue> RollupQueue => Set<RollupQueue>();
     public DbSet<DeviceToken> DeviceTokens => Set<DeviceToken>();
+    public DbSet<SessionEnd> SessionEnds => Set<SessionEnd>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -120,6 +121,13 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.HasIndex(d => new { d.TenantId, d.Token }).IsUnique();
             e.HasIndex(d => new { d.TenantId, d.UserId });
             e.Property(d => d.Platform).HasMaxLength(8);
+        });
+
+        b.Entity<SessionEnd>(e =>
+        {
+            // One session-end per trainer per batch per IST day.
+            e.HasIndex(x => new { x.TenantId, x.UserId, x.BatchId, x.IstDay }).IsUnique();
+            e.HasIndex(x => new { x.TenantId, x.BatchId, x.IstDay });
         });
     }
 

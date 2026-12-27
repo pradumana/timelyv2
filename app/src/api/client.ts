@@ -99,4 +99,16 @@ export const api = {
   async registerDeviceToken(token: string, platform: 'ios' | 'android'): Promise<void> {
     await http.post('/v1/push/device-tokens', { token, platform });
   },
+  async endSession(batchId: string, istDay: string): Promise<void> {
+    // Fire-and-forget: the local SQLite record is the source of truth for the
+    // session-ended state on this device. The server call is best-effort — if
+    // it fails (offline), the UI is already locked and the event will be
+    // retried via the outbox's natural drain cycle (not applicable here since
+    // session ends are not outbox events, but the client blocks future punches).
+    // We deliberately do NOT await this in the UI hot path.
+    await http.post('/v1/attendance/sessions/end', {
+      batchId,
+      istDay: new Date(`${istDay}T00:00:00Z`).toISOString().slice(0, 10),
+    });
+  },
 };

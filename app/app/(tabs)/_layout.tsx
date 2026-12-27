@@ -35,6 +35,9 @@ export default function TabsLayout() {
         ],
         tabBarLabelStyle: styles.tabLabel,
         sceneStyle: { backgroundColor: colors.bg },
+        headerStyle: styles.header,
+        headerTitleStyle: styles.headerTitle,
+        headerTitleAlign: 'left',
       }}
     >
       <Tabs.Screen
@@ -61,4 +64,17 @@ const styles = StyleSheet.create({
     paddingTop: ms(4),
   },
   tabLabel: { fontSize: fs(11), fontWeight: weight.label },
+  header: {
+    backgroundColor: colors.card,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  headerTitle: {
+    fontSize: fs(17),
+    fontWeight: weight.heading,
+    color: colors.text,
+    // Constrain to content width — prevents the title from stretching across
+    // the full header on wide screens or when the OS renders it full-width.
+    maxWidth: ms(160),
+  },
 });

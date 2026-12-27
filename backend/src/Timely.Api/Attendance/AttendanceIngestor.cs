@@ -53,6 +53,25 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
         var serverTs = clock.UtcNow;
         var istDay = DateOnly.FromDateTime(ToIst(serverTs));
 
+        // Pre-load ended sessions for all batch IDs in this payload so we can
+        // check per-event without a DB round-trip per event.
+        var payloadBatchIds = batch
+            .Where(e => e.BatchId.HasValue)
+            .Select(e => e.BatchId!.Value)
+            .Distinct()
+            .ToList();
+        HashSet<Guid> endedBatchIds = [];
+        if (payloadBatchIds.Count > 0)
+        {
+            var ended = await db.SessionEnds
+                .Where(s => s.TenantId == tenantId
+                    && payloadBatchIds.Contains(s.BatchId)
+                    && s.IstDay == istDay)
+                .Select(s => s.BatchId)
+                .ToListAsync(ct);
+            endedBatchIds = ended.ToHashSet();
+        }
+
         // ── Step 1: validate + de-dup within the payload ──────────────────────
         var outcomes = new string[batch.Count];
         var ackTs = new DateTime[batch.Count];
@@ -87,6 +106,13 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 && !allowedBatchIds.Contains(e.BatchId.Value))
             {
                 outcomes[i] = "rejected"; // silently rejected — same surface as a bad payload
+            }
+            // Reject attendance written after the trainer explicitly ended the session.
+            // The app enforces this in the UI; the server rejects any late-arriving
+            // events (offline marks made after the session was closed, or replayed chunks).
+            else if (e.BatchId.HasValue && endedBatchIds.Contains(e.BatchId.Value))
+            {
+                outcomes[i] = "rejected";
             }
             else if (!seenKeys.Add(e.IdempotencyKey!))
             {

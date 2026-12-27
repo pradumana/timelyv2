@@ -4,7 +4,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto } from '../../src/api/types';
 import { loadCached, refreshReference } from '../../src/sync/reference';
-import { todayPunchStates, getSessionStart } from '../../src/db/outbox';
+import { todayPunchStates, batchSessionStates } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso, formatIst } from '../../src/lib/time';
@@ -20,6 +20,8 @@ interface BatchCard {
   presentCount: number;
   leftCount: number;
   sessionStart: string | null;
+  /** ISO timestamp set when the trainer tapped "End Session"; null = still open. */
+  sessionEnd: string | null;
   graceOpen: boolean;
   graceSecsLeft: number | null;
   elapsedSecs: number | null;
@@ -71,6 +73,12 @@ const BatchCardRow = memo(function BatchCardRow({
   const pct    = card.totalActive > 0 ? Math.round((card.presentCount / card.totalActive) * 100) : 0;
   const pctClr = pct >= 75 ? colors.success : pct >= 50 ? colors.warning : colors.danger;
 
+  // absent = enrolled - present (currently checked in) - left
+  // A student who left is not "absent" — they attended and left.
+  const absentCount = card.totalActive - card.presentCount - card.leftCount;
+
+  const sessionEnded = card.sessionEnd !== null;
+
   const graceLabel = card.graceSecsLeft !== null
     ? `Grace ${Math.floor(card.graceSecsLeft / 60)}m ${card.graceSecsLeft % 60}s`
     : card.sessionStart ? 'Grace closed' : null;
@@ -90,7 +98,9 @@ const BatchCardRow = memo(function BatchCardRow({
           <Text style={s.cardTitle} numberOfLines={2}>{card.batch.name}</Text>
           <Text style={s.cardCode}>{card.batch.code}</Text>
         </View>
-        {card.graceSecsLeft !== null
+        {sessionEnded ? (
+          <View style={s.endedPill}><Text style={s.endedTxt}>Session Ended</Text></View>
+        ) : card.graceSecsLeft !== null
           ? <GracePill label={graceLabel!} />
           : graceLabel
             ? <View style={s.graceClosedPill}><Text style={s.graceClosedTxt}>{graceLabel}</Text></View>
@@ -103,10 +113,10 @@ const BatchCardRow = memo(function BatchCardRow({
       {/* Stats */}
       <View style={s.statsRow}>
         {([
-          { lbl: 'Enrolled', val: card.totalActive,                     clr: colors.textSoft },
-          { lbl: 'Present',  val: card.presentCount,                    clr: colors.primary  },
-          { lbl: 'Absent',   val: card.totalActive - card.presentCount, clr: colors.danger   },
-          { lbl: 'Left',     val: card.leftCount,                       clr: colors.neutral  },
+          { lbl: 'Enrolled', val: card.totalActive,  clr: colors.textSoft },
+          { lbl: 'Present',  val: card.presentCount, clr: colors.primary  },
+          { lbl: 'Absent',   val: absentCount,        clr: colors.danger   },
+          { lbl: 'Left',     val: card.leftCount,     clr: colors.neutral  },
         ] as const).map(({ lbl, val, clr }) => (
           <View key={lbl} style={s.chip}>
             <Text style={[s.chipVal, { color: clr }]}>{val}</Text>
@@ -122,7 +132,9 @@ const BatchCardRow = memo(function BatchCardRow({
             ? `Started ${formatIst(card.sessionStart)}${card.elapsedSecs ? `  ·  ${fmtElapsed(card.elapsedSecs)}` : ''}`
             : 'Not started — tap to begin'}
         </Text>
-        <Text style={s.tapHint}>Mark →</Text>
+        {sessionEnded
+          ? <Text style={s.endedHint}>View Attendance →</Text>
+          : <Text style={s.tapHint}>Mark →</Text>}
       </View>
     </AnimatedPressable>
   );
@@ -132,7 +144,7 @@ const BatchCardRow = memo(function BatchCardRow({
 export default function DashboardScreen() {
   const router  = useRouter();
   const { state } = useSession();
-  const { triggerSync } = useSyncStatus();
+  const { triggerSync, syncEpoch } = useSyncStatus();
 
   const [cards,  setCards]  = useState<BatchCard[]>([]);
   const [busy,   setBusy]   = useState(false);
@@ -150,7 +162,9 @@ export default function DashboardScreen() {
     return ids == null ? null : new Set(ids);
   }, [state.user]);
 
-  // Build batch cards from local SQLite — always fast, no network needed
+  // Build batch cards from local SQLite — always fast, no network needed.
+  // Uses two bulk queries (all members + all session states) instead of
+  // N per-batch round-trips, so a 10-batch screen is ~10× faster to build.
   const buildCards = useCallback(async () => {
     const cached = await loadCached();
     const today  = istDayKey(utcNowIso());
@@ -158,27 +172,53 @@ export default function DashboardScreen() {
       ? cached.batches
       : cached.batches.filter((b) => assignedIds.has(b.id));
 
+    if (visible.length === 0) { setCards([]); return; }
+
+    // ── Bulk query 1: all active member IDs for all visible batches ───────────
+    // Build a map of batchId → active members using the already-loaded cached list.
+    const activeMembersByBatch = new Map<string, typeof cached.members>();
+    for (const batch of visible) {
+      activeMembersByBatch.set(
+        batch.id,
+        cached.members.filter(
+          (m) => m.batchId === batch.id && (!m.status || m.status === 'active'),
+        ),
+      );
+    }
+
+    // All active member IDs across all batches — one todayPunchStates call.
+    const allActiveIds = [...activeMembersByBatch.values()].flatMap((ms) => ms.map((m) => m.id));
+
+    // ── Bulk query 2: session start/end for all visible batches in one query ──
+    const batchIds = visible.map((b) => b.id);
+
+    const [allStates, sessionStateMap] = await Promise.all([
+      allActiveIds.length ? todayPunchStates(allActiveIds, today) : Promise.resolve(new Map()),
+      batchSessionStates(batchIds, today),
+    ]);
+
+    // ── Assemble cards from pre-loaded data — no more per-batch DB calls ──────
     const result: BatchCard[] = [];
     for (const batch of visible) {
-      const active = cached.members.filter(
-        (m) => m.batchId === batch.id && (!m.status || m.status === 'active'),
-      );
-      const ids = active.map((m) => m.id);
-      const [states, sessionStart] = await Promise.all([
-        ids.length ? todayPunchStates(ids, today) : Promise.resolve(new Map()),
-        getSessionStart(batch.id, today),
-      ]);
+      const active     = activeMembersByBatch.get(batch.id) ?? [];
+      const sessionSt  = sessionStateMap.get(batch.id);
+      const sessionStart = sessionSt?.startedAt ?? null;
+      const sessionEnd   = sessionSt?.endedAt   ?? null;
+
       let presentCount = 0, leftCount = 0;
-      for (const s of states.values()) {
-        if (s.punchedIn && !s.anyPunchOut) presentCount++;
-        if (s.punchedOut) leftCount++;
+      for (const m of active) {
+        const s = allStates.get(m.id);
+        if (s?.punchedIn && !s.anyPunchOut) presentCount++;
+        if (s?.punchedOut) leftCount++;
       }
+
       const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
-      const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000;
+      const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000 && sessionEnd === null;
       const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed!) / 1_000) : null;
       result.push({
         batch, totalActive: active.length, presentCount, leftCount,
-        sessionStart, graceOpen, graceSecsLeft,
+        sessionStart, sessionEnd,
+        graceOpen, graceSecsLeft,
         elapsedSecs: elapsed !== null ? Math.floor(elapsed / 1_000) : null,
       });
     }
@@ -199,9 +239,21 @@ export default function DashboardScreen() {
   // Rebuild cards every time user focuses this tab (returns from session screen)
   useFocusEffect(useCallback(() => { void buildCards(); }, [buildCards]));
 
+  // Rebuild cards whenever a sync completes (syncEpoch bumps after every drain).
+  // This is what makes present-counts update on the home tab without a manual
+  // tab-switch after the outbox drains in the background.
+  useEffect(() => { void buildCards(); }, [syncEpoch, buildCards]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Live countdown — recompute from nowMs tick without SQLite
   const liveCards = useMemo(() => cards.map((c) => {
     if (!c.sessionStart) return c;
+    // Once the session is ended, freeze the timer — don't keep counting up.
+    if (c.sessionEnd !== null) {
+      const finalElapsed = Math.floor(
+        (new Date(c.sessionEnd).getTime() - new Date(c.sessionStart).getTime()) / 1_000,
+      );
+      return { ...c, graceOpen: false, graceSecsLeft: null, elapsedSecs: finalElapsed };
+    }
     const elapsed       = nowMs - new Date(c.sessionStart).getTime();
     const graceOpen     = elapsed < GRACE_MINUTES * 60_000;
     const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed) / 1_000) : null;
@@ -281,6 +333,10 @@ const s = StyleSheet.create({
   cardFoot:     { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.bg, paddingTop: 8, paddingBottom: spacing.v, paddingHorizontal: spacing.h },
   sessionTxt:   { fontSize: 12, color: colors.textMuted, flexShrink: 1 },
   tapHint:      { fontSize: 12, color: colors.primary, fontWeight: weight.label },
+
+  endedPill:    { borderRadius: radius.pill, backgroundColor: colors.neutralSoft, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8 },
+  endedTxt:     { color: colors.textMuted, fontWeight: weight.label, fontSize: 11 },
+  endedHint:    { fontSize: 12, color: colors.textMuted, fontWeight: weight.label },
 
   empty:        { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 14, paddingHorizontal: spacing.h },
 });

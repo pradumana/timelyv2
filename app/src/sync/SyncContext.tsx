@@ -140,6 +140,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
         if (prev && !reachable) return false;
         return reachable;
       });
+      // When connectivity is restored, refresh the pending count so the SyncBar
+      // and home tab update immediately (the scheduler's drain will bump syncEpoch).
+      if (reachable) void refreshPending();
     });
     return () => { onNet(); };
   }, [refreshPending]);

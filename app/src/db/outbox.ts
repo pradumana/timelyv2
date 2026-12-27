@@ -396,3 +396,45 @@ export async function getSessionEnd(batchId: string, istDay: string): Promise<st
   );
   return rows[0]?.ended_at_iso ?? null;
 }
+
+// ─── Bulk session-start/end query (home tab N+1 fix) ─────────────────────────
+
+export interface BatchSessionState {
+  batchId: string;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+
+/**
+ * Fetches session start and end times for multiple batches in a single query.
+ * Replaces N sequential getSessionStart/getSessionEnd calls in buildCards().
+ */
+export async function batchSessionStates(
+  batchIds: string[],
+  istDay: string,
+): Promise<Map<string, BatchSessionState>> {
+  const result = new Map<string, BatchSessionState>(
+    batchIds.map((id) => [id, { batchId: id, startedAt: null, endedAt: null }]),
+  );
+  if (batchIds.length === 0) return result;
+  const db = await openDb();
+  const placeholders = batchIds.map(() => '?').join(',');
+  const rows = await db.getAllAsync<{
+    batch_id: string;
+    started_at_iso: string;
+    ended_at_iso: string | null;
+  }>(
+    `SELECT batch_id, started_at_iso, ended_at_iso
+       FROM session_starts
+      WHERE batch_id IN (${placeholders}) AND local_day = ?`,
+    [...batchIds, istDay],
+  );
+  for (const row of rows) {
+    const s = result.get(row.batch_id);
+    if (s) {
+      s.startedAt = row.started_at_iso;
+      s.endedAt   = row.ended_at_iso ?? null;
+    }
+  }
+  return result;
+}

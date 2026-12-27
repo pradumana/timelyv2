@@ -91,13 +91,11 @@ public sealed class DayRollupWorker(
             var tenantId = entry.TenantId;
             var memberId = entry.MemberId;
             var day      = entry.Day;
-            var dayStart = day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
-            var dayEnd   = dayStart.AddDays(1);
 
             var agg = await db.AttendanceEvents
                 .Where(e => e.TenantId == tenantId
                     && (e.MemberId == memberId || e.UserId == memberId)
-                    && e.ServerTimestamp >= dayStart && e.ServerTimestamp < dayEnd)
+                    && e.ServerDay == day)
                 .GroupBy(_ => 1)
                 .Select(g => new
                 {

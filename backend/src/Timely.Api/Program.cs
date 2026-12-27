@@ -132,6 +132,7 @@ app.UseAuthorization();
 app.MapAuthEndpoints();
 app.MapReferenceEndpoints();
 app.MapAttendanceEndpoints();
+app.MapSessionEndpoints();
 app.MapPhotoEndpoints();
 app.MapDeviceTokenEndpoints();
 app.MapAdminEndpoints();

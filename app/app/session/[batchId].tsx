@@ -23,6 +23,7 @@ import { FlashList } from '@shopify/flash-list';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import type { BatchDto, MemberDto } from '../../src/api/types';
+import { api } from '../../src/api/client';
 import {
   captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, GRACE_MINUTES,
 } from '../../src/features/attendance/punch';
@@ -131,6 +132,12 @@ function ConfirmDialog({
 
 // ─── Pure helpers ─────────────────────────────────────────────────────────────
 function isActive(m: MemberDto) { return !m.status || m.status === 'active'; }
+/** Dropout students can be manually marked present but are excluded from bulk start/end. */
+function isDropout(m: MemberDto) { return m.status === 'dropout'; }
+/** Students eligible for display (all statuses except transferred/completed). */
+function isVisible(m: MemberDto) {
+  return !m.status || m.status === 'active' || m.status === 'dropout';
+}
 
 function statusLabel(s: MemberDto['status']): string {
   switch (s) {
@@ -224,9 +231,9 @@ const MemberRow = memo(function MemberRow({
     item.left    ? 'left'    :
     item.checked ? 'checked' : 'unchecked';
 
-  // Absent + active + session open + not ended = selectable for multi-mark
+  // Absent + (active OR dropout) + session open + not ended = selectable for multi-mark
   const isAbsentSelectable = !item.checked && !item.left && !item.rowDimmed && sessionOpen && !sessionEnded;
-  // Already-present (but not left) = tappable to uncheck
+  // Already-present (but not left) = tappable to uncheck (active only; dropouts can't be unchecked by bulk)
   const isPresentUncheckable = item.checked && !item.left && !sessionEnded;
 
   const histColor = item.histPct == null ? colors.textFaint
@@ -473,19 +480,23 @@ export default function SessionScreen() {
   }, [sessionStart, sessionEnd]);
 
   const activeMembers = useMemo(() => members.filter(isActive), [members]);
+  /** Members shown in the list: active + dropout (transferred/completed are hidden). */
+  const visibleMembers = useMemo(() => members.filter(isVisible), [members]);
 
   const { checkedCount, leftCount } = useMemo(() => {
     let checked = 0, left = 0;
-    for (const m of activeMembers) {
+    // Count present/left for ALL visible members (active + dropout).
+    for (const m of visibleMembers) {
       const s = punchStates.get(m.id);
       if (s?.punchedIn && !s.anyPunchOut) checked++;
       if (s?.punchedOut) left++;
     }
     return { checkedCount: checked, leftCount: left };
-  }, [activeMembers, punchStates]);
+  }, [visibleMembers, punchStates]);
 
   const presentTotal = checkedCount + leftCount;
-  const absentCount  = activeMembers.length - presentTotal;
+  // Absent = visible (active+dropout) students with no punch-in today.
+  const absentCount  = visibleMembers.length - presentTotal;
 
   const sessionOpen  = sessionStart !== null;
   const graceOpen    = graceSecsLeft !== null && !sessionEnd; // never show grace if session ended
@@ -504,6 +515,7 @@ export default function SessionScreen() {
     if (bulkBusy.current || !batch) return;
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(members.map((m) => m.id), today);
+    // Bulk start only marks strictly-active students; dropouts must opt-in manually.
     const activeNow   = members.filter(isActive);
     const unmarked    = activeNow.filter((m) => !freshStates.get(m.id)?.punchedIn);
 
@@ -531,6 +543,8 @@ export default function SessionScreen() {
     if (bulkBusy.current || !batch) return;
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(members.map((m) => m.id), today);
+    // End session only auto-punches-out active students; dropout punch-outs are ignored
+    // in the bulk path so their attendance record is preserved as-is.
     const present     = members.filter(isActive).filter(
       (m) => freshStates.get(m.id)?.punchedIn && !freshStates.get(m.id)?.anyPunchOut,
     );
@@ -553,6 +567,9 @@ export default function SessionScreen() {
           setSessionEnd(endTime);
           // Persist end so reload/refresh never clears it for this IST day
           await recordSessionEnd(batch.id, today, endTime);
+          // Notify the server that this session is closed. Best-effort — the
+          // local lock is immediate; the server call prevents late offline marks.
+          void api.endSession(batch.id, today).catch(() => undefined);
           await refreshStates(members);
           refreshPending();
           flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
@@ -621,9 +638,9 @@ export default function SessionScreen() {
   const selectionMode = selection.size > 0;
 
   const toggleSelect = useCallback((member: MemberDto) => {
-    // Guard: only absent + active students can be selected
+    // Guard: only absent visible (active + dropout) students can be selected
     const ps = punchStates.get(member.id);
-    if (ps?.punchedIn || !isActive(member)) return;
+    if (ps?.punchedIn || (!isActive(member) && !isDropout(member))) return;
     setSelection((prev) => {
       const next = new Set(prev);
       if (next.has(member.id)) next.delete(member.id);
@@ -634,13 +651,13 @@ export default function SessionScreen() {
 
   const clearSelection = useCallback(() => setSelection(new Set()), []);
 
-  // Select every currently-absent active student at once
+  // Select every currently-absent active/dropout student at once
   const selectAllAbsent = useCallback(() => {
-    const absentIds = members
-      .filter((m) => isActive(m) && !punchStates.get(m.id)?.punchedIn && sessionOpen && !sessionEnded)
+    const absentIds = visibleMembers
+      .filter((m) => !punchStates.get(m.id)?.punchedIn && sessionOpen && !sessionEnded)
       .map((m) => m.id);
     setSelection(new Set(absentIds));
-  }, [members, punchStates, sessionOpen, sessionEnded]);
+  }, [visibleMembers, punchStates, sessionOpen, sessionEnded]);
 
   /**
    * Mark all selected absent students present.
@@ -654,7 +671,7 @@ export default function SessionScreen() {
     // Re-resolve members from current state (race-condition guard: a student
     // may have been marked present by the bulk-start between selection and confirm)
     const selectedMembers = members.filter(
-      (m) => selection.has(m.id) && isActive(m) && !punchStates.get(m.id)?.punchedIn,
+      (m) => selection.has(m.id) && isVisible(m) && !punchStates.get(m.id)?.punchedIn,
     );
     if (selectedMembers.length === 0) {
       flash('All selected students are already present.', 'warn');
@@ -717,10 +734,10 @@ export default function SessionScreen() {
   const { rows, stickyHeaderIndices } = useMemo(() => {
     const q = query.trim().toLowerCase();
     let scoped = q
-      ? members.filter((m) =>
+      ? visibleMembers.filter((m) =>
           `${m.firstName} ${m.lastName ?? ''}`.toLowerCase().includes(q) ||
           m.code.toLowerCase().includes(q))
-      : members;
+      : visibleMembers;
 
     // When trainer taps "Check N Absent" after session start, filter to absent only
     if (filterAbsent && sessionOpen && !sessionEnded) {
@@ -763,7 +780,8 @@ export default function SessionScreen() {
             : null,
           statusBadge: m.status && m.status !== 'active' ? statusLabel(m.status) : null,
           statusBadgeColor: statusColor(m.status),
-          rowDimmed: !isActive(m),
+          // Dimmed = transferred or completed (read-only); dropout is tappable during a session.
+          rowDimmed: m.status === 'transferred' || m.status === 'completed',
           rowDisabled: left || sessionEnded,
         });
       }
@@ -834,12 +852,12 @@ export default function SessionScreen() {
 
   function handleStartBtn() {
     if (!sessionOpen) {
-      // No session yet — start it (bulk punch-in all)
+      // No session yet — start it (bulk punch-in all active students)
       void startSession();
       return;
     }
     if (presentTotal === activeMembers.length && activeMembers.length > 0) {
-      // All present — no-op, button is cosmetic
+      // All active present — no-op, button is cosmetic
       return;
     }
     // Session running with absents — toggle absent filter to show only absent students
@@ -895,7 +913,7 @@ export default function SessionScreen() {
         <SearchBar
           value={query}
           onChange={(t) => { setQuery(t); if (t) setFilterAbsent(false); if (t) clearSelection(); }}
-          placeholder={filterAbsent ? `${absentCount} absent students…` : `Search ${activeMembers.length} students…`}
+          placeholder={filterAbsent ? `${absentCount} absent students…` : `Search ${visibleMembers.length} students…`}
         />
       </View>
       {/* Absent-filter chip */}

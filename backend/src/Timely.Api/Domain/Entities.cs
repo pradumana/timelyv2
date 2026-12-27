@@ -165,3 +165,18 @@ public sealed class DeviceToken
     public DateTime RegisteredAt { get; set; }
     public bool Active { get; set; } = true;
 }
+
+/// <summary>
+/// Records when a trainer explicitly ended a session for a batch on a given IST day.
+/// Used by the ingestor to reject attendance events submitted after the session was closed.
+/// One row per (tenant, trainer, batch, ist_day) — a trainer may only end once per day.
+/// </summary>
+public sealed class SessionEnd
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Guid UserId { get; set; }     // trainer who ended the session
+    public Guid BatchId { get; set; }
+    public DateOnly IstDay { get; set; }
+    public DateTime EndedAt { get; set; } // server UTC timestamp
+}
