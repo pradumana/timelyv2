@@ -32,6 +32,19 @@ const INSERT_SQL = `INSERT INTO attendance_outbox
    ON CONFLICT(event_id) DO NOTHING`;
 
 async function insertOne(db: SQLite.SQLiteDatabase, event: AttendanceEventIn, now: string): Promise<void> {
+  // For punch_out: a second session on the same IST day produces a new checkout
+  // that conflicts with the unique index (one punch_out per member per day).
+  // Delete any queued/failed punch_out for this member+day before inserting so
+  // the second session's checkout isn't silently dropped. Already-synced rows
+  // are left untouched — the new row will hit the UNIQUE catch below.
+  if (event.kind === 'punch_out' && event.memberId) {
+    await db.runAsync(
+      `DELETE FROM attendance_outbox
+        WHERE member_id = ? AND local_day = ? AND kind = 'punch_out'
+          AND state IN ('queued','failed')`,
+      [event.memberId, istDayKey(event.clientTimestamp)],
+    );
+  }
   try {
     await db.runAsync(
       INSERT_SQL,
@@ -41,7 +54,7 @@ async function insertOne(db: SQLite.SQLiteDatabase, event: AttendanceEventIn, no
   } catch (e) {
     // The partial UNIQUE index (one punch_in per member/IST-day) fires as a raw
     // constraint error, not an ON CONFLICT target: treat it as already queued.
-    // Same for the punch_out uniqueness index added in migration 8.
+    // Same for the punch_out uniqueness index (second session already-synced rows).
     if (!(e instanceof Error) || !/UNIQUE/i.test(e.message)) throw e;
   }
 }
@@ -208,6 +221,9 @@ export async function applyAcks(
  * Only rows rejected with a TRANSIENT reason are requeued:
  *   - batch_not_assigned: the trainer's JWT batches claim was stale; after a
  *     token rotation the resend will succeed.
+ *   - session_ended: the event belonged to a second session on the same IST day
+ *     and was rejected against the first session's end time. After the server
+ *     fix (clientTimestamp vs endedAt comparison) these will be accepted.
  *   - null reason: legacy quarantines written before reasons existed — give
  *     them one fresh retry so they are not stranded forever.
  *
@@ -220,7 +236,7 @@ export async function requeueRecoverableQuarantined(): Promise<number> {
     `UPDATE attendance_outbox
         SET state = 'queued', attempts = 0, next_retry_at = 0, updated_at = ?
       WHERE state = 'quarantined'
-        AND (reject_reason IS NULL OR reject_reason = 'batch_not_assigned')`,
+        AND (reject_reason IS NULL OR reject_reason IN ('batch_not_assigned', 'session_ended'))`,
     [utcNowIso()],
   );
   return result.changes ?? 0;

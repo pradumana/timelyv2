@@ -26,6 +26,8 @@ export interface SyncStatusValue {
   syncState: SyncState;
   lastMessage: string | null;
   online: boolean;
+  /** True when the SyncBar is visible at the top of the screen (consuming insets.top). */
+  syncBarVisible: boolean;
   /** Increments whenever the outbox pending count changes — screens re-read local data on change. */
   syncEpoch: number;
   triggerSync(): Promise<void>;
@@ -170,7 +172,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
 
   return (
     <SyncContext.Provider
-      value={{ pending, quarantined, syncState, lastMessage, online, syncEpoch, triggerSync, refreshPending, bumpEpoch }}
+      value={{ pending, quarantined, syncState, lastMessage, online,
+               syncBarVisible: !online || syncState === 'syncing' || pending > 0 || quarantined > 0 || !!lastMessage,
+               syncEpoch, triggerSync, refreshPending, bumpEpoch }}
     >
       {children}
     </SyncContext.Provider>

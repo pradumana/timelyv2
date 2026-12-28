@@ -35,7 +35,7 @@ import {
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
-import { captureAndUploadPhoto } from '../../src/features/photos/photoCapture';
+import { captureAndUploadPhoto, queueClassPhoto } from '../../src/features/photos/photoCapture';
 import * as Camera from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { colors, fs, ms, radius, shadow, spacing, weight } from '../../src/components/theme';
@@ -479,7 +479,7 @@ export default function SessionScreen() {
   const [endSelectMode,        setEndSelectMode]         = useState(false);
   const [endCheckoutSelection, setEndCheckoutSelection]  = useState<Set<string>>(new Set());
   const endPresentMembersRef = useRef<MemberDto[]>([]);
-  const { triggerSync, refreshPending, bumpEpoch } = useSyncStatus();
+  const { triggerSync, refreshPending, bumpEpoch, syncBarVisible } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
   const inFlight        = useRef<Set<string>>(new Set());
@@ -595,10 +595,9 @@ export default function SessionScreen() {
   // counts for the session but is surfaced separately so Present never exceeds
   // Enrolled (C13/C14).
   const presentTotal  = presentActiveCount;
-  // Unmarked/Absent = every visible student (active + dropout) not marked
-  // present. Matches the main list contents exactly, tabs and stats agree (C14).
-  const markedVisible = presentActiveCount + dropoutPresentCount;
-  const absentCount   = visibleMembers.length - markedVisible;
+  // Unmarked/Absent = active students not yet marked. Dropouts are excluded from
+  // this count so Enrolled + Unmarked/Absent always add up consistently (C14).
+  const absentCount   = activeMembers.length - presentActiveCount;
 
   // Visible students currently marked present (not yet left) — drives the
   // Present tab count so the tab label matches the rows it renders (C14).
@@ -646,9 +645,20 @@ export default function SessionScreen() {
       flash('All students already marked present.', 'ok'); return;
     }
 
+    // Photo is required before saving marks.
+    const photoUri = await captureEndPhoto();
+    if (photoUri === 'cancelled') {
+      flash('Photo cancelled — no students marked. Take a class photo to confirm.', 'warn');
+      return;
+    }
+    if (photoUri === 'denied') {
+      flash('Camera permission required to mark all present.', 'warn');
+      return;
+    }
+
     bulkBusy.current = true;
     try {
-      await captureBulkPunchIn(unmarked.length ? unmarked : activeNow, batch);
+      await captureBulkPunchIn(unmarked.length ? unmarked : activeNow, batch, photoUri);
       const start = await getSessionStart(batch.id, today);
       setSessionStart(start);
       sessionEndRef.current = null;
@@ -669,6 +679,17 @@ export default function SessionScreen() {
     setStartChoiceVisible(false);
     const today   = istDayKey(utcNowIso());
     const todayDt = new Date(`${today}T00:00:00+05:30`);
+
+    // Photo is required before saving marks.
+    const photoUri = await captureEndPhoto();
+    if (photoUri === 'cancelled') {
+      flash('Photo cancelled — no students marked. Take a class photo to confirm.', 'warn');
+      return;
+    }
+    if (photoUri === 'denied') {
+      flash('Camera permission required to mark attendance.', 'warn');
+      return;
+    }
 
     bulkBusy.current = true;
     try {
@@ -711,7 +732,7 @@ export default function SessionScreen() {
         return;
       }
 
-      await captureBulkPunchIn(toMark, batch);
+      await captureBulkPunchIn(toMark, batch, photoUri);
       const start = await getSessionStart(batch.id, today);
       setSessionStart(start);
       sessionEndRef.current = null;
@@ -926,11 +947,37 @@ export default function SessionScreen() {
 
     try {
       if (!ps?.punchedIn) {
+        // Photo is required before saving a single mark-in.
+        let photoUri: string | null = null;
+        try {
+          const { status } = await Camera.Camera.requestCameraPermissionsAsync();
+          if (status !== Camera.PermissionStatus.GRANTED) {
+            flash('Camera permission required to mark present.', 'warn');
+            // Undo optimistic update.
+            setPunchStates((prev) => { const next = new Map(prev); next.delete(member.id); return next; });
+            return;
+          }
+          const result = await ImagePicker.launchCameraAsync({
+            mediaTypes: 'images', quality: 0.85, allowsEditing: false, exif: false,
+          });
+          if (result.canceled || !result.assets?.[0]?.uri) {
+            flash('Photo required — tap the student again to mark present.', 'warn');
+            setPunchStates((prev) => { const next = new Map(prev); next.delete(member.id); return next; });
+            return;
+          }
+          photoUri = result.assets[0].uri;
+        } catch {
+          flash('Camera error — could not open camera. Try again.', 'warn');
+          setPunchStates((prev) => { const next = new Map(prev); next.delete(member.id); return next; });
+          return;
+        }
+
         const outcome = await capturePunch({ kind: 'punch_in', member, batch });
         bumpEpoch();
         refreshPending();
         triggerSync();
-        void captureAndUploadPhoto(outcome.eventId).catch(() => null);
+        // Queue the photo that was already captured, keyed to the new event.
+        void queueClassPhoto(outcome.eventId, photoUri).catch(() => null);
         // Members don't change mid-session — only re-read punch states, not the full cache
         await refreshStates(members);
         console.log(`[Perf] mark present: ${Date.now() - t0}ms`);
@@ -1270,8 +1317,10 @@ export default function SessionScreen() {
   return (
     <View style={styles.root}>
 
-      {/* Top bar — paddingTop clears the status bar (E18) */}
-      <View style={[styles.topBar, { paddingTop: insets.top + ms(12) }]}>
+      {/* Top bar — paddingTop clears the status bar only when SyncBar is hidden (E18).
+           When SyncBar is visible it already occupies insets.top; adding it again
+           would create a double gap. */}
+      <View style={[styles.topBar, { paddingTop: (syncBarVisible ? 0 : insets.top) + ms(12) }]}>
         <AnimatedPressable
           onPress={() => router.back()}
           hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
@@ -1297,7 +1346,7 @@ export default function SessionScreen() {
           {graceOpen && <PulseDot color={colors.success} />}
         </View>
         <View style={styles.bannerTextWrap}>
-          <Text style={[styles.bannerTitle, { color: bannerAccent }]} numberOfLines={1}>
+          <Text style={[styles.bannerTitle, { color: bannerAccent }]} numberOfLines={2}>
             {bannerTitle()}
           </Text>
           <Text style={styles.bannerSub} numberOfLines={2}>{bannerSub()}</Text>

@@ -118,7 +118,7 @@ function StatCard({
 export default function ProfileScreen() {
   const router    = useRouter();
   const { state } = useSession();
-  const { pending, syncState, online, triggerSync } = useSyncStatus();
+  const { pending, quarantined, syncState, online, triggerSync } = useSyncStatus();
   const [busy,       setBusy]       = useState(false);
   const [showDialog, setShowDialog] = useState(false);
 
@@ -174,6 +174,7 @@ export default function ProfileScreen() {
     syncState === 'auth_error' ? 'Sign-in issue — will retry' :
     syncState === 'failed'     ? 'Retrying failed events' :
     pending > 0                ? `${pending} record${pending !== 1 ? 's' : ''} waiting to sync` :
+    quarantined > 0            ? `${quarantined} mark${quarantined !== 1 ? 's' : ''} rejected — tap to retry` :
                                  'All synced';
 
   return (
@@ -217,15 +218,15 @@ export default function ProfileScreen() {
             <Text style={styles.cardLabel}>Sync status</Text>
             <View style={[
               styles.pendingPill,
-              { backgroundColor: pending > 0 || !online ? colors.warningSoft : colors.successSoft },
+              { backgroundColor: pending > 0 || quarantined > 0 || !online ? colors.warningSoft : colors.successSoft },
             ]}>
               <Ionicons
-                name={(pending > 0 || !online ? 'cloud-upload-outline' : 'checkmark-circle-outline') as never}
+                name={(pending > 0 || quarantined > 0 || !online ? 'cloud-upload-outline' : 'checkmark-circle-outline') as never}
                 size={ms(13)}
-                color={pending > 0 || !online ? '#92400e' : '#065f46'}
+                color={pending > 0 || quarantined > 0 || !online ? '#92400e' : '#065f46'}
               />
               <Text
-                style={[styles.pendingPillTxt, { color: pending > 0 || !online ? '#92400e' : '#065f46' }]}
+                style={[styles.pendingPillTxt, { color: pending > 0 || quarantined > 0 || !online ? '#92400e' : '#065f46' }]}
                 numberOfLines={1}
               >
                 {statusText}
@@ -286,7 +287,7 @@ const ringSize   = ms(88);
 const styles = StyleSheet.create({
   safe:          { flex: 1, backgroundColor: colors.bg },
   scroll:        { flex: 1 },
-  scrollContent: { padding: spacing.h, paddingBottom: ms(8) },
+  scrollContent: { padding: spacing.h, paddingBottom: ms(130) },
 
   avatarBlock: { alignItems: 'center', paddingVertical: ms(24) },
   avatarRing:  {

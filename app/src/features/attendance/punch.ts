@@ -116,14 +116,14 @@ export async function capturePunch(params: {
  *   1. Enqueue all events                — instant
  *   2. Drain immediately                 — all events reach the server now
  *   3. GPS enrichment (best-effort)      — attaches location to already-uploaded events
- *      If events were accepted, the server patches via photo/GPS PATCH (future).
- *      If still pending (network hiccup), second drain sends enriched payload.
+ *   4. Photo (if provided)               — queued via durable photo queue keyed to first event
  *
  * Records session start time so individual latecomers get the correct reason.
  */
 export async function captureBulkPunchIn(
   members: MemberDto[],
   batch: BatchDto,
+  photoUri?: string | null,
 ): Promise<string[]> {
   const now = utcNowIso();
   const istDay = istDayKey(now);
@@ -137,15 +137,17 @@ export async function captureBulkPunchIn(
   // Drain immediately — do not wait for GPS.
   void drainOutbox().catch(() => undefined);
 
-  // GPS enrichment fires after drain.
+  // GPS + photo enrichment fires after drain.
   void (async () => {
-    const loc = await getBestLocation().catch(() => null);
-    if (!loc) return;
+    const [loc, photoKey] = await Promise.all([
+      getBestLocation().catch(() => null),
+      photoUri ? queueClassPhoto(eventIds[0]!, photoUri).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (!loc && !photoKey) return;
     await Promise.all(eventIds.map((id) =>
       attachEnrichment(id, {
-        latitude: loc.latitude,
-        longitude: loc.longitude,
-        gpsAccuracyMeters: loc.accuracy,
+        ...(loc      ? { latitude: loc.latitude, longitude: loc.longitude, gpsAccuracyMeters: loc.accuracy } : {}),
+        ...(photoKey ? { photoObjectKey: photoKey } : {}),
       }).catch(() => undefined),
     ));
     // Second drain picks up enriched payloads for any events still pending

@@ -60,16 +60,19 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             .Select(e => e.BatchId!.Value)
             .Distinct()
             .ToList();
-        HashSet<Guid> endedBatchIds = [];
+        // Map batchId → endedAt so we can reject only events whose clientTimestamp
+        // precedes the session-end time. A second session started on the same IST day
+        // produces events with clientTimestamp > endedAt — those must be accepted.
+        Dictionary<Guid, DateTime> sessionEndTimes = [];
         if (payloadBatchIds.Count > 0)
         {
             var ended = await db.SessionEnds
                 .Where(s => s.TenantId == tenantId
                     && payloadBatchIds.Contains(s.BatchId)
                     && s.IstDay == istDay)
-                .Select(s => s.BatchId)
+                .Select(s => new { s.BatchId, s.EndedAt })
                 .ToListAsync(ct);
-            endedBatchIds = ended.ToHashSet();
+            sessionEndTimes = ended.ToDictionary(s => s.BatchId, s => s.EndedAt);
         }
 
         // ── Step 1: validate + de-dup within the payload ──────────────────────
@@ -114,8 +117,12 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 outcomes[i] = "rejected";
                 reasons[i]  = "batch_not_assigned"; // recoverable after token refresh
             }
-            // Reject attendance written after the trainer explicitly ended the session.
-            else if (e.BatchId.HasValue && endedBatchIds.Contains(e.BatchId.Value))
+            // Reject only events whose clientTimestamp is before the session-end time.
+            // A second session on the same IST day produces events with clientTimestamp
+            // after endedAt — those are accepted, not rejected as "session_ended".
+            else if (e.BatchId.HasValue
+                && sessionEndTimes.TryGetValue(e.BatchId.Value, out var endedAt)
+                && e.ClientTimestamp < endedAt)
             {
                 outcomes[i] = "rejected";
                 reasons[i]  = "session_ended";
