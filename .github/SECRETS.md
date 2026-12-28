@@ -9,6 +9,15 @@ Go to **GitHub → your repo → Settings → Secrets and variables → Actions 
 | Secret name | Value |
 |---|---|
 | `API_BASE_URL` | Your production API URL, e.g. `https://timelyv2.onrender.com` |
+| `EXPO_TOKEN` | Expo personal access token — see below |
+
+### Getting your EXPO_TOKEN
+1. Go to [expo.dev/settings/access-tokens](https://expo.dev/settings/access-tokens)
+2. Click **Create token** → name it `github-actions` → copy it
+3. Add it as `EXPO_TOKEN` in **GitHub → Settings → Secrets and variables → Actions**
+
+This token lets the `ota` job in `android.yml` push OTA updates via `eas update` on every push to `main` — no reinstall needed on devices.
+| `API_BASE_URL` | Your production API URL, e.g. `https://timelyv2.onrender.com` |
 
 ---
 

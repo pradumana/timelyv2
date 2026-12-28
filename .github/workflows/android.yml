@@ -165,3 +165,49 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # OTA update — pushes a new JS bundle to all installed devices via EAS Update.
+  # Runs only on pushes to main (not PRs) so users always get the latest fix
+  # without reinstalling the app.
+  # Requires EXPO_TOKEN secret (see SECRETS.md).
+  # ─────────────────────────────────────────────────────────────────────────────
+  ota:
+    name: OTA update (EAS Update)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install npm dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --prefer-offline --legacy-peer-deps
+
+      - name: Write app .env
+        working-directory: ${{ env.APP_DIR }}
+        run: echo "EXPO_PUBLIC_API_BASE_URL=${{ secrets.API_BASE_URL }}" > .env
+
+      - name: Install EAS CLI
+        run: npm install -g eas-cli
+
+      - name: Push OTA update
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          eas update \
+            --branch production \
+            --message "${COMMIT_MSG} (${SHORT_SHA})" \
+            --non-interactive
