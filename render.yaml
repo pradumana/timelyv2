@@ -25,7 +25,7 @@ services:
       - key: ConnectionStrings__Default
         sync: false
       - key: Auth__SigningKey
-        generateValue: true
+        sync: false   # set a fixed 64-char secret in Render dashboard; generateValue rotates on each deploy, invalidating all refresh tokens
       - key: Auth__Issuer
         value: timely-api
       - key: Auth__Audience
@@ -48,11 +48,9 @@ services:
         sync: false
       - key: Photos__S3__SecretKey
         sync: false
-      # ServiceRoleKey triggers auto-detect: when S3 ServiceUrl is supabase.co,
-      # the backend switches to the REST API instead of S3 compat (which needs
-      # rotating keys). This key never expires.
+      # ServiceRoleKey — set this as a secret in Render dashboard, not here
       - key: Photos__Supabase__ServiceRoleKey
-        value: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhrdWJ3ZHpna2xia2htaWxvdm9wIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NzQ0MDg2MSwiZXhwIjoyMTEzMDE2ODYxfQ.VnNyZEnl7zaiJy_WKv3j3W8d2u3_W78fb6xEN4pbnJs
+        sync: false
       - key: Seed__Enabled
         value: "false"
       - key: Seed__TrainerPassword
