@@ -1,0 +1,31 @@
+name: Keep-alive ping
+
+# Pings the Render backend every 10 minutes so the container never cold-starts.
+# GitHub Actions cron minimum is 5 minutes; 10 is plenty for Render's ~15 min
+# idle timeout.
+#
+# If the backend is genuinely down (non-200) the step fails and GitHub sends
+# an email to the repo owner — free alerting with no extra setup.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'   # every 10 minutes, 24 × 7
+  workflow_dispatch:          # manual trigger from Actions tab to test
+
+jobs:
+  ping:
+    name: Ping backend health
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping /health
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --max-time 20 \
+            https://timelyv2.onrender.com/health)
+          echo "Response: $STATUS"
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Backend returned HTTP $STATUS — possible cold start or outage"
+            exit 1
+          fi
+          echo "Backend is healthy."
