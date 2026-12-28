@@ -224,13 +224,17 @@ const HeaderRow = memo(function HeaderRow({ title }: { title: string }) {
 
 const MemberRow = memo(function MemberRow({
   item, onToggle, onSelectToggle, selected, sessionOpen, sessionEnded,
+  endSelectMode, endSelected, onEndSelectToggle,
 }: {
   item: Extract<SessionRow, { kind: 'member' }>;
-  onToggle: (member: MemberDto) => void;        // uncheck a present student
-  onSelectToggle: (member: MemberDto) => void;  // tap an absent student → add/remove from selection
+  onToggle: (member: MemberDto) => void;
+  onSelectToggle: (member: MemberDto) => void;
   selected: boolean;
   sessionOpen: boolean;
   sessionEnded: boolean;
+  endSelectMode: boolean;
+  endSelected: boolean;
+  onEndSelectToggle: (member: MemberDto) => void;
 }) {
   const cbState: 'checked' | 'unchecked' | 'left' =
     item.left    ? 'left'    :
@@ -245,12 +249,13 @@ const MemberRow = memo(function MemberRow({
     : item.histPct >= 75 ? colors.success : item.histPct >= 50 ? colors.warning : colors.danger;
 
   function handlePress() {
-    if (isAbsentSelectable) {
+    if (endSelectMode && item.checked && !item.left) {
+      onEndSelectToggle(item.member);
+    } else if (isAbsentSelectable) {
       onSelectToggle(item.member);
     } else if (isPresentUncheckable) {
       onToggle(item.member);
     }
-    // left / ended / inactive → no-op
   }
 
   return (
@@ -259,14 +264,18 @@ const MemberRow = memo(function MemberRow({
         styles.row,
         item.rowDimmed && styles.rowInactive,
         item.checked && !item.left && styles.rowPresent,
-        selected && styles.rowSelected,
+        (selected || endSelected) && styles.rowSelected,
       ]}
       onPress={handlePress}
-      activeOpacity={(!isAbsentSelectable && !isPresentUncheckable) ? 1 : 0.75}
+      activeOpacity={(!isAbsentSelectable && !isPresentUncheckable && !(endSelectMode && item.checked)) ? 1 : 0.75}
       disabled={false}
     >
-      {/* Absent rows show selection circle; present/left rows show the checkbox */}
-      {isAbsentSelectable ? (
+      {/* End-select mode on present rows = checkout selection circle */}
+      {endSelectMode && item.checked && !item.left ? (
+        <View style={[styles.selectionCircle, endSelected && styles.selectionCircleActive]}>
+          {endSelected && <Ionicons name="checkmark" size={ms(14)} color="#ffffff" />}
+        </View>
+      ) : isAbsentSelectable ? (
         <View style={[styles.selectionCircle, selected && styles.selectionCircleActive]}>
           {selected && <Ionicons name="checkmark" size={ms(14)} color="#ffffff" />}
         </View>
@@ -465,6 +474,11 @@ export default function SessionScreen() {
   const [activeTab,     setActiveTab]     = useState<'unmarked' | 'present'>('unmarked');
   // Shows the "how to start?" choice sheet
   const [startChoiceVisible, setStartChoiceVisible] = useState(false);
+  // B: End Session choice sheet + individual-checkout selection state
+  const [endChoiceVisible,     setEndChoiceVisible]     = useState(false);
+  const [endSelectMode,        setEndSelectMode]         = useState(false);
+  const [endCheckoutSelection, setEndCheckoutSelection]  = useState<Set<string>>(new Set());
+  const endPresentMembersRef = useRef<MemberDto[]>([]);
   const { triggerSync, refreshPending, bumpEpoch } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
@@ -740,48 +754,144 @@ export default function SessionScreen() {
     if (bulkBusy.current || !batch) return;
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(members.map((m) => m.id), today);
-    // End session only auto-punches-out active students; dropout punch-outs are ignored
-    // in the bulk path so their attendance record is preserved as-is.
-    const present     = members.filter(isActive).filter(
-      (m) => freshStates.get(m.id)?.punchedIn && !freshStates.get(m.id)?.anyPunchOut,
+
+    // Build the present list (active + dropouts who are checked in, not yet left)
+    const presentMembers = members.filter(
+      (m) => (isActive(m) || isDropout(m)) &&
+             freshStates.get(m.id)?.punchedIn &&
+             !freshStates.get(m.id)?.anyPunchOut,
     );
-    // Count students who will be marked absent (active + visible but not present, not left)
-    const willBeAbsent = members.filter(isActive).filter(
-      (m) => !freshStates.get(m.id)?.punchedIn,
-    ).length;
+
+    if (presentMembers.length === 0) {
+      // Nobody to check out — confirm and end immediately
+      setDialog({
+        title: 'End Session',
+        body: 'All students already left. Mark session as ended?',
+        confirmLabel: 'End Session',
+        confirmVariant: 'danger',
+        iconName: 'stop-circle-outline',
+        onConfirm: () => { setDialog(null); void commitEndSession([], batch, today); },
+      });
+      return;
+    }
+
+    // Show the choice sheet — B spec: "Select individual" or "Mark all"
+    setEndChoiceVisible(true);
+    endPresentMembersRef.current = presentMembers;
+  }
+
+  /** Called when trainer picks "Mark all" from end-session choice sheet */
+  async function endWithMarkAll() {
+    setEndChoiceVisible(false);
+    const presentMembers = endPresentMembersRef.current ?? [];
+    if (!batch) return;
+    const today = istDayKey(utcNowIso());
+
+    // Take a class photo before confirming (same flow as Start Session)
+    const photoUri = await captureEndPhoto();
+    if (photoUri === 'cancelled') return; // trainer cancelled — no changes
+    if (photoUri === 'denied') {
+      flash('Camera permission required to end session.', 'warn');
+      return;
+    }
 
     setDialog({
       title: 'End Session',
-      body: willBeAbsent > 0
-        ? `${willBeAbsent} student${willBeAbsent !== 1 ? 's' : ''} will be marked absent.\n${present.length > 0 ? `${present.length} present student${present.length !== 1 ? 's' : ''} will be punched out.` : 'No students to punch out.'}`
-        : present.length > 0
-          ? `Punch out ${present.length} present student${present.length !== 1 ? 's' : ''} and end session?`
-          : 'All students already left. Mark session as ended?',
-      confirmLabel: 'End Session',
+      body: `Check out all ${presentMembers.length} present student${presentMembers.length !== 1 ? 's' : ''} and end session?`,
+      confirmLabel: 'Confirm End',
       confirmVariant: 'danger',
       iconName: 'stop-circle-outline',
-      onConfirm: async () => {
-        setDialog(null);
-        bulkBusy.current = true;
-        try {
-          if (present.length) await captureBulkPunchOut(present, batch);
-          const endTime = utcNowIso();
-          sessionEndRef.current = endTime;
-          setSessionEnd(endTime);
-          // Persist end so reload/refresh never clears it for this IST day
-          await recordSessionEnd(batch.id, today, endTime);
-          // Notify the server that this session is closed. Best-effort — the
-          // local lock is immediate; the server call prevents late offline marks.
-          void api.endSession(batch.id, today).catch(() => undefined);
-          await refreshStates(members);
-          bumpEpoch();
-          refreshPending();
-          flash(present.length ? `Session ended — ${present.length} punched out` : 'Session ended', 'ok');
-        } finally {
-          bulkBusy.current = false;
-        }
-      },
+      onConfirm: () => { setDialog(null); void commitEndSession(presentMembers, batch, today, photoUri ?? undefined); },
     });
+  }
+
+  /** Called when trainer picks "Select individual" — a multi-select sheet */
+  async function endWithSelectIndividual() {
+    setEndChoiceVisible(false);
+    // Re-use the existing multi-select mechanism: switch to Present tab and
+    // enter selection mode for checkout. Easier than a full new modal.
+    setActiveTab('present');
+    setEndSelectMode(true);
+    flash('Select who to check out, then tap "Check Out Selected"', 'info');
+  }
+
+  /** Confirm checkout of a custom selection (called from the checkout bar) */
+  async function commitCheckoutSelection() {
+    if (!batch || endCheckoutSelection.size === 0) return;
+    const today = istDayKey(utcNowIso());
+    const toCheckOut = members.filter((m) => endCheckoutSelection.has(m.id));
+
+    const photoUri = await captureEndPhoto();
+    if (photoUri === 'cancelled') return;
+    if (photoUri === 'denied') {
+      flash('Camera permission required.', 'warn');
+      return;
+    }
+
+    setDialog({
+      title: 'Check Out & End Session',
+      body: `Check out ${toCheckOut.length} student${toCheckOut.length !== 1 ? 's' : ''} and end session?\nUnselected present students will be marked "No check-out".`,
+      confirmLabel: 'Confirm End',
+      confirmVariant: 'danger',
+      iconName: 'stop-circle-outline',
+      onConfirm: () => { setDialog(null); void commitEndSession(toCheckOut, batch, today, photoUri ?? undefined); },
+    });
+  }
+
+  /**
+   * Shared end-session commit path.
+   * toCheckOut = members who get a punch_out. Everyone else present gets "no check-out" (no punch_out row).
+   */
+  async function commitEndSession(
+    toCheckOut: MemberDto[],
+    b: BatchDto,
+    today: string,
+    photoUri?: string,
+  ) {
+    bulkBusy.current = true;
+    try {
+      if (toCheckOut.length > 0) {
+        await captureBulkPunchOut(toCheckOut, b);
+        // Attach the end-session photo to the first punch_out event
+        if (photoUri) {
+          const { enqueuePendingPhoto } = await import('../../src/db/photoQueue');
+          const { normaliseToJpeg }     = await import('../../src/features/photos/photoCapture');
+          const jpeg       = await normaliseToJpeg(photoUri).catch(() => photoUri);
+          const persisted  = await enqueuePendingPhoto(`end-${b.id}-${today}`, jpeg);
+          console.log('[Photo] end-session photo queued:', persisted);
+        }
+      }
+      const endTime = utcNowIso();
+      sessionEndRef.current = endTime;
+      setSessionEnd(endTime);
+      setEndSelectMode(false);
+      setEndCheckoutSelection(new Set());
+      await recordSessionEnd(b.id, today, endTime);
+      void api.endSession(b.id, today).catch(() => undefined);
+      await refreshStates(members);
+      bumpEpoch();
+      refreshPending();
+      flash(toCheckOut.length
+        ? `Session ended — ${toCheckOut.length} checked out`
+        : 'Session ended', 'ok');
+    } finally {
+      bulkBusy.current = false;
+    }
+  }
+
+  /** Capture a photo for end-session. Returns uri, 'cancelled', or 'denied'. */
+  async function captureEndPhoto(): Promise<string | 'cancelled' | 'denied'> {
+    try {
+      const { status } = await Camera.Camera.requestCameraPermissionsAsync();
+      if (status !== Camera.PermissionStatus.GRANTED) return 'denied';
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: 'images', quality: 0.85, allowsEditing: false, exif: false,
+      });
+      if (result.canceled || !result.assets?.[0]?.uri) return 'cancelled';
+      return result.assets[0].uri;
+    } catch {
+      return 'cancelled';
+    }
   }
 
   async function toggleMember(member: MemberDto) {
@@ -1062,7 +1172,16 @@ export default function SessionScreen() {
     }
 
     return { rows: out, stickyHeaderIndices: sticky };
-  }, [members, punchStates, query, sessionOpen, sessionEnded, sessionStart, filterAbsent]);
+  }, [members, punchStates, query, sessionOpen, sessionEnded, sessionStart, filterAbsent, activeTab]);
+
+  const handleEndSelectToggle = useCallback((member: MemberDto) => {
+    setEndCheckoutSelection((prev) => {
+      const next = new Set(prev);
+      if (next.has(member.id)) next.delete(member.id);
+      else next.add(member.id);
+      return next;
+    });
+  }, []);
 
   const renderRow = useCallback(({ item }: { item: SessionRow }) =>
     item.kind === 'header'
@@ -1074,7 +1193,11 @@ export default function SessionScreen() {
           selected={selection.has(item.key)}
           sessionOpen={sessionOpen}
           sessionEnded={sessionEnded}
-        />, [handleToggle, toggleSelect, selection, sessionOpen, sessionEnded]);
+          endSelectMode={endSelectMode}
+          endSelected={endCheckoutSelection.has(item.key)}
+          onEndSelectToggle={handleEndSelectToggle}
+        />, [handleToggle, toggleSelect, selection, sessionOpen, sessionEnded,
+             endSelectMode, endCheckoutSelection, handleEndSelectToggle]);
 
   const keyExtractor = useCallback((item: SessionRow) => item.key, []);
 
@@ -1235,7 +1358,7 @@ export default function SessionScreen() {
                   : !sessionOpen
                     ? 'play'
                     : presentTotal === activeMembers.length && activeMembers.length > 0
-                      ? 'checkmark-done'
+                      ? 'checkmark'
                       : filterAbsent ? 'list-outline' : 'checkbox-outline'}
                 size={ms(16)}
                 color={activeMembers.length === 0 ? colors.textMuted : '#ffffff'}
@@ -1414,6 +1537,82 @@ export default function SessionScreen() {
                   activeOpacity={0.7}
                 >
                   <Text style={[dlg.btnTxtCancel, { color: colors.textFaint }]}>Cancel</Text>
+                </TouchableOpacity>
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
+
+      {/* End-session individual checkout bar — appears when endSelectMode is active */}
+      {endSelectMode && (
+        <View style={sel.bar}>
+          <TouchableOpacity
+            onPress={() => { setEndSelectMode(false); setEndCheckoutSelection(new Set()); }}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            style={sel.cancelBtn}
+          >
+            <Ionicons name="close" size={ms(20)} color={colors.textSoft} />
+          </TouchableOpacity>
+          <View style={sel.mid}>
+            <Text style={sel.countTxt}>
+              {endCheckoutSelection.size > 0
+                ? `${endCheckoutSelection.size} selected to check out`
+                : 'Tap present students to select for check-out'}
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={[sel.markBtn, { backgroundColor: colors.danger }, endCheckoutSelection.size === 0 && sel.markBtnDisabled]}
+            onPress={() => { void commitCheckoutSelection(); }}
+            disabled={endCheckoutSelection.size === 0}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="stop" size={ms(16)} color="#ffffff" />
+            <Text style={sel.markTxt}>Check Out &amp; End</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* End Session choice sheet (B) */}
+      <Modal
+        visible={endChoiceVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setEndChoiceVisible(false)}
+      >
+        <TouchableWithoutFeedback onPress={() => setEndChoiceVisible(false)}>
+          <View style={dlg.backdrop}>
+            <TouchableWithoutFeedback>
+              <View style={dlg.card}>
+                <View style={[dlg.iconWrap, { backgroundColor: colors.dangerSoft }]}>
+                  <Ionicons name="stop-circle-outline" size={ms(28)} color={colors.danger} />
+                </View>
+                <Text style={dlg.title}>End Session</Text>
+                <Text style={dlg.body}>
+                  {`${endPresentMembersRef.current.length} student${endPresentMembersRef.current.length !== 1 ? 's' : ''} present. How would you like to record check-outs?`}
+                </Text>
+                <View style={dlg.divider} />
+                <TouchableOpacity
+                  style={[dlg.btn, dlg.btnDanger]}
+                  onPress={() => { void endWithMarkAll(); }}
+                  activeOpacity={0.82}
+                >
+                  <Text style={dlg.btnTxtLight}>Check out all</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[dlg.btn, { backgroundColor: colors.warningSoft, marginBottom: ms(8) }]}
+                  onPress={() => { void endWithSelectIndividual(); }}
+                  activeOpacity={0.82}
+                >
+                  <Text style={[dlg.btnTxtLight, { color: '#92400e' }]}>Select individual</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={dlg.btnCancel}
+                  onPress={() => setEndChoiceVisible(false)}
+                  activeOpacity={0.7}
+                >
+                  <Text style={dlg.btnTxtCancel}>Cancel</Text>
                 </TouchableOpacity>
               </View>
             </TouchableWithoutFeedback>

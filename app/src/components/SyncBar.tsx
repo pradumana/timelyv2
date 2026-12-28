@@ -7,6 +7,7 @@
  */
 import { useRef, useEffect } from 'react';
 import { Animated, StyleSheet, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSyncStatus, type SyncState } from '../sync/SyncContext';
 import { fs, ms, weight } from './theme';
@@ -62,24 +63,29 @@ function barVisuals(
 
 export default function SyncBar() {
   const { pending, quarantined, syncState, lastMessage, online, triggerSync } = useSyncStatus();
+  const insets = useSafeAreaInsets();
   const show = !online || syncState === 'syncing' || pending > 0 || quarantined > 0 || !!lastMessage;
   const heightAnim = useRef(new Animated.Value(0)).current;
+  // BAR_HEIGHT = visible content height; total height adds the status-bar inset
+  // so the bar never overlaps system status-bar text on any screen.
+  const totalHeight = show ? BAR_HEIGHT + insets.top : 0;
 
   useEffect(() => {
     Animated.timing(heightAnim, {
-      toValue: show ? BAR_HEIGHT : 0,
+      toValue: totalHeight,
       duration: 220,
       useNativeDriver: false,
     }).start();
-  }, [show, heightAnim]);
+  }, [totalHeight, heightAnim]);
 
   const visuals = barVisuals(syncState, pending, online, quarantined);
   const label = syncState === 'ok' && lastMessage ? lastMessage : visuals.label;
 
   return (
     <Animated.View style={[styles.bar, { backgroundColor: visuals.bg, height: heightAnim, overflow: 'hidden' }]}>
+      {/* Content sits at the bottom of the bar, below the status-bar inset */}
       <TouchableOpacity
-        style={styles.inner}
+        style={[styles.inner, { marginTop: insets.top }]}
         onPress={() => { if (syncState !== 'syncing') void triggerSync(); }}
         activeOpacity={0.8}
       >

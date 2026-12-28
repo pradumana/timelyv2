@@ -109,6 +109,19 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
         report.uploaded   += accepted.length;
         report.quarantined += rejected.length;
 
+        // Log each rejection with its reason so it appears in Metro / logcat
+        for (const rej of rejected) {
+          const row = rows.find((r) => r.event_id === rej.id.toString());
+          const payload = row ? JSON.parse(row.payload) as AttendanceEventIn : null;
+          console.warn(
+            `[Sync] REJECTED event ${rej.id}` +
+            ` kind=${payload?.kind ?? '?'}` +
+            ` member=${payload?.memberId ?? '?'}` +
+            ` reason=${rej.reason ?? 'none'}` +
+            ` attempt=${payload?.attempt ?? '?'}`,
+          );
+        }
+
         // Collect batch IDs from rejected events so caller can decide whether
         // to rotate the JWT (stale batches claim after re-assignment).
         for (const rej of rejected) {

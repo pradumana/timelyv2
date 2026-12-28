@@ -37,7 +37,7 @@ export interface CaptureResult { objectKey: string; localUri: string }
  * Magick.NET on the backend (Linux/Docker) cannot decode HEIC without libheif,
  * so we always convert client-side. This also unifies content-type handling.
  */
-async function normaliseToJpeg(uri: string): Promise<string> {
+export async function normaliseToJpeg(uri: string): Promise<string> {
   try {
     const result = await ImageManipulator.manipulateAsync(
       uri,

@@ -1,9 +1,10 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
+import { drainOutbox } from '../src/sync/engine';
 import { SyncProvider } from '../src/sync/SyncContext';
 import SyncBar from '../src/components/SyncBar';
 import SkeletonLoader from '../src/components/SkeletonLoader';
@@ -46,6 +47,18 @@ function AppShell() {
     if (ready) void ensureSchedulerRegistered();
   }, [ready]);
 
+  // A: drain any queued marks immediately after sign-in so marks made
+  // before logout (and kept in SQLite) reach the server as soon as
+  // the trainer logs in again.
+  const prevAuthRef = useRef(false);
+  useEffect(() => {
+    if (authenticated && !prevAuthRef.current) {
+      console.log('[Sync] user signed in — draining outbox');
+      void drainOutbox('app_foreground').catch(() => undefined);
+    }
+    prevAuthRef.current = authenticated;
+  }, [authenticated]);
+
   useEffect(() => {
     if (!ready) return;
 
@@ -68,14 +81,6 @@ function AppShell() {
 
   return (
     <SyncProvider>
-      {/*
-        No paddingTop on the root View.
-        Expo Router's <Tabs headerShown: true> already handles the status-bar /
-        notch inset on its own header. Adding paddingTop here would double-stack
-        the inset and produce the large blank gap above "Home" that was reported.
-        The SyncBar sits above the Stack content but below the tab header, so
-        it is naturally below the status bar on all devices.
-      */}
       <View style={styles.root}>
         <StatusBar style="auto" />
         <SyncBar />
