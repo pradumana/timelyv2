@@ -26,7 +26,7 @@ export default function SyncPage() {
     isError: qError,
     error: qErr,
     refetch: refetchQ,
-  } = useQuery<Record<string, string>[]>({
+  } = useQuery<Record<string, unknown>[]>({
     queryKey: ['sync-quarantined'],
     queryFn: api.sync.quarantined,
     refetchInterval: 30_000,
@@ -123,24 +123,36 @@ export default function SyncPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {quarantined.map((r, i) => (
-                    <tr key={r.id ?? r.eventId ?? String(i)}>
-                      <td className={styles.mono}>{(r.id ?? r.eventId ?? '').slice(0, 8)}…</td>
-                      <td className={styles.mono}>{r.memberId ? (r.memberId).slice(0, 8) + '…' : '—'}</td>
-                      <td><Badge label={r.kind ?? 'unknown'} /></td>
-                      <td><Badge label="rejected" /></td>
-                      <td style={{ color: 'var(--danger)', fontSize: '.8125rem' }}>
-                        {r.reason ?? r.rejectReason ?? '—'}
-                      </td>
-                      <td className={styles.mono}>
-                        {r.serverTimestamp
-                          ? new Date(r.serverTimestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
-                          : r.at
-                            ? new Date(r.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
-                            : '—'}
-                      </td>
-                    </tr>
-                  ))}
+                  {quarantined.map((r, i) => {
+                    // id is bigserial (number), eventId is the UUID string.
+                    // Always coerce to string before calling .slice.
+                    const str = (v: unknown) => (v == null ? '' : String(v));
+                    const eventUuid = str(r.eventId);
+                    const memberUuid = str(r.memberId);
+                    const rowKey = eventUuid || str(r.id) || String(i);
+                    return (
+                      <tr key={rowKey}>
+                        <td className={styles.mono}>
+                          {eventUuid ? `${eventUuid.slice(0, 8)}…` : '—'}
+                        </td>
+                        <td className={styles.mono}>
+                          {memberUuid ? `${memberUuid.slice(0, 8)}…` : '—'}
+                        </td>
+                        <td><Badge label={str(r.kind) || 'unknown'} /></td>
+                        <td><Badge label="rejected" /></td>
+                        <td style={{ color: 'var(--danger)', fontSize: '.8125rem' }}>
+                          {str(r.reason) || str(r.rejectReason) || '—'}
+                        </td>
+                        <td className={styles.mono}>
+                          {r.serverTimestamp
+                            ? new Date(str(r.serverTimestamp)).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+                            : r.at
+                              ? new Date(str(r.at)).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+                              : '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
