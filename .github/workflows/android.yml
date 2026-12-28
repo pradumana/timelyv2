@@ -104,6 +104,15 @@ jobs:
           sed -i "s/versionCode [0-9]*/versionCode ${{ steps.version.outputs.version_code }}/" app/build.gradle
           grep "versionCode" app/build.gradle
 
+      # ── 8b. Patch JVM memory in generated gradle.properties ───────────────────
+      # expo prebuild regenerates gradle.properties with the default 512m metaspace
+      # which is not enough for expo-updates KSP. Override it here after prebuild.
+      - name: Patch gradle JVM memory
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          sed -i "s/org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -XX:+HeapDumpOnOutOfMemoryError/" gradle.properties
+          grep "jvmargs" gradle.properties
+
       # ── 9. Decode release keystore ────────────────────────────────────────────
       # Store the keystore as a base64 secret: 
       #   base64 -i timely-release.keystore | pbcopy  (macOS)
@@ -122,6 +131,9 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # Increase JVM metaspace so expo-updates KSP doesn't OOM on the CI runner.
+          # expo prebuild overwrites gradle.properties so we override via env instead.
+          GRADLE_OPTS: "-Xmx4096m -XX:MaxMetaspaceSize=1024m -XX:+HeapDumpOnOutOfMemoryError"
         run: |
           ./gradlew assembleRelease \
             -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/app/android/app/$KEYSTORE_FILE" \
