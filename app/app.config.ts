@@ -45,7 +45,17 @@ const config: ExpoConfig = {
   ],
   extra: {
     apiUrl: process.env.EXPO_PUBLIC_API_BASE_URL ?? 'http://localhost:5000',
+    eas: {
+      projectId: 'b431d0d0-5b0c-4413-978a-ccccd1ef61ee',
+    },
   },
+  updates: {
+    url: 'https://u.expo.dev/b431d0d0-5b0c-4413-978a-ccccd1ef61ee',
+  },
+  runtimeVersion: {
+    policy: 'appVersion',
+  },
+  owner: 'praduman94',
 };
 
 export default config;
