@@ -4,6 +4,7 @@ import { AuthProvider } from './auth/AuthContext';
 import ProtectedRoute from './auth/ProtectedRoute';
 import LoginPage from './auth/LoginPage';
 import { AppShell } from './components/Layout';
+import ErrorBoundary from './components/ErrorBoundary';
 import DashboardPage    from './pages/DashboardPage';
 import TrainersPage     from './pages/TrainersPage';
 import BatchesPage      from './pages/BatchesPage';
@@ -35,7 +36,7 @@ export default function App() {
               <Route path="batches"    element={<BatchesPage />}     />
               <Route path="centers"    element={<CentersPage />}     />
               <Route path="attendance" element={<AttendancePage />}  />
-              <Route path="sync"       element={<SyncPage />}        />
+              <Route path="sync"       element={<ErrorBoundary><SyncPage /></ErrorBoundary>}        />
             </Route>
 
             {/* Tracker: accessible to both admin and trainer */}

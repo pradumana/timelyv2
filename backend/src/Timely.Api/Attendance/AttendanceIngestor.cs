@@ -8,7 +8,7 @@ using Timely.Api.Infra;
 
 namespace Timely.Api.Attendance;
 
-public sealed record IngestedEvent(Guid Id, string IdempotencyKey, string Outcome, DateTime ServerTimestamp);
+public sealed record IngestedEvent(Guid Id, string IdempotencyKey, string Outcome, DateTime ServerTimestamp, string? Reason = null);
 
 /// <summary>
 /// Idempotent, high-concurrency ingestion core.
@@ -74,6 +74,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
 
         // ── Step 1: validate + de-dup within the payload ──────────────────────
         var outcomes = new string[batch.Count];
+        var reasons  = new string?[batch.Count];
         var ackTs = new DateTime[batch.Count];
         var accepted = new List<(int Index, AttendanceEventIn Event)>(batch.Count);
         var seenKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -95,24 +96,29 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             if (e.Id == Guid.Empty
                 || string.IsNullOrWhiteSpace(e.IdempotencyKey)
                 || !AllowedKinds.Contains(normKind)
-                || !AllowedSources.Contains(normSource)
-                || clientDrift > ClientTimestampTolerance)
+                || !AllowedSources.Contains(normSource))
             {
                 outcomes[i] = "rejected";
+                reasons[i]  = "invalid_payload";
+            }
+            else if (clientDrift > ClientTimestampTolerance)
+            {
+                outcomes[i] = "rejected";
+                reasons[i]  = "clock_drift";
             }
             // Trainer sending an event for a batch they are not assigned to.
             else if (allowedBatchIds is not null
                 && e.BatchId.HasValue
                 && !allowedBatchIds.Contains(e.BatchId.Value))
             {
-                outcomes[i] = "rejected"; // silently rejected — same surface as a bad payload
+                outcomes[i] = "rejected";
+                reasons[i]  = "batch_not_assigned"; // recoverable after token refresh
             }
             // Reject attendance written after the trainer explicitly ended the session.
-            // The app enforces this in the UI; the server rejects any late-arriving
-            // events (offline marks made after the session was closed, or replayed chunks).
             else if (e.BatchId.HasValue && endedBatchIds.Contains(e.BatchId.Value))
             {
                 outcomes[i] = "rejected";
+                reasons[i]  = "session_ended";
             }
             else if (!seenKeys.Add(e.IdempotencyKey!))
             {
@@ -145,7 +151,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
         }
 
         // ── Step 3: bulk-insert audit rows ────────────────────────────────────
-        await WriteAuditsAsync(tenantId, batch, outcomes, serverTs, ct);
+        await WriteAuditsAsync(tenantId, batch, outcomes, reasons, serverTs, ct);
 
         // ── Build response ────────────────────────────────────────────────────
         var results = new List<IngestedEvent>(batch.Count);
@@ -155,7 +161,8 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 batch[i].Id,
                 batch[i].IdempotencyKey ?? string.Empty,
                 outcomes[i] == "pending" ? "accepted" : outcomes[i],
-                ackTs[i] == default ? serverTs : ackTs[i]));
+                ackTs[i] == default ? serverTs : ackTs[i],
+                reasons[i]));
         }
         return results;
     }
@@ -327,7 +334,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
     // ──────────────────────────────────────────────────────────────────────────
     private async Task WriteAuditsAsync(
         Guid tenantId, IReadOnlyList<AttendanceEventIn> batch,
-        string[] outcomes, DateTime serverTs, CancellationToken ct)
+        string[] outcomes, string?[] reasons, DateTime serverTs, CancellationToken ct)
     {
         for (var i = 0; i < batch.Count; i++)
         {
@@ -339,6 +346,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 Attempt = batch[i].Attempt,
                 Outcome = outcomes[i] == "pending" ? "accepted" : outcomes[i],
                 HttpStatus = 200,
+                Reason = reasons[i],
                 At = serverTs,
             });
         }

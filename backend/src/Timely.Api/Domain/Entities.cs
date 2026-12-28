@@ -137,6 +137,8 @@ public sealed class SyncAudit
     public int Attempt { get; set; }
     public required string Outcome { get; set; } // accepted | duplicate | rejected
     public int? HttpStatus { get; set; }
+    /// <summary>Why the event was rejected (invalid_payload | batch_not_assigned | session_ended | clock_drift). Null for accepted/duplicate.</summary>
+    public string? Reason { get; set; }
     public DateTime At { get; set; }
 }
 

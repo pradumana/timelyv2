@@ -84,6 +84,9 @@ const MIGRATIONS: string[] = [
    )`,
   // Fast scan: "give me all pending/failed photos whose retry time has passed".
   `CREATE INDEX IF NOT EXISTS ix_photo_queue_due ON photo_queue (state, next_retry_at)`,
+  // Rejection reason from the server ack (invalid_payload | clock_drift |
+  // batch_not_assigned | session_ended) — surfaced on the row and in the UI.
+  `ALTER TABLE attendance_outbox ADD COLUMN reject_reason TEXT`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;

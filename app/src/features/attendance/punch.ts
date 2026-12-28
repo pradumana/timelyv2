@@ -1,9 +1,9 @@
 import * as Location from 'expo-location';
-import { api } from '../../api/client';
 import {
   attachEnrichment, enqueuePunch, enqueuePunches, pendingCount,
   recordSessionStart, getSessionStart, todayPunchStates,
 } from '../../db/outbox';
+import { queueClassPhoto } from '../photos/photoCapture';
 import type { AttendanceEventIn, BatchDto, MemberDto, PunchKind } from '../../api/types';
 import { uuid, idempotencyKeyFor } from '../../lib/ulid';
 import { utcNowIso, istDayKey } from '../../lib/time';
@@ -199,10 +199,13 @@ export async function captureMultiPunchIn(
   // ── Step 2: GPS + photo enrichment (fully async, never blocks the punch) ───────
   void (async () => {
     try {
-      // GPS and photo upload run in parallel — both are best-effort.
+      // GPS and photo queueing run in parallel — both are best-effort.
+      // The class photo goes through the durable photo queue keyed to the
+      // first event, so a 404 (events not yet synced) retries later instead
+      // of dropping the photo (A5).
       const [loc, photoKey] = await Promise.all([
         getBestLocation().catch(() => null),
-        photoUri ? uploadPhotoForEvent(eventIds[0]!, photoUri).catch(() => null) : Promise.resolve(null),
+        photoUri ? queueClassPhoto(eventIds[0]!, photoUri).catch(() => null) : Promise.resolve(null),
       ]);
 
       if (!loc && !photoKey) return; // nothing to attach
@@ -223,14 +226,6 @@ export async function captureMultiPunchIn(
 }
 
 /** Upload a photo and return the server object key, or null on any failure. */
-async function uploadPhotoForEvent(eventId: string, localUri: string): Promise<string | null> {
-  try {
-    const { objectKey } = await api.uploadPhoto(eventId, localUri);
-    return objectKey;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Bulk punch-out ("Mark all left") — end of session.
@@ -297,5 +292,6 @@ async function getBestLocation(): Promise<LocResult | null> {
 
 /** Calendar data is always server-authoritative. */
 export async function loadDays(batchId: string, from: string, to: string) {
+  const { api } = await import('../../api/client');
   return api.days(batchId, from, to);
 }

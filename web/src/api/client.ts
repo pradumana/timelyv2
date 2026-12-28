@@ -109,6 +109,7 @@ export const api = {
       const quarantined = map['rejected'] ?? 0;
       return { total: synced + pending + failed + quarantined, synced, pending, failed, quarantined };
     }),
-    quarantined: () => http.get('/v1/admin/sync/quarantined').then(r => r.data),
+    quarantined: () => http.get<{ items: Record<string, string>[]; total: number }>('/v1/admin/sync/quarantined')
+      .then(r => Array.isArray(r.data) ? r.data : (r.data?.items ?? [])),
   },
 };

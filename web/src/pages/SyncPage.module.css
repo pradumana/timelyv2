@@ -16,3 +16,4 @@
 .table td { padding: .625rem 1rem; border-bottom: 1px solid #f1f5f9; }
 .mono { font-family: monospace; font-size: .8125rem; }
 .alertBox { margin-top: 1.25rem; background: var(--danger-soft); border: 1px solid #fca5a5; border-radius: 10px; padding: .875rem 1rem; display: flex; align-items: center; gap: .625rem; font-size: .875rem; color: var(--danger); }
+.retryBtn { background: none; border: none; cursor: pointer; display: flex; align-items: center; gap: .25rem; color: var(--danger); font-weight: 600; font-size: .875rem; margin-left: auto; padding: 0; }

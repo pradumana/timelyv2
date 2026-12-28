@@ -14,13 +14,15 @@ import {
 } from 'react';
 import { AppState } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
-import { pendingCount, resetBackoff } from '../db/outbox';
+import { pendingCount, quarantinedCount, resetBackoff, requeueRecoverableQuarantined } from '../db/outbox';
 import { drainOutbox, type DrainReport } from './engine';
 
 export type SyncState = 'idle' | 'syncing' | 'ok' | 'failed' | 'auth_error';
 
 export interface SyncStatusValue {
   pending: number;
+  /** Server-rejected (quarantined) events kept on device — never deleted. */
+  quarantined: number;
   syncState: SyncState;
   lastMessage: string | null;
   online: boolean;
@@ -76,6 +78,7 @@ function messageFor(report: DrainReport, pendingAfter: number): { text: string; 
 
 export function SyncProvider({ children }: { children: ReactNode }) {
   const [pending,    setPending]    = useState(0);
+  const [quarantined, setQuarantined] = useState(0);
   const [syncState,  setSyncState]  = useState<SyncState>('idle');
   const [lastMessage, setLastMessage] = useState<string | null>(null);
   const [online,     setOnline]     = useState(true);
@@ -92,7 +95,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshPending = useCallback(async () => {
-    const n = await pendingCount();
+    const [n, q] = await Promise.all([pendingCount(), quarantinedCount()]);
     if (n !== pendingRef.current) {
       pendingRef.current = n;
       setPending(n);
@@ -100,6 +103,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       // drain — signals screens to rebuild their local-data views.
       setSyncEpoch((e) => e + 1);
     }
+    setQuarantined(q);
   }, []);
 
   /** Force a syncEpoch bump even if the pending count hasn't changed.
@@ -115,6 +119,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     drainingRef.current = true;
     setSyncState('syncing');
     try {
+      // A4 recovery: requeue quarantined rows whose rejection was transient
+      // (stale batch assignment) so this drain retries them with a fresh token.
+      await requeueRecoverableQuarantined();
       // On manual tap, reset backoff on all failed rows so they are due immediately.
       // This makes "tap to sync" actually work even when rows are in exponential backoff.
       await resetBackoff();
@@ -163,7 +170,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
 
   return (
     <SyncContext.Provider
-      value={{ pending, syncState, lastMessage, online, syncEpoch, triggerSync, refreshPending, bumpEpoch }}
+      value={{ pending, quarantined, syncState, lastMessage, online, syncEpoch, triggerSync, refreshPending, bumpEpoch }}
     >
       {children}
     </SyncContext.Provider>

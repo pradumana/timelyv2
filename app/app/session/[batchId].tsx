@@ -1,17 +1,16 @@
 /**
- * Session screen — checkbox-based attendance marking.
+ * Session screen — attendance marking with explicit start choices.
  *
- * UX model (unchanged):
- *   1. Trainer taps "Start Session" → grace window opens, ALL students get
- *      a checked checkbox (punch_in queued for every enrolled student).
- *   2. Trainer unchecks absent students → their punch_in is voided (if not yet
- *      synced) or a corrective punch_out is sent immediately (if already uploaded).
- *   3. Trainer can re-check a student who arrives late → new punch_in with late reason.
- *   4. "End Session" → punch_out for all currently-checked students.
- *
- * Responsive: all fixed px values replaced with fs()/ms(). AnimatedPressable
- * now passes style to the TouchableOpacity so flex: 2 / flex: 1 on the action
- * buttons works correctly.
+ * UX model (spec-compliant):
+ *   1. Trainer taps "Start Session" → dialog offers:
+ *        a. Mark all present (bulk punch-in all active students)
+ *        b. Same as last ended class (copy previous session's present list)
+ *        c. Mark one by one (opens session with no auto-marks)
+ *   2. Main list shows only Unmarked students. Marked students appear on a
+ *      separate "Present (N)" tab with Undo.
+ *   3. During a session: Absent state does not exist — students are either
+ *      Unmarked or Present. Absent only appears after the session is ended.
+ *   4. "End Session" confirms absent count, stops grace timer, locks marking.
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -19,6 +18,7 @@ import {
   Animated, Modal, StyleSheet,
   Text, TouchableOpacity, TouchableWithoutFeedback, View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { FlashList } from '@shopify/flash-list';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -26,11 +26,12 @@ import type { BatchDto, MemberDto } from '../../src/api/types';
 import { api } from '../../src/api/client';
 import {
   captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, GRACE_MINUTES,
+  loadDays,
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
   todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, voidPunchIn,
-  type MemberPunchState,
+  type MemberPunchState, type OutboxState,
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
@@ -184,6 +185,10 @@ type SessionRow =
       histPct: number | null; timeLabel: string | null;
       statusBadge: string | null; statusBadgeColor: string;
       rowDimmed: boolean; rowDisabled: boolean;
+      /** Outbox state of the punch_in — for per-row sync indicator (A3) */
+      syncState: OutboxState | null;
+      /** Server rejection reason when this student's punch was quarantined (C12) */
+      rejectReason: string | null;
     };
 
 // ─── Animated pieces ──────────────────────────────────────────────────────────
@@ -234,7 +239,7 @@ const MemberRow = memo(function MemberRow({
   // Absent + (active OR dropout) + session open + not ended = selectable for multi-mark
   const isAbsentSelectable = !item.checked && !item.left && !item.rowDimmed && sessionOpen && !sessionEnded;
   // Already-present (but not left) = tappable to uncheck (active only; dropouts can't be unchecked by bulk)
-  const isPresentUncheckable = item.checked && !item.left && !sessionEnded;
+  const isPresentUncheckable = item.checked && !item.left && !sessionEnded && sessionOpen;
 
   const histColor = item.histPct == null ? colors.textFaint
     : item.histPct >= 75 ? colors.success : item.histPct >= 50 ? colors.warning : colors.danger;
@@ -315,9 +320,73 @@ const MemberRow = memo(function MemberRow({
           {item.left ? 'done' : item.checked ? 'present' : 'absent'}
         </Text>
       )}
+
+      {/* Per-row sync indicator (A3): Pending / Synced / Failed with reason */}
+      {item.checked && (
+        <SyncStateChip state={item.syncState} />
+      )}
+
+      {/* Server-rejected mark — student is back in the unmarked list with the reason (C12) */}
+      {!item.checked && item.rejectReason && (
+        <View style={[styles.syncChip, { backgroundColor: colors.dangerSoft }]}>
+          <Ionicons name="alert-circle-outline" size={ms(11)} color={colors.danger} />
+          <Text style={[styles.syncChipTxt, { color: colors.danger }]} numberOfLines={1}>
+            {rejectReasonLabel(item.rejectReason)}
+          </Text>
+        </View>
+      )}
     </AnimatedPressable>
   );
 });
+
+/** Friendly label for server rejection reason codes. */
+function rejectReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'batch_not_assigned': return 'Not assigned — retrying';
+    case 'session_ended':      return 'Rejected — session ended';
+    case 'clock_drift':        return 'Rejected — device clock off';
+    case 'invalid_payload':    return 'Rejected — invalid record';
+    default:                   return 'Rejected';
+  }
+}
+
+/** Small chip showing the outbox state of this student's punch_in. */
+function SyncStateChip({ state }: { state: OutboxState | null }) {
+  if (!state) return null;
+  if (state === 'synced' || state === 'uploading') {
+    return (
+      <View style={[styles.syncChip, { backgroundColor: colors.successSoft }]}>
+        <Ionicons name="cloud-done" size={ms(11)} color={colors.success} />
+        <Text style={[styles.syncChipTxt, { color: colors.success }]}>
+          {state === 'synced' ? 'Synced' : 'Syncing'}
+        </Text>
+      </View>
+    );
+  }
+  if (state === 'failed') {
+    return (
+      <View style={[styles.syncChip, { backgroundColor: colors.dangerSoft }]}>
+        <Ionicons name="cloud-offline-outline" size={ms(11)} color={colors.danger} />
+        <Text style={[styles.syncChipTxt, { color: colors.danger }]}>Failed — retrying</Text>
+      </View>
+    );
+  }
+  if (state === 'quarantined') {
+    return (
+      <View style={[styles.syncChip, { backgroundColor: colors.neutralSoft }]}>
+        <Ionicons name="alert-circle-outline" size={ms(11)} color={colors.neutral} />
+        <Text style={[styles.syncChipTxt, { color: colors.neutral }]}>Rejected</Text>
+      </View>
+    );
+  }
+  // queued — waiting to upload
+  return (
+    <View style={[styles.syncChip, { backgroundColor: colors.warningSoft }]}>
+      <Ionicons name="cloud-upload-outline" size={ms(11)} color="#92400e" />
+      <Text style={[styles.syncChipTxt, { color: '#92400e' }]}>Pending</Text>
+    </View>
+  );
+}
 
 // ─── Selection action bar ─────────────────────────────────────────────────────
 
@@ -375,6 +444,7 @@ function SelectionBar({
 export default function SessionScreen() {
   const { batchId } = useLocalSearchParams<{ batchId: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
 
   const [batch,         setBatch]         = useState<BatchDto | null>(null);
   const [members,       setMembers]       = useState<MemberDto[]>([]);
@@ -391,6 +461,10 @@ export default function SessionScreen() {
   const [filterAbsent,  setFilterAbsent]  = useState(false);
   const [selection,     setSelection]     = useState<Set<string>>(new Set());
   const [multiBusy,     setMultiBusy]     = useState(false);
+  // 'unmarked' = main list; 'present' = students who are marked present this session
+  const [activeTab,     setActiveTab]     = useState<'unmarked' | 'present'>('unmarked');
+  // Shows the "how to start?" choice sheet
+  const [startChoiceVisible, setStartChoiceVisible] = useState(false);
   const { triggerSync, refreshPending, bumpEpoch } = useSyncStatus();
 
   const bulkBusy        = useRef(false);
@@ -484,20 +558,44 @@ export default function SessionScreen() {
   /** Members shown in the list: active + dropout (transferred/completed are hidden). */
   const visibleMembers = useMemo(() => members.filter(isVisible), [members]);
 
-  const { checkedCount, leftCount } = useMemo(() => {
-    let checked = 0, left = 0;
-    // Count present/left for ALL visible members (active + dropout).
+  const {
+    presentActiveCount, dropoutPresentCount,
+  } = useMemo(() => {
+    let presentActive = 0, dropoutPresent = 0;
     for (const m of visibleMembers) {
       const s = punchStates.get(m.id);
-      if (s?.punchedIn && !s.anyPunchOut) checked++;
-      if (s?.punchedOut) left++;
+      const isIn = s?.punchedIn ?? false;
+      if (isDropout(m)) {
+        if (isIn) dropoutPresent++;
+      } else if (isActive(m)) {
+        if (isIn) presentActive++;
+      }
     }
-    return { checkedCount: checked, leftCount: left };
+    return { presentActiveCount: presentActive, dropoutPresentCount: dropoutPresent };
   }, [visibleMembers, punchStates]);
 
-  const presentTotal = checkedCount + leftCount;
-  // Absent = visible (active+dropout) students with no punch-in today.
-  const absentCount  = visibleMembers.length - presentTotal;
+  // Present = active students marked present this session. A marked dropout
+  // counts for the session but is surfaced separately so Present never exceeds
+  // Enrolled (C13/C14).
+  const presentTotal  = presentActiveCount;
+  // Unmarked/Absent = every visible student (active + dropout) not marked
+  // present. Matches the main list contents exactly, tabs and stats agree (C14).
+  const markedVisible = presentActiveCount + dropoutPresentCount;
+  const absentCount   = visibleMembers.length - markedVisible;
+
+  // Visible students currently marked present (not yet left) — drives the
+  // Present tab count so the tab label matches the rows it renders (C14).
+  const presentVisible = useMemo(
+    () => visibleMembers.filter((m) => {
+      const s = punchStates.get(m.id);
+      return s?.punchedIn && !s.anyPunchOut;
+    }),
+    [visibleMembers, punchStates],
+  );
+  const leftVisible = useMemo(
+    () => visibleMembers.filter((m) => punchStates.get(m.id)?.punchedOut),
+    [visibleMembers, punchStates],
+  );
 
   const sessionOpen  = sessionStart !== null;
   const graceOpen    = graceSecsLeft !== null && !sessionEnd; // never show grace if session ended
@@ -514,9 +612,16 @@ export default function SessionScreen() {
 
   async function startSession() {
     if (bulkBusy.current || !batch) return;
+    // Show the choice sheet — do NOT auto-mark anyone
+    setStartChoiceVisible(true);
+  }
+
+  /** Called when trainer picks "Mark all present" from the start-choice sheet */
+  async function startWithMarkAll() {
+    if (bulkBusy.current || !batch) return;
+    setStartChoiceVisible(false);
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(members.map((m) => m.id), today);
-    // Bulk start only marks strictly-active students; dropouts must opt-in manually.
     const activeNow   = members.filter(isActive);
     const unmarked    = activeNow.filter((m) => !freshStates.get(m.id)?.punchedIn);
 
@@ -541,6 +646,94 @@ export default function SessionScreen() {
     }
   }
 
+  /** Called when trainer picks "Same as last class" from the start-choice sheet */
+  async function startWithLastClass() {
+    if (bulkBusy.current || !batch) return;
+    setStartChoiceVisible(false);
+    const today   = istDayKey(utcNowIso());
+    const todayDt = new Date(`${today}T00:00:00+05:30`);
+
+    bulkBusy.current = true;
+    try {
+      // Find the last IST day before today that had any present members in this batch
+      let lastClassMemberIds: Set<string> | null = null;
+      for (let daysBack = 1; daysBack <= 30; daysBack++) {
+        const checkDate = new Date(todayDt.getTime() - daysBack * 86_400_000);
+        const yyyy = checkDate.getUTCFullYear();
+        const mm = String(checkDate.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(checkDate.getUTCDate()).padStart(2, '0');
+        const checkDay = `${yyyy}-${mm}-${dd}`;
+        try {
+          const days = await loadDays(batch.id, checkDay, checkDay);
+          const present = days.filter((d) =>
+            (d.attendanceStatus === 'present' || d.attendanceStatus === 'partial') &&
+            d.firstIn != null,
+          );
+          if (present.length > 0) {
+            lastClassMemberIds = new Set(present.map((d) => d.memberId));
+            break;
+          }
+        } catch { /* network miss — skip */ }
+      }
+
+      if (!lastClassMemberIds || lastClassMemberIds.size === 0) {
+        flash('No previous class found — marking one by one.', 'info');
+        // Still open the session so the timer starts
+        await recordSessionStartOnly(batch, today);
+        return;
+      }
+
+      const freshStates = await todayPunchStates(members.map((m) => m.id), today);
+      const toMark = members.filter(
+        (m) => isActive(m) && lastClassMemberIds!.has(m.id) && !freshStates.get(m.id)?.punchedIn,
+      );
+
+      if (toMark.length === 0) {
+        flash('All students from last class already marked. Session started.', 'ok');
+        await recordSessionStartOnly(batch, today);
+        return;
+      }
+
+      await captureBulkPunchIn(toMark, batch);
+      const start = await getSessionStart(batch.id, today);
+      setSessionStart(start);
+      sessionEndRef.current = null;
+      setSessionEnd(null);
+      await refreshStates(members);
+      bumpEpoch();
+      refreshPending();
+      triggerSync();
+      flash(`${toMark.length} students from last class marked present`, 'ok');
+    } finally {
+      bulkBusy.current = false;
+    }
+  }
+
+  /** Called when trainer picks "Mark one by one" — just starts the timer, no auto-marks */
+  async function startOneByOne() {
+    if (bulkBusy.current || !batch) return;
+    setStartChoiceVisible(false);
+    const today = istDayKey(utcNowIso());
+    bulkBusy.current = true;
+    try {
+      await recordSessionStartOnly(batch, today);
+      flash('Session started — mark students one by one', 'info');
+    } finally {
+      bulkBusy.current = false;
+    }
+  }
+
+  /** Records a session start without marking anyone present */
+  async function recordSessionStartOnly(b: BatchDto, today: string) {
+    const { recordSessionStart } = await import('../../src/db/outbox');
+    await recordSessionStart(b.id, today);
+    const start = await getSessionStart(b.id, today);
+    setSessionStart(start);
+    sessionEndRef.current = null;
+    setSessionEnd(null);
+    bumpEpoch();
+  }
+
   async function endSession() {
     if (bulkBusy.current || !batch) return;
     const today       = istDayKey(utcNowIso());
@@ -550,12 +743,18 @@ export default function SessionScreen() {
     const present     = members.filter(isActive).filter(
       (m) => freshStates.get(m.id)?.punchedIn && !freshStates.get(m.id)?.anyPunchOut,
     );
+    // Count students who will be marked absent (active + visible but not present, not left)
+    const willBeAbsent = members.filter(isActive).filter(
+      (m) => !freshStates.get(m.id)?.punchedIn,
+    ).length;
 
     setDialog({
       title: 'End Session',
-      body: present.length
-        ? `Punch out ${present.length} present student${present.length !== 1 ? 's' : ''} and end session?`
-        : 'All students already left. Mark session as ended?',
+      body: willBeAbsent > 0
+        ? `${willBeAbsent} student${willBeAbsent !== 1 ? 's' : ''} will be marked absent.\n${present.length > 0 ? `${present.length} present student${present.length !== 1 ? 's' : ''} will be punched out.` : 'No students to punch out.'}`
+        : present.length > 0
+          ? `Punch out ${present.length} present student${present.length !== 1 ? 's' : ''} and end session?`
+          : 'All students already left. Mark session as ended?',
       confirmLabel: 'End Session',
       confirmVariant: 'danger',
       iconName: 'stop-circle-outline',
@@ -586,6 +785,8 @@ export default function SessionScreen() {
   async function toggleMember(member: MemberDto) {
     const key = member.id;
     if (inFlight.current.has(key) || !batch || sessionEnded) return;
+    // C9: Before session start, individual marking is disabled
+    if (!sessionOpen) return;
     inFlight.current.add(key);
 
     const today = istDayKey(utcNowIso());
@@ -746,7 +947,7 @@ export default function SessionScreen() {
           m.code.toLowerCase().includes(q))
       : visibleMembers;
 
-    // When trainer taps "Check N Absent" after session start, filter to absent only
+    // When trainer taps "Review absentees" after session start, filter to absent only
     if (filterAbsent && sessionOpen && !sessionEnded) {
       scoped = scoped.filter((m) => !punchStates.get(m.id)?.punchedIn);
     }
@@ -755,11 +956,33 @@ export default function SessionScreen() {
     const present  = scoped.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.anyPunchOut);
     const leftList = scoped.filter((m) =>  punchStates.get(m.id)?.punchedOut);
 
-    const absentLabel = !sessionOpen
-      ? `Unmarked (${absent.length})`
-      : sessionEnded
-        ? `Absent (${absent.length})`
-        : `Unchecked / Absent (${absent.length})`;
+    // ── Tab-based rendering (C8, C11) ─────────────────────────────────────────
+    // Before session start: single section "Unmarked (N)" (C8: no Absent before session ends)
+    // During session, unmarked tab: only unmarked students (C11)
+    // During session, present tab: present + left students with Undo
+    // After session ends: Absent section only (D16: no Present tab, no mark button)
+    let displayList: MemberDto[];
+    let sectionTitle: string;
+    let showLeftSection = false;
+
+    if (!sessionOpen) {
+      // Not started — show all as Unmarked (C9: marking disabled until Start)
+      displayList = scoped;
+      sectionTitle = `Unmarked (${scoped.length})`;
+    } else if (sessionEnded) {
+      // Session ended — show Absent only (D16) or empty message
+      displayList = absent;
+      sectionTitle = `Absent (${absent.length})`;
+    } else if (activeTab === 'present') {
+      // Present tab — present + left students
+      displayList = present;
+      sectionTitle = `Present (${present.length})`;
+      showLeftSection = leftList.length > 0;
+    } else {
+      // Unmarked tab (default during session) — only unmarked (C11)
+      displayList = absent;
+      sectionTitle = `Unmarked (${absent.length})`;
+    }
 
     const out: SessionRow[] = [];
     const sticky: number[] = [];
@@ -790,13 +1013,31 @@ export default function SessionScreen() {
           // Dimmed = transferred or completed (read-only); dropout is tappable during a session.
           rowDimmed: m.status === 'transferred' || m.status === 'completed',
           rowDisabled: left || sessionEnded,
+          syncState: checked ? (ps?.punchInState ?? null) : null,
+          rejectReason: !checked ? (ps?.punchInRejectReason ?? null) : null,
         });
       }
     };
 
-    pushSection(absentLabel, absent);
-    pushSection(`Present (${present.length})`, present);
-    pushSection(`Left (${leftList.length})`, leftList);
+    if (!sessionOpen) {
+      // Not started — main list plus dropouts pinned at the bottom (C13)
+      pushSection(sectionTitle, displayList.filter((m) => !isDropout(m)));
+      const dropouts = displayList.filter(isDropout);
+      if (dropouts.length > 0) pushSection(`Dropouts (${dropouts.length}) — mark manually`, dropouts);
+    } else if (sessionEnded) {
+      pushSection(sectionTitle, displayList.filter((m) => !isDropout(m)));
+      const dropouts = displayList.filter(isDropout);
+      if (dropouts.length > 0) pushSection(`Dropouts (${dropouts.length})`, dropouts);
+    } else if (activeTab === 'present') {
+      pushSection(sectionTitle, displayList);
+      if (showLeftSection) pushSection(`Left (${leftList.length})`, leftList);
+    } else {
+      // Unmarked tab — dropouts pinned at the bottom, excluded from bulk paths (C13)
+      pushSection(sectionTitle, displayList.filter((m) => !isDropout(m)));
+      const dropouts = displayList.filter(isDropout);
+      if (dropouts.length > 0) pushSection(`Dropouts (${dropouts.length}) — mark manually`, dropouts);
+    }
+
     return { rows: out, stickyHeaderIndices: sticky };
   }, [members, punchStates, query, sessionOpen, sessionEnded, sessionStart, filterAbsent]);
 
@@ -847,7 +1088,7 @@ export default function SessionScreen() {
       return `Started ${fmtTime(sessionStart)}  ·  Arrivals within grace get full attendance`;
     if (sessionOpen)
       return `Started ${fmtTime(sessionStart)}  ·  Check a student to record late arrival`;
-    return 'All enrolled students will be checked present automatically';
+    return 'Tap Start Session to choose how to mark attendance';
   }
 
   const toastType = notice?.type === 'ok' ? 'ok' : notice?.type === 'warn' ? 'warn' : 'info';
@@ -859,7 +1100,7 @@ export default function SessionScreen() {
 
   function handleStartBtn() {
     if (!sessionOpen) {
-      // No session yet — start it (bulk punch-in all active students)
+      // No session yet — show the start-choice sheet (C10)
       void startSession();
       return;
     }
@@ -883,8 +1124,8 @@ export default function SessionScreen() {
   return (
     <View style={styles.root}>
 
-      {/* Top bar */}
-      <View style={styles.topBar}>
+      {/* Top bar — paddingTop clears the status bar (E18) */}
+      <View style={[styles.topBar, { paddingTop: insets.top + ms(12) }]}>
         <AnimatedPressable
           onPress={() => router.back()}
           hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
@@ -939,12 +1180,13 @@ export default function SessionScreen() {
       {/* Stats bar — "Left" stat hidden per spec; data is tracked internally */}
       <View style={styles.statsBar}>
         {[
-          { label: 'Enrolled', value: activeMembers.length, color: colors.text    },
-          { label: 'Present',  value: presentTotal,         color: colors.success },
-          { label: 'Absent',   value: absentCount,          color: colors.danger  },
+          { label: 'Enrolled',                               value: String(activeMembers.length),                                  color: colors.text    },
+          { label: 'Present',                                value: dropoutPresentCount > 0 ? `${presentTotal} (+${dropoutPresentCount} dropout)` : String(presentTotal), color: colors.success },
+          // C8: "Absent" label only after session ends; during session it's "Unmarked"
+          { label: sessionEnded ? 'Absent' : 'Unmarked',      value: String(absentCount),                                           color: sessionEnded ? colors.danger : colors.textSoft },
         ].map(({ label, value, color }, i, arr) => (
           <View key={label} style={[styles.statCell, i < arr.length - 1 && styles.statCellBorder]}>
-            <Text style={[styles.statNum, { color }]}>{value}</Text>
+            <Text style={[styles.statNum, { color }]} numberOfLines={1} adjustsFontSizeToFit>{value}</Text>
             <Text style={styles.statLbl}>{label}</Text>
           </View>
         ))}
@@ -1036,6 +1278,30 @@ export default function SessionScreen() {
         />
       )}
 
+      {/* Tab bar — only during an active (not-yet-ended) session (C11) */}
+      {sessionOpen && !sessionEnded && (
+        <View style={styles.tabBar}>
+          <TouchableOpacity
+            style={[styles.tab, activeTab === 'unmarked' && styles.tabActive]}
+            onPress={() => { setActiveTab('unmarked'); setFilterAbsent(false); }}
+            activeOpacity={0.75}
+          >
+            <Text style={[styles.tabTxt, activeTab === 'unmarked' && styles.tabTxtActive]}>
+              Unmarked ({absentCount})
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.tab, activeTab === 'present' && styles.tabActive]}
+            onPress={() => setActiveTab('present')}
+            activeOpacity={0.75}
+          >
+            <Text style={[styles.tabTxt, activeTab === 'present' && styles.tabTxtActive]}>
+              Present ({presentVisible.length + leftVisible.length})
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
       {/* Student list */}
       <View style={styles.listWrapper}>
         <FlashList
@@ -1049,7 +1315,13 @@ export default function SessionScreen() {
               ? <SkeletonLoader rows={7} />
               : (
                 <Text style={styles.empty}>
-                  {query ? `No students match "${query}".` : 'No students in this batch.'}
+                  {sessionEnded && absentCount === 0
+                    ? 'No absentees — everyone attended!'
+                    : query
+                      ? `No students match "${query}".`
+                      : sessionOpen && !sessionEnded && activeTab === 'unmarked' && absentCount === 0
+                        ? 'All students marked present ✓'
+                        : 'No students in this batch.'}
                 </Text>
               )
           }
@@ -1067,6 +1339,62 @@ export default function SessionScreen() {
         busy={busy}
         onCancel={() => setDialog(null)}
       />
+
+      {/* Start-choice sheet (C10) */}
+      <Modal
+        visible={startChoiceVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setStartChoiceVisible(false)}
+      >
+        <TouchableWithoutFeedback onPress={() => setStartChoiceVisible(false)}>
+          <View style={dlg.backdrop}>
+            <TouchableWithoutFeedback>
+              <View style={dlg.card}>
+                <View style={[dlg.iconWrap, { backgroundColor: colors.primarySoft }]}>
+                  <Ionicons name="play-circle-outline" size={ms(28)} color={colors.primary} />
+                </View>
+                <Text style={dlg.title}>Start Session</Text>
+                <Text style={dlg.body}>How would you like to mark attendance for today?</Text>
+                <View style={dlg.divider} />
+
+                <TouchableOpacity
+                  style={[dlg.btn, dlg.btnPrimary]}
+                  onPress={() => { void startWithMarkAll(); }}
+                  activeOpacity={0.82}
+                >
+                  <Text style={dlg.btnTxtLight}>Mark all present</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[dlg.btn, { backgroundColor: colors.warningSoft, marginBottom: ms(8) }]}
+                  onPress={() => { void startWithLastClass(); }}
+                  activeOpacity={0.82}
+                >
+                  <Text style={[dlg.btnTxtLight, { color: '#92400e' }]}>Same as last class</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={dlg.btnCancel}
+                  onPress={() => { void startOneByOne(); }}
+                  activeOpacity={0.7}
+                >
+                  <Text style={dlg.btnTxtCancel}>Mark one by one</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[dlg.btnCancel, { marginTop: ms(4) }]}
+                  onPress={() => setStartChoiceVisible(false)}
+                  activeOpacity={0.7}
+                >
+                  <Text style={[dlg.btnTxtCancel, { color: colors.textFaint }]}>Cancel</Text>
+                </TouchableOpacity>
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
     </View>
   );
 }
@@ -1079,7 +1407,6 @@ const styles = StyleSheet.create({
   topBar: {
     flexDirection: 'row', alignItems: 'center',
     paddingHorizontal: spacing.h,
-    paddingTop: ms(12),
     paddingBottom: ms(12),
     borderBottomWidth: 1, borderBottomColor: colors.border,
     gap: ms(12),
@@ -1144,18 +1471,20 @@ const styles = StyleSheet.create({
   primaryBtnDone:   { backgroundColor: colors.success },
   primaryBtnLocked: { backgroundColor: colors.neutralSoft, borderWidth: 1, borderColor: colors.border },
   primaryBtnTxt:  { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(13), flexShrink: 1 },
-  btnInner:       { flexDirection: 'row', alignItems: 'center', gap: ms(6), paddingHorizontal: ms(4) },
+  btnInner:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: ms(6), paddingHorizontal: ms(4), flexShrink: 1 },
   endBtn:         {
     flex: 1,
     borderWidth: 2, borderColor: colors.danger,
     borderRadius: radius.button,
     paddingVertical: ms(13),
+    paddingHorizontal: ms(4),
     alignItems: 'center',
     justifyContent: 'center',
     minHeight: ms(48),
+    overflow: 'hidden',
   },
   endBtnOff:      { borderColor: '#d1d5db', opacity: 0.45 },
-  endBtnTxt:      { color: colors.danger, fontWeight: weight.heading, fontSize: fs(13) },
+  endBtnTxt:      { color: colors.danger, fontWeight: weight.heading, fontSize: fs(13), flexShrink: 1, textAlign: 'center' },
 
   sectionHeader: {
     backgroundColor: colors.bg,
@@ -1187,6 +1516,13 @@ const styles = StyleSheet.create({
   timeNote:    { color: colors.textMuted, fontSize: fs(12), marginTop: ms(3) },
   doneHint:    { fontSize: fs(11), color: colors.textFaint, marginLeft: ms(4), flexShrink: 0 },
 
+  syncChip:       {
+    flexDirection: 'row', alignItems: 'center', gap: ms(3),
+    borderRadius: ms(4), paddingHorizontal: ms(6), paddingVertical: ms(2),
+    flexShrink: 0, marginLeft: ms(4),
+  },
+  syncChipTxt:   { fontSize: fs(10), fontWeight: weight.label },
+
   selectionCircle:       {
     width: ms(26), height: ms(26), borderRadius: ms(13),
     borderWidth: 2, borderColor: colors.border,
@@ -1203,6 +1539,17 @@ const styles = StyleSheet.create({
   leftTxt:   { color: colors.neutral, fontSize: fs(10), fontWeight: weight.label },
 
   empty:    { color: colors.textFaint, textAlign: 'center', marginTop: ms(32), fontSize: fs(14), paddingHorizontal: spacing.h },
+
+  // Tab bar — Unmarked / Present tabs during active session (C11)
+  tabBar:    {
+    flexDirection: 'row',
+    backgroundColor: colors.bg,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  tab:       { flex: 1, paddingVertical: ms(10), alignItems: 'center' },
+  tabActive: { borderBottomWidth: 2, borderBottomColor: colors.primary },
+  tabTxt:    { fontSize: fs(13), color: colors.textMuted, fontWeight: weight.label },
+  tabTxtActive: { color: colors.primary, fontWeight: weight.heading },
 });
 
 // ─── Dialog styles (separate sheet — referenced by ConfirmDialog only) ────────

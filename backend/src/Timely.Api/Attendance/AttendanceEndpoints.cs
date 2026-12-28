@@ -23,7 +23,7 @@ public sealed record AttendanceEventIn(
 
 public sealed record BatchRequest(List<AttendanceEventIn> Events);
 public sealed record BatchResponse(List<EventAck> Results);
-public sealed record EventAck(Guid Id, string IdempotencyKey, string Outcome, DateTime ServerTimestamp);
+public sealed record EventAck(Guid Id, string IdempotencyKey, string Outcome, DateTime ServerTimestamp, string? Reason = null);
 public sealed record DayRow(
     Guid MemberId,
     DateOnly Day,
@@ -49,7 +49,7 @@ public static class AttendanceEndpoints
             var allowed = AuthorisedBatchIds(principal);
             var acks = await ingestor.IngestAsync(tenantId, userId, batch.Events, ct, allowed);
             return Results.Ok(new BatchResponse(
-                acks.Select(a => new EventAck(a.Id, a.IdempotencyKey, a.Outcome, a.ServerTimestamp)).ToList()));
+                acks.Select(a => new EventAck(a.Id, a.IdempotencyKey, a.Outcome, a.ServerTimestamp, a.Reason)).ToList()));
         });
 
         // Authoritative daily state for calendar/history UI (served from the rollup table).

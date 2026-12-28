@@ -64,7 +64,7 @@ export interface AttendanceEventIn {
   attempt: number;
 }
 
-export interface EventAck { id: string; idempotencyKey: string; outcome: 'accepted' | 'duplicate' | 'rejected'; serverTimestamp: string }
+export interface EventAck { id: string; idempotencyKey: string; outcome: 'accepted' | 'duplicate' | 'rejected'; serverTimestamp: string; reason?: string | null }
 export interface BatchResponse { results: EventAck[] }
 
 export interface DayRow {

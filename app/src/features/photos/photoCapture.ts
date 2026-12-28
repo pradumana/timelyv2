@@ -145,6 +145,27 @@ export async function captureAndUploadPhoto(eventId: string): Promise<CaptureRes
   }
 }
 
+/**
+ * Queue a class photo for a batch of punch events (multi-mark path).
+ *
+ * Uses the durable photo queue — same as the single-mark path — so a 404
+ * (punch not yet synced) or any network failure leaves the photo queued with
+ * a persistent local copy instead of silently dropping it (A5).
+ *
+ * Returns the objectKey when the immediate upload succeeds, null when the
+ * photo is queued for retry (the drain will attach it later).
+ */
+export async function queueClassPhoto(eventId: string, rawUri: string): Promise<string | null> {
+  try {
+    const jpegUri = await normaliseToJpeg(rawUri);
+    const persistedUri = await enqueuePendingPhoto(eventId, jpegUri);
+    return await attemptImmediateUpload(eventId, persistedUri);
+  } catch (err) {
+    console.error(`[Photo] queueClassPhoto error for event ${eventId}`, err);
+    return null;
+  }
+}
+
 /** Photo library picker — for correction / re-submission flows. */
 export async function pickAndUploadPhoto(eventId: string): Promise<CaptureResult | null> {
   try {

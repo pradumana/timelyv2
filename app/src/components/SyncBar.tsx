@@ -17,6 +17,7 @@ function barVisuals(
   syncState: SyncState,
   pending: number,
   online: boolean,
+  quarantined: number,
 ): { bg: string; label: string; icon: string | null } {
   if (!online) {
     return {
@@ -40,6 +41,15 @@ function barVisuals(
       icon: 'alert-circle-outline',
     };
   }
+  if (quarantined > 0) {
+    return {
+      bg: '#4c1d95',
+      label: quarantined > 1
+        ? `${quarantined} marks rejected by server · kept on device — tap to retry`
+        : '1 mark rejected by server · kept on device — tap to retry',
+      icon: 'alert-circle-outline',
+    };
+  }
   if (pending > 0) {
     return {
       bg: '#1e3a5f',
@@ -51,8 +61,8 @@ function barVisuals(
 }
 
 export default function SyncBar() {
-  const { pending, syncState, lastMessage, online, triggerSync } = useSyncStatus();
-  const show = !online || syncState === 'syncing' || pending > 0 || !!lastMessage;
+  const { pending, quarantined, syncState, lastMessage, online, triggerSync } = useSyncStatus();
+  const show = !online || syncState === 'syncing' || pending > 0 || quarantined > 0 || !!lastMessage;
   const heightAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
@@ -63,7 +73,7 @@ export default function SyncBar() {
     }).start();
   }, [show, heightAnim]);
 
-  const visuals = barVisuals(syncState, pending, online);
+  const visuals = barVisuals(syncState, pending, online, quarantined);
   const label = syncState === 'ok' && lastMessage ? lastMessage : visuals.label;
 
   return (

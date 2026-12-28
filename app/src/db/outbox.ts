@@ -20,6 +20,7 @@ export interface OutboxRow {
   next_retry_at: number;
   state: OutboxState;
   server_timestamp: string | null;
+  reject_reason: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -176,7 +177,7 @@ export async function resetStuckUploading(olderThanMs: number): Promise<void> {
 }
 
 export async function applyAcks(
-  acks: { id: string; outcome: string; serverTimestamp: string }[],
+  acks: { id: string; outcome: string; serverTimestamp: string; reason?: string | null }[],
 ): Promise<void> {
   if (acks.length === 0) return;
   // Wrap every ack update in one transaction — 100 acks goes from ~100 ms
@@ -185,8 +186,10 @@ export async function applyAcks(
     for (const ack of acks) {
       if (ack.outcome === 'rejected') {
         await db.runAsync(
-          `UPDATE attendance_outbox SET state = 'quarantined', server_timestamp = ?, updated_at = ? WHERE event_id = ?`,
-          [ack.serverTimestamp, utcNowIso(), ack.id],
+          `UPDATE attendance_outbox
+              SET state = 'quarantined', server_timestamp = ?, reject_reason = ?, updated_at = ?
+            WHERE event_id = ?`,
+          [ack.serverTimestamp, ack.reason ?? 'rejected', utcNowIso(), ack.id],
         );
       } else if (ack.outcome === 'accepted' || ack.outcome === 'duplicate') {
         await db.runAsync(
@@ -197,6 +200,30 @@ export async function applyAcks(
       // Unknown outcomes (future server values) are intentionally left queued.
     }
   });
+}
+
+/**
+ * Recovery path for quarantined rows (A4).
+ *
+ * Only rows rejected with a TRANSIENT reason are requeued:
+ *   - batch_not_assigned: the trainer's JWT batches claim was stale; after a
+ *     token rotation the resend will succeed.
+ *   - null reason: legacy quarantines written before reasons existed — give
+ *     them one fresh retry so they are not stranded forever.
+ *
+ * Rows rejected with session_ended / invalid_payload / clock_drift stay
+ * quarantined: resending them cannot succeed and would loop forever.
+ */
+export async function requeueRecoverableQuarantined(): Promise<number> {
+  const db = await openDb();
+  const result = await db.runAsync(
+    `UPDATE attendance_outbox
+        SET state = 'queued', attempts = 0, next_retry_at = 0, updated_at = ?
+      WHERE state = 'quarantined'
+        AND (reject_reason IS NULL OR reject_reason = 'batch_not_assigned')`,
+    [utcNowIso()],
+  );
+  return result.changes ?? 0;
 }
 
 /**
@@ -226,6 +253,14 @@ export async function pendingCount(): Promise<number> {
   const db = await openDb();
   const rows = await db.getAllAsync<{ n: number }>(
     `SELECT COUNT(*) AS n FROM attendance_outbox WHERE state IN ('queued','failed','uploading')`);
+  return rows[0]?.n ?? 0;
+}
+
+/** How many events are quarantined (server-rejected). Surfaced in the SyncBar (A3). */
+export async function quarantinedCount(): Promise<number> {
+  const db = await openDb();
+  const rows = await db.getAllAsync<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM attendance_outbox WHERE state = 'quarantined'`);
   return rows[0]?.n ?? 0;
 }
 
@@ -272,13 +307,19 @@ export interface MemberPunchState {
   punchOutTime: string | null;
   punchInEventId: string | null;
   punchInSynced: boolean;
+  /** Full outbox state of the punch_in row — for per-row sync indicator (A3) */
+  punchInState: OutboxState | null;
+  /** Server rejection reason when the punch_in was quarantined (C12) */
+  punchInRejectReason: string | null;
 }
 
 /**
  * Returns the punch state for every member of a batch for today (IST day).
  * Reads only from the local outbox — instant, no network.
- * Covers queued, uploading, synced, and failed rows (not quarantined —
- * a quarantined event means the server rejected it, so it did not land).
+ * Covers queued, uploading, synced, and failed rows. Quarantined rows do NOT
+ * count as punched-in (the server rejected them, so the student returns to
+ * the unmarked list), but their rejection reason is surfaced so the trainer
+ * sees why (C12).
  */
 export async function todayPunchStates(
   memberIds: string[],
@@ -293,12 +334,13 @@ export async function todayPunchStates(
     created_at: string;
     event_id: string;
     state: string;
+    reject_reason: string | null;
   }>(
-    `SELECT member_id, kind, created_at, event_id, state
+    `SELECT member_id, kind, created_at, event_id, state, reject_reason
        FROM attendance_outbox
       WHERE member_id IN (${placeholders})
         AND local_day = ?
-        AND state NOT IN ('quarantined', 'voided')
+        AND state NOT IN ('voided')
       ORDER BY created_at ASC`,
     [...memberIds, istDay],
   );
@@ -313,6 +355,8 @@ export async function todayPunchStates(
       punchOutTime: null,
       punchInEventId: null,
       punchInSynced: false,
+      punchInState: null,
+      punchInRejectReason: null,
     }]),
   );
 
@@ -320,10 +364,18 @@ export async function todayPunchStates(
     const s = result.get(row.member_id);
     if (!s) continue;
     if (row.kind === 'punch_in' && !s.punchedIn) {
+      // Quarantined punch-ins do not count as present — the server rejected
+      // them — but we keep the reason so the UI can explain it (C12).
+      if (row.state === 'quarantined') {
+        s.punchInState = 'quarantined';
+        s.punchInRejectReason = row.reject_reason ?? 'rejected';
+        continue;
+      }
       s.punchedIn = true;
       s.punchInTime = row.created_at;
       s.punchInEventId = row.state === 'queued' || row.state === 'failed' ? row.event_id : null;
       s.punchInSynced  = row.state === 'synced' || row.state === 'uploading';
+      s.punchInState   = row.state as OutboxState;
     }
     if (row.kind === 'punch_out') {
       s.anyPunchOut   = true;

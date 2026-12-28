@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS sync_audits (
   attempt int NOT NULL,
   outcome text NOT NULL,
   http_status int,
+  reason text,
   at timestamptz NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_audit_at ON sync_audits (at);
 
