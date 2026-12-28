@@ -192,6 +192,7 @@ export default function DashboardScreen() {
   // Uses two bulk queries (all members + all session states) instead of
   // N per-batch round-trips, so a 10-batch screen is ~10× faster to build.
   const buildCards = useCallback(async () => {
+    const t0 = Date.now();
     const cached = await loadCached();
     const today  = istDayKey(utcNowIso());
     const visible = assignedIds === null
@@ -262,6 +263,7 @@ export default function DashboardScreen() {
       });
     }
     setCards(result);
+    console.log(`[Perf] buildCards (${result.length} batches): ${Date.now() - t0}ms`);
   }, [assignedIds]);
 
   const reload = useCallback(async () => {

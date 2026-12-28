@@ -116,6 +116,8 @@ CREATE TABLE IF NOT EXISTS attendance_days (
   status text NOT NULL,
   updated_at timestamptz NOT NULL,
   PRIMARY KEY (tenant_id, member_id, day));
+CREATE INDEX IF NOT EXISTS ix_attendance_days_member_day ON attendance_days (tenant_id, member_id, day);
+CREATE INDEX IF NOT EXISTS ix_attendance_days_tenant_day ON attendance_days (tenant_id, day);
 
 CREATE TABLE IF NOT EXISTS sync_audits (
   id bigserial PRIMARY KEY,

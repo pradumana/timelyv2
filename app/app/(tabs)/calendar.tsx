@@ -1,17 +1,29 @@
 /**
  * Calendar / History screen
  *
- * Responsive: all fixed px values replaced with fs()/ms().
+ * Bug fixes applied:
+ *  1. useFocusEffect + syncEpoch subscription so Today's Session stays in sync
+ *     with the Home tab and the session screen (marks, start, end).
+ *  2. Unmarked label used during a live session; "Absent" only after End Session.
+ *  3. History: "In progress" instead of "Partial"; absent students shown after
+ *     end; "In 11:56 am" only (no trailing "– —" when no exit time yet).
+ *  4. Dropouts excluded from Enrolled/Absent; Present shows "+N dropout" note.
+ *  6. "Left" pill removed from summary bar.
+ *  7. Cached data shown instantly; network refresh happens behind the scenes.
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated, FlatList, RefreshControl, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
+import { useFocusEffect } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSession } from '../../src/auth/useSession';
+import { useSyncStatus } from '../../src/sync/SyncContext';
 import { loadCached } from '../../src/sync/reference';
-import { todayPunchStates } from '../../src/db/outbox';
+import {
+  todayPunchStates, getSessionStart, getSessionEnd,
+} from '../../src/db/outbox';
 import { loadDays } from '../../src/features/attendance/punch';
 import type { MemberDto, DayRow, MemberStatus } from '../../src/api/types';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
@@ -20,10 +32,20 @@ import SkeletonLoader from '../../src/components/SkeletonLoader';
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 function fmtTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
+  if (!iso) return '';   // empty — callers decide whether to show a separator
   return new Intl.DateTimeFormat('en-IN', {
     timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
   }).format(new Date(iso));
+}
+
+/** Bug 3c: "In 11:56 am" only; show "– Out 12:30 pm" only when exit exists. */
+function timeLabel(firstIn: string | null | undefined, lastOut: string | null | undefined): string {
+  const inStr  = fmtTime(firstIn);
+  const outStr = fmtTime(lastOut);
+  if (!inStr && !outStr) return '—';
+  if (inStr && outStr)   return `In ${inStr}  ·  Out ${outStr}`;
+  if (inStr)             return `In ${inStr}`;
+  return `Out ${outStr}`;
 }
 
 function istDaysAgo(n: number): string {
@@ -53,25 +75,44 @@ function dayHeaderLabel(day: string): string {
   }).format(new Date(`${day}T00:00:00Z`));
 }
 
+/** Bug 3a: map server statuses to display labels. */
+function attendanceStatusLabel(s: string, sessionLive: boolean): string {
+  if (s === 'partial' && sessionLive) return 'In progress';
+  switch (s) {
+    case 'present':   return 'Present';
+    case 'partial':   return 'Partial';
+    case 'absent':    return 'Absent';
+    case 'corrected': return 'Corrected';
+    default:          return s;
+  }
+}
+
 type Tab = 'today' | 'history';
 
 // ─── Today row ────────────────────────────────────────────────────────────────
+/** Bug 2: 'unmarked' state used during a live session. */
 interface TodayRow {
   member: MemberDto;
-  status: 'present' | 'left' | 'absent';
+  status: 'present' | 'left' | 'absent' | 'unmarked';
   punchInTime: string | null;
   punchOutTime: string | null;
   lateMin: number | null;
 }
 
-const TodayRowItem = memo(function TodayRowItem({ row }: { row: TodayRow }) {
+const TodayRowItem = memo(function TodayRowItem({
+  row, sessionLive,
+}: { row: TodayRow; sessionLive: boolean }) {
+  // Bug 2: colour/label reflects live-session state
   const statusColor =
-    row.status === 'present' ? colors.success :
-    row.status === 'left'    ? colors.neutral : colors.danger;
+    row.status === 'present'  ? colors.success :
+    row.status === 'left'     ? colors.neutral  :
+    row.status === 'absent'   ? colors.danger   : colors.textMuted;
 
   const statusLabel =
-    row.status === 'present' ? 'Present' :
-    row.status === 'left'    ? 'Left'    : 'Absent';
+    row.status === 'present'  ? 'Present' :
+    row.status === 'left'     ? 'Left'    :
+    row.status === 'absent'   ? 'Absent'  :
+    sessionLive               ? 'Unmarked': 'Absent';
 
   const msLabel = memberStatusLabel(row.member.status);
 
@@ -95,11 +136,10 @@ const TodayRowItem = memo(function TodayRowItem({ row }: { row: TodayRow }) {
           )}
         </View>
         <Text style={styles.memberCode}>{row.member.code}</Text>
+        {/* Bug 3c: show time line only when at least one time exists */}
         {(row.punchInTime || row.punchOutTime) && (
           <Text style={styles.times}>
-            {row.punchInTime  ? `In ${fmtTime(row.punchInTime)}` : ''}
-            {row.punchInTime && row.punchOutTime ? '  ·  ' : ''}
-            {row.punchOutTime ? `Out ${fmtTime(row.punchOutTime)}` : ''}
+            {timeLabel(row.punchInTime, row.punchOutTime)}
           </Text>
         )}
       </View>
@@ -170,21 +210,27 @@ function FadeInView({ children, tabKey }: { children: React.ReactNode; tabKey: s
 
 // ─── Component ────────────────────────────────────────────────────────────────
 export default function CalendarScreen() {
-  const { state } = useSession();
+  const { state }    = useSession();
+  const { syncEpoch } = useSyncStatus(); // Bug 1: subscribe to sync changes
   const [tab, setTab] = useState<Tab>('today');
 
-  const [todayRows,    setTodayRows]    = useState<TodayRow[]>([]);
-  const [todayBatch,   setTodayBatch]   = useState<string>('');
-  const [sessionStart, setSessionStart] = useState<string | null>(null);
-  const [todayBusy,    setTodayBusy]    = useState(false);
+  const [todayRows,     setTodayRows]     = useState<TodayRow[]>([]);
+  const [todayBatch,    setTodayBatch]    = useState<string>('');
+  const [sessionStart,  setSessionStart]  = useState<string | null>(null);
+  const [sessionEnded,  setSessionEnded]  = useState(false);
+  const [todayBusy,     setTodayBusy]     = useState(false);
 
-  const [histRows,  setHistRows]  = useState<DayRow[]>([]);
-  const [memberMap, setMemberMap] = useState<Record<string, MemberDto>>({});
-  const [histBusy,  setHistBusy]  = useState(false);
-  const [histError, setHistError] = useState<string | null>(null);
+  const [histRows,     setHistRows]     = useState<DayRow[]>([]);
+  const [memberMap,    setMemberMap]    = useState<Record<string, MemberDto>>({});
+  const [histBusy,     setHistBusy]     = useState(false);
+  const [histError,    setHistError]    = useState<string | null>(null);
+  // Track which batch we last loaded history for — to know if session is live
+  const [histBatchId,  setHistBatchId]  = useState<string | null>(null);
 
-  const loadToday = useCallback(async () => {
-    setTodayBusy(true);
+  // Bug 7: show cached data instantly, then refresh behind the scenes
+  const loadToday = useCallback(async (silent = false) => {
+    if (!silent) setTodayBusy(true);
+    const t0 = Date.now();
     try {
       const cached = await loadCached();
       const assignedIds = state.user?.assignedBatchIds;
@@ -196,15 +242,18 @@ export default function CalendarScreen() {
       setTodayBatch(batch.name);
 
       const today   = istDayKey(utcNowIso());
+      // Bug 4: include all members but filter dropouts from counts
       const members = cached.members.filter((m) => m.batchId === batch.id);
       const ids     = members.map((m) => m.id);
 
-      const [states, { getSessionStart }] = await Promise.all([
+      // Bug 1: read session end so we can distinguish Unmarked vs Absent
+      const [states, start, end] = await Promise.all([
         todayPunchStates(ids, today),
-        import('../../src/db/outbox'),
+        getSessionStart(batch.id, today),
+        getSessionEnd(batch.id, today),
       ]);
-      const start = await getSessionStart(batch.id, today);
       setSessionStart(start);
+      setSessionEnded(end !== null);
 
       const rows: TodayRow[] = members.map((m) => {
         const ps     = states.get(m.id);
@@ -214,25 +263,30 @@ export default function CalendarScreen() {
           const diff = (new Date(inTime).getTime() - new Date(start).getTime()) / 60_000;
           if (diff > 15) lateMin = Math.round(diff - 15);
         }
+        // Bug 2: status is 'unmarked' during live session, 'absent' after end
         const status: TodayRow['status'] =
-          ps?.punchedOut ? 'left' :
-          ps?.punchedIn  ? 'present' : 'absent';
+          ps?.punchedOut ? 'left'     :
+          ps?.punchedIn  ? 'present'  :
+          end !== null   ? 'absent'   : 'unmarked';
+
         return { member: m, status, punchInTime: inTime, punchOutTime: ps?.punchOutTime ?? null, lateMin };
       });
 
       rows.sort((a, b) => {
-        const order = { present: 0, left: 1, absent: 2 };
+        const order = { present: 0, left: 1, absent: 2, unmarked: 3 };
         return order[a.status] - order[b.status];
       });
       setTodayRows(rows);
+      console.log(`[Perf] loadToday: ${Date.now() - t0}ms`);
     } finally {
-      setTodayBusy(false);
+      if (!silent) setTodayBusy(false);
     }
   }, [state.user]);
 
-  const loadHistory = useCallback(async () => {
-    setHistBusy(true);
+  const loadHistory = useCallback(async (silent = false) => {
+    if (!silent) setHistBusy(true);
     setHistError(null);
+    const t0 = Date.now();
     try {
       const cached = await loadCached();
       const map: Record<string, MemberDto> = {};
@@ -244,26 +298,52 @@ export default function CalendarScreen() {
         ? (cached.batches[0]?.id ?? null)
         : (cached.batches.find((b) => assignedIds.includes(b.id))?.id ?? null);
       if (!bid) { setHistRows([]); return; }
+      setHistBatchId(bid);
 
       const rows = await loadDays(bid, istDaysAgo(29), istDaysAgo(0));
       setHistRows(rows);
+      console.log(`[Perf] loadHistory: ${Date.now() - t0}ms (${rows.length} rows)`);
     } catch {
       setHistError('Could not load history — check connection and try again.');
     } finally {
-      setHistBusy(false);
+      if (!silent) setHistBusy(false);
     }
   }, [state.user]);
 
+  // Bug 1: reload Today on mount and whenever a sync completes
   useEffect(() => { void loadToday(); }, [loadToday]);
+  useEffect(() => { void loadToday(true); }, [syncEpoch]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Bug 1: reload when screen gains focus (returning from session screen)
+  useFocusEffect(useCallback(() => {
+    void loadToday(true);
+    if (tab === 'history') void loadHistory(true);
+  }, [loadToday, loadHistory, tab]));
+
   useEffect(() => { if (tab === 'history') void loadHistory(); }, [tab, loadHistory]);
 
-  const { presentN, leftN, absentN } = useMemo(() => ({
-    presentN: todayRows.filter((r) => r.status === 'present').length,
-    leftN:    todayRows.filter((r) => r.status === 'left').length,
-    absentN:  todayRows.filter((r) => r.status === 'absent').length,
-  }), [todayRows]);
+  // Bug 4: separate active-only vs dropout counts for Today summary
+  const { presentN, leftN, absentN, unmarkedN, dropoutPresentN, activeTotal } = useMemo(() => {
+    let present = 0, left = 0, absent = 0, unmarked = 0, dropoutPresent = 0, activeCount = 0;
+    for (const r of todayRows) {
+      const isDropout = r.member.status === 'dropout';
+      if (!isDropout) activeCount++;
+      if (r.status === 'present') { if (isDropout) dropoutPresent++; else present++; }
+      else if (r.status === 'left')     left++;
+      else if (r.status === 'absent'  && !isDropout) absent++;
+      else if (r.status === 'unmarked' && !isDropout) unmarked++;
+    }
+    return { presentN: present, leftN: left, absentN: absent, unmarkedN: unmarked, dropoutPresentN: dropoutPresent, activeTotal: activeCount };
+  }, [todayRows]);
 
+  // Bug 1: is the session live right now?
+  const sessionLive = sessionStart !== null && !sessionEnded;
+
+  // Bug 3b: for history, we need to know the current IST day's session state
+  // so we can label 'partial' rows as "In progress"
   const histItems = useMemo(() => {
+    const today = istDayKey(utcNowIso());
+
     const rowsByDay = new Map<string, DayRow[]>();
     for (const r of histRows) {
       const list = rowsByDay.get(r.day) ?? [];
@@ -275,27 +355,35 @@ export default function CalendarScreen() {
     const items: HistItem[] = [];
     for (const day of days) {
       const dayRows = rowsByDay.get(day) ?? [];
+      // Bug 3a: a 'partial' row today means session is still live
+      const isDayLive = day === today && sessionLive;
       items.push({ kind: 'header', key: `h-${day}`, label: dayHeaderLabel(day), count: dayRows.length });
       for (const r of dayRows) {
         const member = memberMap[r.memberId];
+        const sLabel = attendanceStatusLabel(r.attendanceStatus, isDayLive);
+        const sColor =
+          r.attendanceStatus === 'present'                     ? colors.success :
+          r.attendanceStatus === 'partial' && isDayLive        ? colors.primary  :
+          r.attendanceStatus === 'partial'                     ? colors.warning :
+          r.attendanceStatus === 'corrected'                   ? '#7c3aed'      :
+          r.attendanceStatus === 'absent'                      ? colors.danger  : colors.textMuted;
+
         items.push({
           kind: 'row',
           key: `${r.memberId}-${r.day}`,
           memberId: r.memberId,
           name: member ? `${member.firstName} ${member.lastName ?? ''}`.trim() : r.memberId.slice(0, 8),
-          timeLabel: `${fmtTime(r.firstIn ?? null)} – ${fmtTime(r.lastOut ?? null)}`,
-          statusLabel: r.attendanceStatus,
-          statusColor:
-            r.attendanceStatus === 'present'   ? colors.success :
-            r.attendanceStatus === 'partial'   ? colors.warning :
-            r.attendanceStatus === 'corrected' ? '#7c3aed' : colors.danger,
+          // Bug 3c: clean time label — no trailing "– —"
+          timeLabel: timeLabel(r.firstIn, r.lastOut),
+          statusLabel: sLabel,
+          statusColor: sColor,
           msLabel: memberStatusLabel(r.memberStatus ?? member?.status),
           msColor: memberStatusColor(r.memberStatus ?? member?.status),
         });
       }
     }
     return items;
-  }, [histRows, memberMap]);
+  }, [histRows, memberMap, sessionLive]);
 
   const renderHistItem = useCallback(({ item }: { item: HistItem }) =>
     item.kind === 'header'
@@ -303,10 +391,22 @@ export default function CalendarScreen() {
       : <HistRowItem item={item} />, []);
 
   const renderTodayItem = useCallback(
-    ({ item }: { item: TodayRow }) => <TodayRowItem row={item} />, []);
+    ({ item }: { item: TodayRow }) =>
+      <TodayRowItem row={item} sessionLive={sessionLive} />,
+    [sessionLive]);
 
   const todayKeyExtractor = useCallback((r: TodayRow) => r.member.id, []);
   const histKeyExtractor   = useCallback((i: HistItem) => i.key, []);
+
+  // Bug 4: summary shows active-only Enrolled/Absent, with dropout note
+  // Bug 6: "Left" pill removed
+  const summaryStats = useMemo(() => {
+    const enrolled = activeTotal;
+    const present  = presentN;
+    const absentOrUnmarked = sessionLive ? unmarkedN : absentN;
+    const absentLabel      = sessionLive ? 'Unmarked' : 'Absent';
+    return { enrolled, present, absentOrUnmarked, absentLabel };
+  }, [activeTotal, presentN, absentN, unmarkedN, sessionLive]);
 
   return (
     <View style={styles.root}>
@@ -335,7 +435,9 @@ export default function CalendarScreen() {
               <Text style={styles.sessionBatch} numberOfLines={1}>{todayBatch || 'No batch'}</Text>
               <Text style={styles.sessionTime} numberOfLines={1}>
                 {sessionStart
-                  ? `Session started ${fmtTime(sessionStart)}`
+                  ? sessionEnded
+                    ? `Session ended  ·  Started ${fmtTime(sessionStart)}`
+                    : `Live  ·  Started ${fmtTime(sessionStart)}`
                   : 'Session not started today'}
               </Text>
             </View>
@@ -348,18 +450,28 @@ export default function CalendarScreen() {
             </TouchableOpacity>
           </View>
 
+          {/* Bug 4+6: Enrolled / Present (+N dropout) / Absent|Unmarked — no Left */}
           {todayRows.length > 0 && (
             <View style={styles.summaryRow}>
-              {[
-                { label: 'Present', count: presentN, color: colors.success },
-                { label: 'Left',    count: leftN,    color: colors.neutral },
-                { label: 'Absent',  count: absentN,  color: colors.danger },
-              ].map(({ label, count, color }) => (
-                <View key={label} style={[styles.summaryPill, { borderColor: color }]}>
-                  <Text style={[styles.summaryNum, { color }]}>{count}</Text>
-                  <Text style={styles.summaryLbl}>{label}</Text>
-                </View>
-              ))}
+              <View style={[styles.summaryPill, { borderColor: colors.text }]}>
+                <Text style={[styles.summaryNum, { color: colors.text }]}>{summaryStats.enrolled}</Text>
+                <Text style={styles.summaryLbl}>Enrolled</Text>
+              </View>
+
+              <View style={[styles.summaryPill, { borderColor: colors.success }]}>
+                <Text style={[styles.summaryNum, { color: colors.success }]}>{summaryStats.present}</Text>
+                {dropoutPresentN > 0 && (
+                  <Text style={styles.summaryDropout}>+{dropoutPresentN} dropout</Text>
+                )}
+                <Text style={styles.summaryLbl}>Present</Text>
+              </View>
+
+              <View style={[styles.summaryPill, { borderColor: sessionLive ? colors.textMuted : colors.danger }]}>
+                <Text style={[styles.summaryNum, { color: sessionLive ? colors.textMuted : colors.danger }]}>
+                  {summaryStats.absentOrUnmarked}
+                </Text>
+                <Text style={styles.summaryLbl}>{summaryStats.absentLabel}</Text>
+              </View>
             </View>
           )}
 
@@ -373,7 +485,7 @@ export default function CalendarScreen() {
                   renderItem={renderTodayItem}
                   keyExtractor={todayKeyExtractor}
                   refreshControl={
-                    <RefreshControl refreshing={todayBusy} onRefresh={loadToday} tintColor={colors.primary} />
+                    <RefreshControl refreshing={todayBusy} onRefresh={() => void loadToday()} tintColor={colors.primary} />
                   }
                   contentContainerStyle={{ paddingBottom: ms(24) }}
                 />
@@ -404,7 +516,7 @@ export default function CalendarScreen() {
                     renderItem={renderHistItem}
                     keyExtractor={histKeyExtractor}
                     refreshControl={
-                      <RefreshControl refreshing={histBusy} onRefresh={loadHistory} tintColor={colors.primary} />
+                      <RefreshControl refreshing={histBusy} onRefresh={() => void loadHistory()} tintColor={colors.primary} />
                     }
                     contentContainerStyle={{ paddingBottom: ms(24) }}
                   />
@@ -420,7 +532,7 @@ export default function CalendarScreen() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
 
-  tabBar:       {
+  tabBar: {
     flexDirection: 'row',
     backgroundColor: colors.card,
     borderBottomWidth: 1, borderBottomColor: colors.border,
@@ -428,21 +540,16 @@ const styles = StyleSheet.create({
     paddingVertical: ms(8),
     gap: ms(8),
   },
-  tab:          {
-    flex: 1,
-    paddingVertical: ms(10),
-    alignItems: 'center',
-    borderRadius: radius.button,
-    backgroundColor: colors.bg,
-    // Minimum touch target
-    minHeight: ms(40),
-    justifyContent: 'center',
+  tab: {
+    flex: 1, paddingVertical: ms(10), alignItems: 'center',
+    borderRadius: radius.button, backgroundColor: colors.bg,
+    minHeight: ms(40), justifyContent: 'center',
   },
   tabActive:    { backgroundColor: colors.primary },
   tabTxt:       { fontSize: fs(13), fontWeight: weight.label, color: colors.textMuted },
   tabTxtActive: { color: '#ffffff', fontWeight: weight.heading },
 
-  sessionBar:   {
+  sessionBar: {
     flexDirection: 'row', alignItems: 'center',
     backgroundColor: colors.card,
     paddingHorizontal: spacing.h, paddingVertical: ms(10),
@@ -452,33 +559,32 @@ const styles = StyleSheet.create({
   sessionTime:  { fontSize: fs(12), color: colors.textMuted, marginTop: ms(2) },
   refreshBtn:   { padding: ms(8), alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
 
-  summaryRow:   {
+  summaryRow: {
     flexDirection: 'row', gap: ms(10),
     paddingHorizontal: spacing.h, paddingVertical: ms(10),
     backgroundColor: colors.card,
     borderBottomWidth: 1, borderBottomColor: colors.border,
   },
-  summaryPill:  {
-    flex: 1,
-    alignItems: 'center',
-    borderWidth: 1.5,
-    borderRadius: radius.button + 2,
-    paddingVertical: ms(8),
-    backgroundColor: colors.card,
+  summaryPill: {
+    flex: 1, alignItems: 'center',
+    borderWidth: 1.5, borderRadius: radius.button + 2,
+    paddingVertical: ms(8), backgroundColor: colors.card,
     minWidth: 0,
   },
-  summaryNum:   { fontSize: fs(20), fontWeight: weight.number },
-  summaryLbl:   { fontSize: fs(11), color: colors.textMuted, marginTop: ms(1), fontWeight: weight.label },
+  summaryNum:     { fontSize: fs(20), fontWeight: weight.number },
+  summaryLbl:     { fontSize: fs(11), color: colors.textMuted, marginTop: ms(1), fontWeight: weight.label },
+  // Bug 4: small dropout note under Present count
+  summaryDropout: { fontSize: fs(9), color: colors.textFaint, fontWeight: weight.label },
 
-  listRow:      {
+  listRow: {
     flexDirection: 'row', alignItems: 'center', gap: ms(10),
     backgroundColor: colors.card,
     paddingHorizontal: spacing.h, paddingVertical: spacing.v,
     borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
   },
-  dot:          { width: ms(10), height: ms(10), borderRadius: ms(5), flexShrink: 0 },
+  dot: { width: ms(10), height: ms(10), borderRadius: ms(5), flexShrink: 0 },
 
-  histHeader:        {
+  histHeader: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     backgroundColor: colors.bg,
     paddingHorizontal: spacing.h, paddingVertical: ms(8),

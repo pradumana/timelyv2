@@ -82,12 +82,15 @@ export default function LoginScreen() {
   async function submit() {
     if (!code.trim() || !password) return;
     setBusy(true);
+    const t0 = Date.now();
     try {
       const auth = await api.login({ employeeCode: code.trim(), password });
+      console.log(`[Perf] login request: ${Date.now() - t0}ms`);
       // Apply session — the root EntryGate subscribes to session changes and
       // will navigate to (tabs) automatically. Do NOT call router.replace here
       // to avoid a double-navigation race that blanks the screen.
       await session.apply(auth);
+      console.log(`[Perf] login + session.apply: ${Date.now() - t0}ms`);
     } catch (e) {
       const isAxiosError = (err: unknown): err is { response?: { data?: { message?: string; title?: string } }; message?: string } =>
         typeof err === 'object' && err !== null && 'message' in err;

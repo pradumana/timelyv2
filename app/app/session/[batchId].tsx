@@ -30,7 +30,7 @@ import {
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
-  todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, voidPunchIn,
+  todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, recordSessionStart, voidPunchIn,
   type MemberPunchState, type OutboxState,
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
@@ -510,17 +510,20 @@ export default function SessionScreen() {
   const reload = useCallback(async () => {
     if (!batchId) return;
     setBusy(true);
+    const t0 = Date.now();
     try {
       const cached = await loadCached();
       setBatch(cached.batches.find((x) => x.id === batchId) ?? null);
       setMembers(cached.members.filter((m) => m.batchId === batchId));
       await refreshStates(cached.members);
+      console.log(`[Perf] session reload (cache): ${Date.now() - t0}ms`);
       try {
         await refreshReference(batchId);
         const fresh = await loadCached();
         setBatch(fresh.batches.find((x) => x.id === batchId) ?? null);
         setMembers(fresh.members.filter((m) => m.batchId === batchId));
         await refreshStates(fresh.members);
+        console.log(`[Perf] session reload (network): ${Date.now() - t0}ms`);
       } catch {
         flash('Showing cached data — could not reach server.', 'warn');
       }
@@ -725,7 +728,6 @@ export default function SessionScreen() {
 
   /** Records a session start without marking anyone present */
   async function recordSessionStartOnly(b: BatchDto, today: string) {
-    const { recordSessionStart } = await import('../../src/db/outbox');
     await recordSessionStart(b.id, today);
     const start = await getSessionStart(b.id, today);
     setSessionStart(start);
@@ -792,6 +794,26 @@ export default function SessionScreen() {
     const today = istDayKey(utcNowIso());
     const ps    = punchStates.get(member.id);
 
+    // Bug 7: optimistic update — flip the row immediately without waiting for
+    // refreshStates so the UI responds within one animation frame
+    if (!ps?.punchedIn) {
+      setPunchStates((prev) => {
+        const next = new Map(prev);
+        next.set(member.id, {
+          ...( prev.get(member.id) ?? {
+            memberId: member.id, punchedIn: false, punchedOut: false,
+            anyPunchOut: false, punchInTime: null, punchOutTime: null,
+            punchInEventId: null, punchInSynced: false,
+            punchInState: 'queued', punchInRejectReason: null,
+          }),
+          punchedIn: true, punchInTime: utcNowIso(), punchInState: 'queued',
+        });
+        return next;
+      });
+    }
+
+    const t0 = Date.now();
+
     try {
       if (!ps?.punchedIn) {
         const outcome = await capturePunch({ kind: 'punch_in', member, batch });
@@ -801,6 +823,7 @@ export default function SessionScreen() {
         void captureAndUploadPhoto(outcome.eventId).catch(() => null);
         // Members don't change mid-session — only re-read punch states, not the full cache
         await refreshStates(members);
+        console.log(`[Perf] mark present: ${Date.now() - t0}ms`);
         if (graceClosed && sessionStart) {
           const diffMin = (Date.now() - new Date(sessionStart).getTime()) / 60_000;
           const lateMin = Math.round(diffMin - GRACE_MINUTES);
@@ -1258,6 +1281,8 @@ export default function SessionScreen() {
             <Text
               style={[styles.endBtnTxt, sessionEnded && { color: colors.success }]}
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.75}
             >
               {sessionEnded ? 'Ended' : 'End Session'}
             </Text>
@@ -1473,11 +1498,11 @@ const styles = StyleSheet.create({
   primaryBtnTxt:  { color: '#ffffff', fontWeight: weight.heading, fontSize: fs(13), flexShrink: 1 },
   btnInner:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: ms(6), paddingHorizontal: ms(4), flexShrink: 1 },
   endBtn:         {
-    flex: 1,
+    flex: 2,
     borderWidth: 2, borderColor: colors.danger,
     borderRadius: radius.button,
     paddingVertical: ms(13),
-    paddingHorizontal: ms(4),
+    paddingHorizontal: ms(8),
     alignItems: 'center',
     justifyContent: 'center',
     minHeight: ms(48),
