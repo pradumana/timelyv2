@@ -9,7 +9,7 @@ export interface PresignResponse { uploadUrl: string; objectKey: string } // kep
 
 const http: AxiosInstance = axios.create({
   baseURL: CURRENT_API_URL,
-  timeout: 20_000, // explicit client timeout — legacy app shipped without one
+  timeout: 40_000, // 40s — covers Render cold-start (~30s) with margin
   headers: { 'Content-Type': 'application/json' },
 });
 
@@ -115,5 +115,12 @@ export const api = {
       batchId,
       istDay: new Date(`${istDay}T00:00:00Z`).toISOString().slice(0, 10),
     });
+  },
+  async sessionEnded(batchId: string, istDay: string): Promise<{ ended: boolean; endedAt?: string | null }> {
+    const { data } = await http.get<{ ended: boolean; endedAt?: string | null }>(
+      '/v1/attendance/sessions/ended',
+      { params: { batchId, istDay } },
+    );
+    return data;
   },
 };

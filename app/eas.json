@@ -12,7 +12,7 @@
         "gradleCommand": ":app:assembleDebug"
       },
       "env": {
-        "EXPO_PUBLIC_API_BASE_URL": "https://timely-api.onrender.com"
+        "EXPO_PUBLIC_API_BASE_URL": "https://timelyv2.onrender.com"
       }
     },
     "preview": {
@@ -22,7 +22,7 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_BASE_URL": "https://timely-api.onrender.com"
+        "EXPO_PUBLIC_API_BASE_URL": "https://timelyv2.onrender.com"
       }
     },
     "production": {
@@ -31,7 +31,7 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_BASE_URL": "https://timely-api.onrender.com"
+        "EXPO_PUBLIC_API_BASE_URL": "https://timelyv2.onrender.com"
       }
     }
   }
