@@ -146,16 +146,19 @@ public sealed class Bug3_SessionEndGateTests : IDisposable
         var (tenantId, batchId) = await Seed();
         var istDay = DateOnly.FromDateTime(new DateTime(2026, 12, 16, 10 + 5, 30, 0));
 
-        // Record the session as ended on the server.
+        // Session ended at clock time. The event's clientTimestamp is 1 minute
+        // BEFORE the session ended, so it belongs to the old session and must be rejected.
+        var sessionEndTime = _clock.UtcNow;
         _db.SessionEnds.Add(new SessionEnd
         {
             TenantId = tenantId, UserId = tenantId,
-            BatchId = batchId, IstDay = istDay, EndedAt = _clock.UtcNow,
+            BatchId = batchId, IstDay = istDay, EndedAt = sessionEndTime,
         });
         await _db.SaveChangesAsync();
 
         var ingestor = new AttendanceIngestor(_db, _clock);
-        var evt = MakeEvent() with { BatchId = batchId };
+        // clientTimestamp before endedAt → belongs to the closed session → rejected
+        var evt = MakeEvent() with { BatchId = batchId, ClientTimestamp = sessionEndTime.AddMinutes(-1) };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
 
         Assert.Equal("rejected", result.Single().Outcome);
@@ -200,15 +203,18 @@ public sealed class Bug3_SessionEndGateTests : IDisposable
         var (tenantId, batchA) = await Seed();
         var (_, batchB) = await Seed();
         var istDay = new DateOnly(2026, 12, 16);
+        var sessionEndTime = _clock.UtcNow;
         _db.SessionEnds.Add(new SessionEnd
         {
             TenantId = tenantId, UserId = tenantId,
-            BatchId = batchA, IstDay = istDay, EndedAt = _clock.UtcNow,
+            BatchId = batchA, IstDay = istDay, EndedAt = sessionEndTime,
         });
         await _db.SaveChangesAsync();
 
         var ingestor = new AttendanceIngestor(_db, _clock);
-        var evtForA = MakeEvent() with { BatchId = batchA };
+        // evtForA: clientTimestamp before endedAt → belongs to closed session → rejected
+        var evtForA = MakeEvent() with { BatchId = batchA, ClientTimestamp = sessionEndTime.AddMinutes(-1) };
+        // evtForB: different batch, not ended → accepted
         var evtForB = MakeEvent() with { BatchId = batchB, IdempotencyKey = "k-b-" + Guid.NewGuid().ToString("N") };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evtForA, evtForB], default);
 

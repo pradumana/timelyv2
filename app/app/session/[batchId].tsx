@@ -926,12 +926,12 @@ export default function SessionScreen() {
         const next = new Map(prev);
         next.set(member.id, {
           ...( prev.get(member.id) ?? {
-            memberId: member.id, punchedIn: false, punchedOut: false,
-            anyPunchOut: false, punchInTime: null, punchOutTime: null,
+            memberId: member.id, punchedIn: false,
+            punchInTime: null, punchOutTime: null,
             punchInEventId: null, punchInSynced: false,
-            punchInState: 'queued', punchInRejectReason: null,
+            punchInState: 'queued' as const, punchInRejectReason: null,
           }),
-          punchedIn: true, punchInTime: utcNowIso(), punchInState: 'queued',
+          punchedIn: true, punchInTime: utcNowIso(), punchInState: 'queued' as const,
         });
         return next;
       });
