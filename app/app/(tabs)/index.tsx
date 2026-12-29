@@ -36,23 +36,30 @@ function fmtElapsed(secs: number): string {
   return `${secs}s elapsed`;
 }
 
+// ─── Cached formatters ────────────────────────────────────────────────────────
+const FMT_TIME = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
+});
+const FMT_DATE_TIME = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+const FMT_DATE_SHORT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short',
+});
+
+function fmtTime(iso: string | null): string {
+  if (!iso) return '—';
+  return FMT_TIME.format(new Date(iso));
+}
+
 /** Format IST time only, with optional date if not today. */
 function fmtSessionStart(isoUtc: string): string {
   const d = new Date(isoUtc);
-  const todayStr = new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(new Date());
-  const sessionDateStr = new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(d);
-  const timeStr = new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
-  }).format(d);
+  const todayStr  = FMT_DATE_TIME.format(new Date());
+  const sessionDateStr = FMT_DATE_TIME.format(d);
+  const timeStr = FMT_TIME.format(d);
   if (sessionDateStr === todayStr) return `Started ${timeStr}`;
-  // Different day — include the date
-  const dateLabel = new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short',
-  }).format(d);
+  const dateLabel = FMT_DATE_SHORT.format(d);
   return `Started ${timeStr}, ${dateLabel}`;
 }
 
@@ -179,9 +186,15 @@ export default function DashboardScreen() {
   const [cards,  setCards]  = useState<BatchCard[]>([]);
   const [busy,   setBusy]   = useState(false);
   const [online, setOnline] = useState(true);
-  const [nowMs,  setNowMs]  = useState(Date.now());
-
-  useEffect(() => { const id = setInterval(() => setNowMs(Date.now()), 1_000); return () => clearInterval(id); }, []);
+  const [nowMs, setNowMs] = useState(Date.now());
+  // Only tick when at least one session is live and not ended.
+  // Avoids a useMemo re-run every second when no session is active.
+  const hasLiveSession = cards.some((c) => c.sessionStart !== null && c.sessionEnd === null);
+  useEffect(() => {
+    if (!hasLiveSession) return;
+    const id = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [hasLiveSession]);
   useEffect(() => {
     const unsub = NetInfo.addEventListener((s) => setOnline(s.isConnected === true && s.isInternetReachable !== false));
     return unsub;
@@ -277,8 +290,12 @@ export default function DashboardScreen() {
     } finally { setBusy(false); }
   }, [buildCards]);
 
-  // Background refresh on focus — fast delta-only, not a full re-sync
+  // Background refresh on focus — fast delta-only, throttled to once per 60s
+  const lastFocusRefreshRef = useRef(0);
   const backgroundRefresh = useCallback(async () => {
+    const now = Date.now();
+    if (now - lastFocusRefreshRef.current < 60_000) return; // already refreshed recently
+    lastFocusRefreshRef.current = now;
     try {
       const { refreshReference: ref } = await import('../../src/sync/reference');
       await ref();

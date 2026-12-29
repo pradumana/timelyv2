@@ -158,11 +158,14 @@ function statusColor(s: MemberDto['status']): string {
   }
 }
 
+// ─── Cached formatter ─────────────────────────────────────────────────────────
+const IST_TIME_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
+});
+
 function fmtTime(iso: string | null): string {
   if (!iso) return '—';
-  return new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true,
-  }).format(new Date(iso));
+  return IST_TIME_FMT.format(new Date(iso));
 }
 
 function fmtElapsed(secs: number): string {
