@@ -24,7 +24,7 @@ export default function BatchesPage() {
   const [editingBatch, setEditingBatch] = useState<BatchRow | null>(null);
   const [editingMember, setEditingMember] = useState<MemberRow | null>(null);
   const [form, setForm] = useState({ code: '', name: '', centerId: '', startsOn: '', endsOn: '' });
-  const [editBatchForm, setEditBatchForm] = useState({ name: '', centerId: '', startsOn: '', endsOn: '' });
+  const [editBatchForm, setEditBatchForm] = useState({ name: '', centerId: '', startsOn: '', endsOn: '', scheduledStartTime: '', scheduledEndTime: '' });
   const [memberForm, setMemberForm] = useState({ code: '', firstName: '', lastName: '', status: 'active' });
   const [editMemberForm, setEditMemberForm] = useState({ firstName: '', lastName: '', status: 'active' });
   const [formErr, setFormErr] = useState('');
@@ -76,6 +76,8 @@ export default function BatchesPage() {
         centerId: editBatchForm.centerId || undefined,
         startsOn: editBatchForm.startsOn || undefined,
         endsOn: editBatchForm.endsOn || undefined,
+        scheduledStartTime: editBatchForm.scheduledStartTime || undefined,
+        scheduledEndTime: editBatchForm.scheduledEndTime || undefined,
       });
     },
     onSuccess: () => {
@@ -153,7 +155,7 @@ export default function BatchesPage() {
                   onClick={e => {
                     e.stopPropagation();
                     setEditingBatch(b);
-                    setEditBatchForm({ name: b.name, centerId: b.centerId, startsOn: b.startsOn, endsOn: b.endsOn ?? '' });
+                    setEditBatchForm({ name: b.name, centerId: b.centerId, startsOn: b.startsOn, endsOn: b.endsOn ?? '', scheduledStartTime: b.scheduledStartTime ?? '', scheduledEndTime: b.scheduledEndTime ?? '' });
                     setEditBatchErr('');
                   }}
                 >
@@ -267,6 +269,8 @@ export default function BatchesPage() {
             { key: 'name',     label: 'Name' },
             { key: 'startsOn', label: 'Start date', type: 'date' },
             { key: 'endsOn',   label: 'End date (optional)', type: 'date' },
+            { key: 'scheduledStartTime', label: 'Daily session start (IST, e.g. 09:00)', type: 'time' },
+            { key: 'scheduledEndTime',   label: 'Daily session end (IST, e.g. 17:00)', type: 'time' },
           ].map(({ key, label, type = 'text' }) => (
             <div key={key} className={fStyles.field}>
               <label className={fStyles.label}>{label}</label>

@@ -17,6 +17,7 @@ import { api } from '../../src/api/client';
 import { unregisterScheduler } from '../../src/sync/scheduler';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
+import { clearAttendanceCache } from '../../src/db/outbox';
 import { colors, fs, ms, radius, shadow, spacing, weight } from '../../src/components/theme';
 
 // ─── Dialog ───────────────────────────────────────────────────────────────────
@@ -149,6 +150,7 @@ export default function ProfileScreen() {
       if (syncFirst) await triggerSync();
       const refresh = state.refreshToken;
       if (refresh) { try { await api.logout(refresh); } catch { /* offline ok */ } }
+      await clearAttendanceCache();
       await session.clear();
       await unregisterScheduler();
       router.replace('/login');

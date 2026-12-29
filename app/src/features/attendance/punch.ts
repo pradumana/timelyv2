@@ -304,6 +304,7 @@ export async function loadDays(batchId: string, from: string, to: string) {
  *
  * scheduledStartTime / scheduledEndTime are "HH:MM" strings in IST.
  * Tolerance: ±30 minutes (early starts and late starts within grace).
+ * Handles midnight-crossing windows (e.g. 22:00–02:00).
  */
 export function checkScheduleWindow(
   batch: BatchDto,
@@ -319,20 +320,56 @@ export function checkScheduleWindow(
   };
   const nowMin = istNow.getHours() * 60 + istNow.getMinutes();
   const TOLERANCE = 30;
+  const DAY = 24 * 60;
 
+  if (scheduledStartTime && scheduledEndTime) {
+    const startMin = hhmm(scheduledStartTime);
+    const endMin   = hhmm(scheduledEndTime);
+
+    // Determine if now is inside the window, handling midnight-crossing windows.
+    const inWindow = startMin <= endMin
+      ? nowMin >= startMin && nowMin <= endMin          // normal: 09:00–17:00
+      : nowMin >= startMin || nowMin <= endMin;         // crossing: 22:00–02:00
+
+    // Check start tolerance
+    const distFromStart = startMin <= endMin
+      ? Math.abs(nowMin - startMin)
+      : Math.min(Math.abs(nowMin - startMin), Math.abs(nowMin + DAY - startMin));
+
+    if (!inWindow) {
+      // Find which boundary we're close to
+      const distFromEnd = startMin <= endMin
+        ? Math.abs(nowMin - endMin)
+        : Math.min(Math.abs(nowMin - endMin), Math.abs(nowMin - (endMin + DAY)));
+
+      if (distFromStart <= distFromEnd) {
+        // Closer to start — haven't started yet
+        if (distFromStart > TOLERANCE)
+          return `Session is scheduled to start at ${scheduledStartTime} IST`;
+      } else {
+        // Closer to end — ran over
+        if (distFromEnd > TOLERANCE)
+          return `Session was scheduled to end at ${scheduledEndTime} IST`;
+      }
+    }
+    return null;
+  }
+
+  // Only one bound set
   if (scheduledStartTime) {
     const startMin = hhmm(scheduledStartTime);
-    if (nowMin < startMin - TOLERANCE) {
-      const diff = startMin - nowMin;
-      return `Session is scheduled to start at ${scheduledStartTime} IST — ${diff}m early`;
+    const diff = ((nowMin - startMin + DAY) % DAY); // minutes after start (wraps)
+    if (diff > DAY / 2) {
+      // More than 12h before start — clearly too early
+      const early = (DAY - diff) % DAY;
+      if (early > TOLERANCE) return `Session is scheduled to start at ${scheduledStartTime} IST`;
     }
   }
   if (scheduledEndTime) {
     const endMin = hhmm(scheduledEndTime);
-    if (nowMin > endMin + TOLERANCE) {
-      const diff = nowMin - endMin;
-      return `Session was scheduled to end at ${scheduledEndTime} IST — ${diff}m late`;
-    }
+    const diff = ((nowMin - endMin + DAY) % DAY); // minutes after end
+    if (diff < DAY / 2 && diff > TOLERANCE)
+      return `Session was scheduled to end at ${scheduledEndTime} IST`;
   }
   return null;
 }

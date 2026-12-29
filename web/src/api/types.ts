@@ -16,7 +16,9 @@ export interface BatchRow {
   id: string; code: string; name: string; centerId: string;
   centerCode: string; centerName: string;
   startsOn: string; endsOn?: string | null;
-  memberCount: number; trainerCount: number; updatedAt: string
+  memberCount: number; trainerCount: number; updatedAt: string;
+  scheduledStartTime?: string | null;
+  scheduledEndTime?: string | null;
 }
 export interface CreateBatchRequest { code: string; name: string; centerId: string; startsOn: string; endsOn?: string }
 

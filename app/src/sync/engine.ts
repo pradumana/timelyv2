@@ -53,6 +53,7 @@ export interface DrainReport {
 }
 
 let draining = false;
+let lastCacheRefresh = 0; // epoch ms — throttle to once per 60s
 
 function isAuthError(err: unknown): boolean {
   if (err && typeof err === 'object') {
@@ -170,11 +171,16 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
 
     // Refresh the attendance cache from the server for today so the Today view
     // stays correct even after outbox rows are purged (7-day window).
-    // Best-effort: a network failure here must never abort the drain.
-    try {
-      await refreshTodayCache();
-    } catch (cacheErr) {
-      console.error('[Cache] today cache refresh error', cacheErr);
+    // Throttled to once per 60 seconds and only when events were uploaded
+    // (or on the first drain after login) to avoid hammering the API.
+    const shouldRefreshCache = report.uploaded > 0 || Date.now() - lastCacheRefresh > 60_000;
+    if (shouldRefreshCache) {
+      try {
+        await refreshTodayCache();
+        lastCacheRefresh = Date.now();
+      } catch (cacheErr) {
+        console.error('[Cache] today cache refresh error', cacheErr);
+      }
     }
 
     return report;

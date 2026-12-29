@@ -9,6 +9,7 @@ import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
 import { GRACE_MINUTES } from '../../src/features/attendance/punch';
+import { refreshTodayCache } from '../../src/sync/engine';
 import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
 import SkeletonLoader from '../../src/components/SkeletonLoader';
@@ -273,7 +274,10 @@ export default function DashboardScreen() {
   useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Rebuild cards every time user focuses this tab (returns from session screen)
-  useFocusEffect(useCallback(() => { void buildCards(); }, [buildCards]));
+  useFocusEffect(useCallback(() => {
+    void buildCards();
+    void refreshTodayCache().catch(() => undefined);
+  }, [buildCards]));
 
   // Rebuild cards whenever a sync completes (syncEpoch bumps after every drain).
   // This is what makes present-counts update on the home tab without a manual

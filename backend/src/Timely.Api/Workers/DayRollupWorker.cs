@@ -203,7 +203,9 @@ public sealed class DayRollupWorker(
             // Find all (tenant_id, batch_id, ist_day) tuples from attendance_events
             // that are before today and have no session_ends row.
             var openSessions = await db.AttendanceEvents
-                .Where(e => e.BatchId.HasValue && e.ServerDay < todayIst)
+                .Where(e => e.BatchId.HasValue
+                    && e.ServerDay < todayIst
+                    && e.ServerDay >= todayIst.AddDays(-7)) // only scan last 7 days
                 .GroupBy(e => new { e.TenantId, BatchId = e.BatchId!.Value, e.ServerDay })
                 .Select(g => new { g.Key.TenantId, g.Key.BatchId, g.Key.ServerDay })
                 .ToListAsync(ct);
@@ -243,9 +245,12 @@ public sealed class DayRollupWorker(
                 }
                 if (!trainerUserId.HasValue) continue;
 
-                // End time = midnight IST of the next day (= end of that IST day).
-                // midnight IST = sess.ServerDay + 1 day at 00:00 IST = UTC - 5:30.
-                var midnightIst = sess.ServerDay.ToDateTime(TimeOnly.MinValue).AddMinutes(-330);
+                // End time = midnight IST of that day = start of next day 00:00 IST
+                // = UTC: next day 00:00 IST - 5:30 = prev day 18:30 UTC.
+                // Use DateTimeKind.Utc explicitly so Npgsql stores it as UTC timestamptz.
+                var midnightIstUtc = DateTime.SpecifyKind(
+                    sess.ServerDay.AddDays(1).ToDateTime(TimeOnly.MinValue).AddMinutes(-330),
+                    DateTimeKind.Utc);
 
                 db.SessionEnds.Add(new Domain.SessionEnd
                 {
@@ -253,7 +258,7 @@ public sealed class DayRollupWorker(
                     UserId   = trainerUserId.Value,
                     BatchId  = sess.BatchId,
                     IstDay   = sess.ServerDay,
-                    EndedAt  = midnightIst,
+                    EndedAt  = midnightIstUtc,
                 });
                 endedSet.Add((sess.TenantId, sess.BatchId, sess.ServerDay));
                 closed++;
