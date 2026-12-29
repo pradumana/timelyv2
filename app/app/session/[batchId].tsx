@@ -1335,19 +1335,29 @@ export default function SessionScreen() {
         </View>
       )}
 
-      {/* Stats bar — "Left" stat hidden per spec; data is tracked internally */}
+      {/* Stats bar */}
       <View style={styles.statsBar}>
-        {[
-          { label: 'Enrolled',                               value: String(activeMembers.length),                                  color: colors.text    },
-          { label: 'Present',                                value: dropoutPresentCount > 0 ? `${presentTotal} (+${dropoutPresentCount} dropout)` : String(presentTotal), color: colors.success },
-          // C8: "Absent" label only after session ends; during session it's "Unmarked"
-          { label: sessionEnded ? 'Absent' : 'Unmarked',      value: String(absentCount),                                           color: sessionEnded ? colors.danger : colors.textSoft },
-        ].map(({ label, value, color }, i, arr) => (
-          <View key={label} style={[styles.statCell, i < arr.length - 1 && styles.statCellBorder]}>
-            <Text style={[styles.statNum, { color }]} numberOfLines={1} adjustsFontSizeToFit>{value}</Text>
-            <Text style={styles.statLbl}>{label}</Text>
-          </View>
-        ))}
+        <View style={[styles.statCell, styles.statCellBorder]}>
+          <Text style={[styles.statNum, { color: colors.text }]} numberOfLines={1} adjustsFontSizeToFit>
+            {activeMembers.length}
+          </Text>
+          <Text style={styles.statLbl}>Enrolled</Text>
+        </View>
+        <View style={[styles.statCell, styles.statCellBorder]}>
+          <Text style={{ fontSize: fs(19), fontWeight: '700', color: '#059669' }} numberOfLines={1} adjustsFontSizeToFit>
+            {presentTotal}
+            {dropoutPresentCount > 0 && (
+              <Text style={{ fontSize: fs(11), fontWeight: '500' }}> +{dropoutPresentCount} dropout</Text>
+            )}
+          </Text>
+          <Text style={styles.statLbl}>Present</Text>
+        </View>
+        <View style={styles.statCell}>
+          <Text style={[styles.statNum, { color: sessionEnded ? colors.danger : colors.textSoft }]} numberOfLines={1} adjustsFontSizeToFit>
+            {absentCount}
+          </Text>
+          <Text style={styles.statLbl}>{sessionEnded ? 'Absent' : 'Unmarked'}</Text>
+        </View>
       </View>
 
       {/* Action buttons */}

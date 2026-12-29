@@ -127,19 +127,26 @@ const BatchCardRow = memo(function BatchCardRow({
         : <ProgressBar pct={pct} color={pctClr} />
       }
 
-      {/* Stats — no "Left" per spec (data kept, just not shown) */}
+      {/* Stats */}
       {!noStudents && (
         <View style={s.statsRow}>
-          {([
-            { lbl: 'Enrolled', val: String(card.totalActive),  clr: colors.textSoft },
-            { lbl: 'Present',  val: presentLabel,              clr: colors.success  },
-            { lbl: 'Absent',   val: String(absentCount),       clr: colors.danger   },
-          ] as const).map(({ lbl, val, clr }) => (
-            <View key={lbl} style={s.chip}>
-              <Text style={[s.chipVal, { color: clr }]} numberOfLines={1}>{val}</Text>
-              <Text style={s.chipLbl}>{lbl}</Text>
-            </View>
-          ))}
+          <View style={s.chip}>
+            <Text style={[s.chipVal, { color: colors.textSoft }]} numberOfLines={1}>{String(card.totalActive)}</Text>
+            <Text style={s.chipLbl}>Enrolled</Text>
+          </View>
+          <View style={s.chip}>
+            <Text style={{ fontSize: 20, fontWeight: '700', color: '#059669' }} numberOfLines={1}>
+              {card.presentCount}
+              {card.dropoutPresentCount > 0 && (
+                <Text style={{ fontSize: 11, fontWeight: '500' }}> +{card.dropoutPresentCount} dropout</Text>
+              )}
+            </Text>
+            <Text style={s.chipLbl}>Present</Text>
+          </View>
+          <View style={s.chip}>
+            <Text style={[s.chipVal, { color: colors.danger }]} numberOfLines={1}>{String(absentCount)}</Text>
+            <Text style={s.chipLbl}>Absent</Text>
+          </View>
         </View>
       )}
 
