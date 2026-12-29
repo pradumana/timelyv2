@@ -14,6 +14,7 @@ import { colors, fs, ms, weight } from '../src/components/theme';
 import { getActiveUrl } from '../src/server/profiles';
 import { setCurrentApiUrl } from '../src/api/config';
 import { updateClientBaseUrl } from '../src/api/client';
+import { useOtaUpdate } from '../src/hooks/useOtaUpdate';
 
 function SplashScreen() {
   return (
@@ -34,6 +35,9 @@ function AppShell() {
   const insets   = useSafeAreaInsets();
   const router   = useRouter();
   const segments = useSegments();
+
+  // Check for OTA updates on launch and every time the app foregrounds.
+  useOtaUpdate();
 
   // Load active server profile URL before any network call is made.
   useEffect(() => {
