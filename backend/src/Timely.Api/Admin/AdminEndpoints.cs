@@ -39,6 +39,12 @@ public sealed record UpdateMemberRequest(string? FirstName, string? LastName, st
 
 public sealed record Paged<T>(IReadOnlyList<T> Items, int Page, int PageSize, int Total);
 
+// ── Excel upload DTOs ──────────────────────────────────────────────────────────
+public sealed record UploadMemberRow(string? Name, string? Afid);
+public sealed record UploadMembersRequest(List<UploadMemberRow> Rows);
+public sealed record UploadRowResult(int RowNumber, string Afid, string Name, string Status, string? Note);
+public sealed record UploadMembersResponse(List<UploadRowResult> Results);
+
 public static class AdminEndpoints
 {
     private const int MaxPageSize = 500;
@@ -578,6 +584,83 @@ public static class AdminEndpoints
                 .Skip((p - 1) * size).Take(size)
                 .ToListAsync(ct);
             return Results.Ok(new Paged<SyncAudit>(rows, p, size, total));
+        });
+
+        // POST /v1/admin/batches/{batchId}/members:upload
+        // Accepts JSON array of { name, afid } rows already parsed and previewed
+        // client-side. Server validates, upserts, returns per-row results.
+        group.MapPost("/batches/{batchId:guid}/members:upload", async (
+            Guid batchId, UploadMembersRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var batchExists = await db.Batches.AnyAsync(b => b.TenantId == tenantId && b.Id == batchId, ct);
+            if (!batchExists) return Results.NotFound(new { error = "batch not found" });
+
+            if (req.Rows is not { Count: > 0 })
+                return Results.BadRequest(new { error = "no rows provided" });
+
+            // Load all existing members in this tenant (for AFID cross-batch check)
+            var allMembers = await db.Members
+                .Where(m => m.TenantId == tenantId)
+                .Select(m => new { m.Id, m.Code, m.FirstName, m.LastName, m.BatchId })
+                .ToListAsync(ct);
+            var byCode = allMembers.ToDictionary(m => m.Code, StringComparer.OrdinalIgnoreCase);
+
+            var results = new List<UploadRowResult>();
+            var seenCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var (row, idx) in req.Rows.Select((r, i) => (r, i + 1)))
+            {
+                var name = row.Name?.Trim() ?? string.Empty;
+                var afid = row.Afid?.Trim() ?? string.Empty;
+
+                if (string.IsNullOrWhiteSpace(name))
+                { results.Add(new UploadRowResult(idx, afid, name, "error", "Name is blank")); continue; }
+                if (string.IsNullOrWhiteSpace(afid))
+                { results.Add(new UploadRowResult(idx, afid, name, "error", "AFID is blank")); continue; }
+                if (!seenCodes.Add(afid))
+                { results.Add(new UploadRowResult(idx, afid, name, "skipped", "Duplicate AFID in upload")); continue; }
+
+                if (byCode.TryGetValue(afid, out var existing))
+                {
+                    if (existing.BatchId == batchId)
+                    {
+                        // Already in this batch — skip (no duplicates)
+                        results.Add(new UploadRowResult(idx, afid, name, "skipped", "Already in this batch"));
+                    }
+                    else
+                    {
+                        // In another batch — move and warn
+                        var note = $"AFID already in another batch — added to this batch";
+                        var m = await db.Members.SingleAsync(m => m.TenantId == tenantId && m.Code == afid, ct);
+                        if (!string.Equals(m.FirstName, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            note = $"AFID in another batch, name differs (kept '{m.FirstName}')";
+                        }
+                        m.BatchId = batchId;
+                        m.UpdatedAt = clock.UtcNow;
+                        results.Add(new UploadRowResult(idx, afid, name, "warning", note));
+                    }
+                }
+                else
+                {
+                    // New student
+                    var parts = name.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+                    var firstName = parts[0];
+                    var lastName = parts.Length > 1 ? parts[1] : null;
+                    db.Members.Add(new Member
+                    {
+                        TenantId = tenantId, Code = afid,
+                        FirstName = firstName, LastName = lastName,
+                        BatchId = batchId, Status = "active", UpdatedAt = clock.UtcNow,
+                    });
+                    results.Add(new UploadRowResult(idx, afid, name, "added", null));
+                }
+            }
+
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new UploadMembersResponse(results));
         });
     }
 

@@ -1,0 +1,14 @@
+.pickStep, .previewStep, .doneStep { display: flex; flex-direction: column; gap: 1rem; }
+.dropZone { border: 2px dashed var(--border); border-radius: 10px; padding: 2rem; text-align: center; cursor: pointer; transition: border-color .15s; display: flex; flex-direction: column; align-items: center; }
+.dropZone:hover { border-color: var(--primary); }
+.dropText { font-size: .9375rem; font-weight: 600; color: var(--text); margin: 0; }
+.dropHint { font-size: .8125rem; color: var(--text-muted); margin: .3rem 0 0; }
+.summary { display: flex; gap: .5rem; flex-wrap: wrap; }
+.summaryChip { padding: .2rem .7rem; border-radius: 999px; font-size: .8125rem; font-weight: 600; }
+.table { max-height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; font-size: .875rem; }
+.tableHead { display: grid; grid-template-columns: 50px 1fr 100px 1fr; gap: .5rem; padding: .5rem .75rem; background: var(--bg); font-size: .75rem; font-weight: 700; color: var(--text-muted); border-bottom: 1px solid var(--border); position: sticky; top: 0; }
+.tableRow { display: grid; grid-template-columns: 50px 1fr 100px 1fr; gap: .5rem; padding: .5rem .75rem; border-bottom: 1px solid #f1f5f9; align-items: center; }
+.tableRow:last-child { border-bottom: none; }
+.tableRowError { background: #fff5f5; }
+.rowNum { color: var(--text-faint); font-size: .8rem; }
+.code { font-family: monospace; font-size: .85rem; }

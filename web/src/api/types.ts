@@ -64,3 +64,12 @@ export interface BatchTrackerReport {
   members: TrackerMemberRow[];
   generatedAt: string;
 }
+
+// ── Excel upload ──────────────────────────────────────────────────────────────
+export interface UploadRowResult {
+  rowNumber: number;
+  afid: string;
+  name: string;
+  status: 'added' | 'skipped' | 'warning' | 'error';
+  note?: string | null;
+}

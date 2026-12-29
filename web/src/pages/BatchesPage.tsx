@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Pencil, X } from 'lucide-react';
+import { Download, Pencil, Upload, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { BatchRow, MemberPage, MemberRow, CenterDto } from '../api/types';
 import Badge from '../components/Badge';
@@ -8,6 +8,7 @@ import Modal from '../components/Modal';
 import Spinner from '../components/Spinner';
 import fStyles from '../components/FormField.module.css';
 import styles from './BatchesPage.module.css';
+import StudentUploadModal, { downloadTemplate } from './StudentUploadModal';
 
 function extractError(e: unknown): string {
   return (e as { response?: { data?: { error?: string } }; message?: string })
@@ -19,6 +20,7 @@ export default function BatchesPage() {
   const [selected, setSelected] = useState<BatchRow | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
+  const [showUpload, setShowUpload] = useState(false);
   const [editingBatch, setEditingBatch] = useState<BatchRow | null>(null);
   const [editingMember, setEditingMember] = useState<MemberRow | null>(null);
   const [form, setForm] = useState({ code: '', name: '', centerId: '', startsOn: '', endsOn: '' });
@@ -173,6 +175,20 @@ export default function BatchesPage() {
               </div>
             </div>
             <div style={{ display: 'flex', gap: '.5rem' }}>
+              <button
+                className={`${fStyles.btn} ${fStyles.btnCancel}`}
+                style={{ display: 'flex', alignItems: 'center', gap: '.3rem', fontSize: '.8rem' }}
+                onClick={downloadTemplate}
+              >
+                <Download size={13} /> Template
+              </button>
+              <button
+                className={`${fStyles.btn} ${fStyles.btnPrimary}`}
+                style={{ display: 'flex', alignItems: 'center', gap: '.3rem', fontSize: '.8rem' }}
+                onClick={() => setShowUpload(true)}
+              >
+                <Upload size={13} /> Upload Excel
+              </button>
               <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowAddMember(true); setFormErr(''); }}>+ Add member</button>
               <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => setSelected(null)}>
                 <X size={16} />
@@ -342,6 +358,11 @@ export default function BatchesPage() {
             </button>
           </div>
         </Modal>
+      )}
+
+      {/* Excel upload modal */}
+      {showUpload && selected && (
+        <StudentUploadModal batch={selected} onClose={() => setShowUpload(false)} />
       )}
     </div>
   );

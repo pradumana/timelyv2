@@ -15,7 +15,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Animated, Modal, StyleSheet,
+  Animated, Image, Modal, StyleSheet,
   Text, TouchableOpacity, TouchableWithoutFeedback, View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -470,6 +470,13 @@ export default function SessionScreen() {
   const endPresentMembersRef = useRef<MemberDto[]>([]);
   const { triggerSync, refreshPending, bumpEpoch, syncBarVisible } = useSyncStatus();
 
+  // Photo confirm preview modal state
+  const [previewPhotoUri,   setPreviewPhotoUri]   = useState<string | null>(null);
+  const [previewNames,      setPreviewNames]      = useState<string[]>([]);
+  const [previewKind,       setPreviewKind]       = useState<'in' | 'out'>('in');
+  const [previewMembers,    setPreviewMembers]    = useState<MemberDto[]>([]);
+  const [previewOnConfirm,  setPreviewOnConfirm]  = useState<((uri: string) => Promise<void>) | null>(null);
+
   const bulkBusy        = useRef(false);
   const inFlight        = useRef<Set<string>>(new Set());
   const noticeTimer     = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -779,21 +786,29 @@ export default function SessionScreen() {
     if (!batch) return;
     const today = istDayKey(utcNowIso());
 
-    // Take a class photo before confirming (same flow as Start Session)
+    // Take a class photo before confirming
     const photoUri = await captureEndPhoto();
-    if (photoUri === 'cancelled') return; // trainer cancelled — no changes
+    if (photoUri === 'cancelled') return;
     if (photoUri === 'denied') {
       flash('Camera permission required to end session.', 'warn');
       return;
     }
 
-    setDialog({
-      title: 'End Session',
-      body: `Check out all ${presentMembers.length} present student${presentMembers.length !== 1 ? 's' : ''} and end session?`,
-      confirmLabel: 'Confirm End',
-      confirmVariant: 'danger',
-      iconName: 'stop-circle-outline',
-      onConfirm: () => { setDialog(null); void commitEndSession(presentMembers, batch, today, photoUri ?? undefined); },
+    // Show preview — confirm triggers end session
+    setPreviewPhotoUri(photoUri);
+    setPreviewNames(presentMembers.map((m) => `${m.firstName} ${m.lastName ?? ''}`.trim()));
+    setPreviewKind('out');
+    setPreviewMembers(presentMembers);
+    setPreviewOnConfirm(() => async (uri: string) => {
+      setPreviewPhotoUri(null);
+      setDialog({
+        title: 'End Session',
+        body: `Check out all ${presentMembers.length} present student${presentMembers.length !== 1 ? 's' : ''} and end session?`,
+        confirmLabel: 'Confirm End',
+        confirmVariant: 'danger',
+        iconName: 'stop-circle-outline',
+        onConfirm: () => { setDialog(null); void commitEndSession(presentMembers, batch!, today, uri); },
+      });
     });
   }
 
@@ -820,13 +835,21 @@ export default function SessionScreen() {
       return;
     }
 
-    setDialog({
-      title: 'Check Out & End Session',
-      body: `Check out ${toCheckOut.length} student${toCheckOut.length !== 1 ? 's' : ''} and end session?\nUnselected present students will be marked "No check-out".`,
-      confirmLabel: 'Confirm End',
-      confirmVariant: 'danger',
-      iconName: 'stop-circle-outline',
-      onConfirm: () => { setDialog(null); void commitEndSession(toCheckOut, batch, today, photoUri ?? undefined); },
+    // Show preview — confirm triggers checkout
+    setPreviewPhotoUri(photoUri);
+    setPreviewNames(toCheckOut.map((m) => `${m.firstName} ${m.lastName ?? ''}`.trim()));
+    setPreviewKind('out');
+    setPreviewMembers(toCheckOut);
+    setPreviewOnConfirm(() => async (uri: string) => {
+      setPreviewPhotoUri(null);
+      setDialog({
+        title: 'Check Out & End Session',
+        body: `Check out ${toCheckOut.length} student${toCheckOut.length !== 1 ? 's' : ''} and end session?\nUnselected present students will be marked "No check-out".`,
+        confirmLabel: 'Confirm End',
+        confirmVariant: 'danger',
+        iconName: 'stop-circle-outline',
+        onConfirm: () => { setDialog(null); void commitEndSession(toCheckOut, batch!, today, uri); },
+      });
     });
   }
 
@@ -1019,15 +1042,13 @@ export default function SessionScreen() {
 
   /**
    * Mark all selected absent students present.
-   * Photo is REQUIRED — if the trainer cancels the camera we abort with a message.
-   * GPS is best-effort — if it fails the punch still records.
+   * Photo is REQUIRED — opens camera, shows preview modal, then confirms.
    */
   async function markSelectionPresent() {
     if (!batch || !sessionOpen || sessionEnded || multiBusy) return;
     if (selection.size === 0) return;
 
-    // Re-resolve members from current state (race-condition guard: a student
-    // may have been marked present by the bulk-start between selection and confirm)
+    // Re-resolve members from current state (race-condition guard)
     const selectedMembers = members.filter(
       (m) => selection.has(m.id) && isVisible(m) && !punchStates.get(m.id)?.punchedIn,
     );
@@ -1037,53 +1058,46 @@ export default function SessionScreen() {
       return;
     }
 
-    setMultiBusy(true);
+    // Open camera
+    let photoUri: string | null = null;
     try {
-      // ── Camera: photo is required for multi-mark ──────────────────────────
-      let photoUri: string | null = null;
-      try {
-        const { status } = await Camera.Camera.requestCameraPermissionsAsync();
-        if (status !== Camera.PermissionStatus.GRANTED) {
-          flash('Camera permission required to mark students present.', 'warn');
-          return; // abort — do not mark without photo
-        }
-        const result = await ImagePicker.launchCameraAsync({
-          mediaTypes: 'images',
-          quality: 0.85,
-          allowsEditing: false,
-          exif: false,
-        });
-        if (result.canceled || !result.assets?.[0]?.uri) {
-          flash('Photo cancelled — no students marked. Take a class photo to confirm.', 'warn');
-          return; // trainer explicitly cancelled — do not silently mark without photo
-        }
-        photoUri = result.assets[0].uri;
-      } catch {
-        flash('Camera error — could not open camera. Try again.', 'warn');
-        return; // hard camera failure — abort
+      const { status } = await Camera.Camera.requestCameraPermissionsAsync();
+      if (status !== Camera.PermissionStatus.GRANTED) {
+        flash('Camera permission required to mark students present.', 'warn');
+        return;
       }
-
-      // ── Punch in all selected members sharing the one photo + GPS ─────────
-      const { eventIds, skipped } = await captureMultiPunchIn(selectedMembers, batch, photoUri);
-
-      bumpEpoch();
-      refreshPending();
-      triggerSync();
-
-      await refreshStates(members);
-      clearSelection();
-
-      const marked = eventIds.length;
-      if (marked === 0) {
-        flash('No students were marked — they may already be present.', 'warn');
-      } else if (skipped > 0) {
-        flash(`${marked} marked present with class photo · ${skipped} already present (skipped)`, 'ok');
-      } else {
-        flash(`${marked} student${marked !== 1 ? 's' : ''} marked present with class photo + GPS`, 'ok');
+      const result = await ImagePicker.launchCameraAsync({ mediaTypes: 'images', quality: 0.85, allowsEditing: false, exif: false });
+      if (result.canceled || !result.assets?.[0]?.uri) {
+        flash('Photo cancelled — no students marked.', 'warn');
+        return;
       }
-    } finally {
-      setMultiBusy(false);
+      photoUri = result.assets[0].uri;
+    } catch {
+      flash('Camera error — try again.', 'warn');
+      return;
     }
+
+    // Show preview — confirm triggers the actual mark
+    setPreviewPhotoUri(photoUri);
+    setPreviewNames(selectedMembers.map((m) => `${m.firstName} ${m.lastName ?? ''}`.trim()));
+    setPreviewKind('in');
+    setPreviewMembers(selectedMembers);
+    setPreviewOnConfirm(() => async (uri: string) => {
+      setMultiBusy(true);
+      try {
+        const { eventIds, skipped } = await captureMultiPunchIn(selectedMembers, batch!, uri);
+        bumpEpoch(); refreshPending(); triggerSync();
+        await refreshStates(members);
+        clearSelection();
+        setPreviewPhotoUri(null);
+        const marked = eventIds.length;
+        if (marked === 0) flash('No students were marked.', 'warn');
+        else if (skipped > 0) flash(`${marked} marked · ${skipped} already present (skipped)`, 'ok');
+        else flash(`${marked} student${marked !== 1 ? 's' : ''} marked present`, 'ok');
+      } finally {
+        setMultiBusy(false);
+      }
+    });
   }
 
   const handleMarkSelectionPresent = useCallback(
@@ -1641,6 +1655,48 @@ export default function SessionScreen() {
           </View>
         </TouchableWithoutFeedback>
       </Modal>
+
+      {/* Photo confirm modal */}
+      {previewPhotoUri && (
+        <Modal visible transparent animationType="slide" statusBarTranslucent onRequestClose={() => setPreviewPhotoUri(null)}>
+          <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end' }}>
+            <View style={{ backgroundColor: colors.card, borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: ms(20), gap: ms(12) }}>
+              <Text style={{ fontSize: fs(16), fontWeight: weight.heading, color: colors.text, marginBottom: ms(4) }}>
+                {previewKind === 'in' ? 'Confirm mark present' : 'Confirm check out'} · {previewNames.length} student{previewNames.length !== 1 ? 's' : ''}
+              </Text>
+              <Image source={{ uri: previewPhotoUri }} style={{ width: '100%', height: ms(200), borderRadius: ms(10) }} resizeMode="cover" />
+              <View style={{ maxHeight: ms(120), overflow: 'hidden' }}>
+                {previewNames.map((n, i) => (
+                  <Text key={i} style={{ fontSize: fs(13), color: colors.textSoft, paddingVertical: ms(2) }}>• {n}</Text>
+                ))}
+              </View>
+              <View style={{ flexDirection: 'row', gap: ms(10), paddingTop: ms(4) }}>
+                <TouchableOpacity
+                  style={{ flex: 1, borderWidth: 1.5, borderColor: colors.border, borderRadius: radius.button, paddingVertical: ms(13), alignItems: 'center' }}
+                  onPress={async () => {
+                    try {
+                      const result = await ImagePicker.launchCameraAsync({ mediaTypes: 'images', quality: 0.85, allowsEditing: false, exif: false });
+                      if (!result.canceled && result.assets?.[0]?.uri) setPreviewPhotoUri(result.assets[0].uri);
+                    } catch { /* ignore */ }
+                  }}
+                  disabled={multiBusy}
+                >
+                  <Text style={{ color: colors.textMuted, fontWeight: weight.heading, fontSize: fs(14) }}>Retake</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={{ flex: 2, backgroundColor: previewKind === 'in' ? colors.primary : colors.danger, borderRadius: radius.button, paddingVertical: ms(13), alignItems: 'center' }}
+                  onPress={() => { if (previewOnConfirm && previewPhotoUri) void previewOnConfirm(previewPhotoUri); }}
+                  disabled={multiBusy}
+                >
+                  <Text style={{ color: '#fff', fontWeight: weight.heading, fontSize: fs(14) }}>
+                    {multiBusy ? 'Saving…' : 'Confirm'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
     </View>
   );
 }
