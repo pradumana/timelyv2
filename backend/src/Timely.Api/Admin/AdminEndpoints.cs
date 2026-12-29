@@ -27,9 +27,12 @@ public sealed record CreateCenterRequest(string? Code, string? Name,
     double? Latitude, double? Longitude, double? GeofenceRadiusMeters);
 
 public sealed record BatchRow(Guid Id, string Code, string Name, Guid CenterId, string CenterCode, string CenterName,
-    DateOnly StartsOn, DateOnly? EndsOn, int MemberCount, int TrainerCount, DateTime UpdatedAt);
-public sealed record CreateBatchRequest(string? Code, string? Name, Guid? CenterId, DateOnly? StartsOn, DateOnly? EndsOn);
-public sealed record UpdateBatchRequest(string? Name, Guid? CenterId, DateOnly? StartsOn, DateOnly? EndsOn);
+    DateOnly StartsOn, DateOnly? EndsOn, int MemberCount, int TrainerCount, DateTime UpdatedAt,
+    TimeOnly? ScheduledStartTime = null, TimeOnly? ScheduledEndTime = null);
+public sealed record CreateBatchRequest(string? Code, string? Name, Guid? CenterId, DateOnly? StartsOn, DateOnly? EndsOn,
+    TimeOnly? ScheduledStartTime = null, TimeOnly? ScheduledEndTime = null);
+public sealed record UpdateBatchRequest(string? Name, Guid? CenterId, DateOnly? StartsOn, DateOnly? EndsOn,
+    TimeOnly? ScheduledStartTime = null, TimeOnly? ScheduledEndTime = null);
 
 public sealed record MemberRow(Guid Id, string Code, string FirstName, string? LastName, string? Status,
     Guid BatchId, DateTime UpdatedAt);
@@ -329,7 +332,7 @@ public static class AdminEndpoints
                     db.Members.Count(m => m.TenantId == tenantId && m.BatchId == b.Id),
                     db.TrainerBatches.Count(tb => tb.TenantId == tenantId
                         && tb.BatchId == b.Id && tb.RemovedAt == null),
-                    b.UpdatedAt))
+                    b.UpdatedAt, b.ScheduledStartTime, b.ScheduledEndTime))
                 .ToListAsync(ct);
             return Results.Ok(rows);
         });
@@ -361,6 +364,8 @@ public static class AdminEndpoints
             {
                 TenantId = tenantId, Code = code, Name = name,
                 CenterId = centerId, StartsOn = startsOn, EndsOn = req.EndsOn,
+                ScheduledStartTime = req.ScheduledStartTime,
+                ScheduledEndTime   = req.ScheduledEndTime,
                 UpdatedAt = clock.UtcNow,
             };
             db.Batches.Add(batch);
@@ -394,6 +399,9 @@ public static class AdminEndpoints
                 if (batch.EndsOn < batch.StartsOn)
                     return Results.BadRequest(new { error = "endsOn cannot be before startsOn" });
             }
+            // Schedule: null means "clear the constraint"; missing (not provided) leaves unchanged.
+            if (req.ScheduledStartTime.HasValue) batch.ScheduledStartTime = req.ScheduledStartTime.Value;
+            if (req.ScheduledEndTime.HasValue)   batch.ScheduledEndTime   = req.ScheduledEndTime.Value;
             batch.UpdatedAt = clock.UtcNow;
             await db.SaveChangesAsync(ct);
             return Results.Ok(new BatchRef(batch.Id, batch.Code, batch.Name));

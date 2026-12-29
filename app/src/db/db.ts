@@ -20,6 +20,8 @@ const MIGRATIONS: string[] = [
      center_id TEXT NOT NULL,
      code TEXT NOT NULL, name TEXT NOT NULL,
      starts_on TEXT NOT NULL, ends_on TEXT,
+     scheduled_start_time TEXT,
+     scheduled_end_time TEXT,
      updated_at TEXT NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS members (
@@ -87,6 +89,22 @@ const MIGRATIONS: string[] = [
   // Rejection reason from the server ack (invalid_payload | clock_drift |
   // batch_not_assigned | session_ended) — surfaced on the row and in the UI.
   `ALTER TABLE attendance_outbox ADD COLUMN reject_reason TEXT`,
+  // Per-batch daily schedule window (IST HH:MM strings, nullable).
+  // Used by the app to warn trainers starting outside the scheduled window.
+  `ALTER TABLE batches ADD COLUMN scheduled_start_time TEXT`,
+  `ALTER TABLE batches ADD COLUMN scheduled_end_time TEXT`,
+  // Attendance cache: server-authoritative day rows merged into local SQLite
+  // so the Today view survives outbox purge without losing synced marks.
+  `CREATE TABLE IF NOT EXISTS attendance_cache (
+     member_id      TEXT NOT NULL,
+     local_day      TEXT NOT NULL,
+     first_in_utc   TEXT,
+     last_out_utc   TEXT,
+     client_first_in TEXT,
+     status         TEXT NOT NULL,
+     updated_at     TEXT NOT NULL,
+     PRIMARY KEY (member_id, local_day)
+   )`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;

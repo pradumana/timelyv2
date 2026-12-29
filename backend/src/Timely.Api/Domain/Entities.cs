@@ -54,6 +54,10 @@ public sealed class Batch
     public Center? Center { get; set; }
     public DateOnly StartsOn { get; set; }
     public DateOnly? EndsOn { get; set; }
+    /// <summary>Daily session start time in IST (HH:MM). Null = no schedule constraint.</summary>
+    public TimeOnly? ScheduledStartTime { get; set; }
+    /// <summary>Daily session end time in IST (HH:MM). Null = no schedule constraint.</summary>
+    public TimeOnly? ScheduledEndTime { get; set; }
     public DateTime UpdatedAt { get; set; }
 }
 

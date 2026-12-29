@@ -62,6 +62,8 @@ export async function loadCached(): Promise<CachedReference> {
     db.getAllAsync<BatchDto>(
       `SELECT id, code, name, center_id AS centerId,
               starts_on AS startsOn, ends_on AS endsOn,
+              scheduled_start_time AS scheduledStartTime,
+              scheduled_end_time   AS scheduledEndTime,
               updated_at AS updatedAt
          FROM batches`,
     ),
@@ -123,13 +125,17 @@ async function syncGlobal(): Promise<void> {
       }
       for (const b of delta.batches) {
         await db.runAsync(
-          `INSERT INTO batches (id, center_id, code, name, starts_on, ends_on, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO batches (id, center_id, code, name, starts_on, ends_on,
+              scheduled_start_time, scheduled_end_time, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                center_id=excluded.center_id, code=excluded.code, name=excluded.name,
                starts_on=excluded.starts_on, ends_on=excluded.ends_on,
+               scheduled_start_time=excluded.scheduled_start_time,
+               scheduled_end_time=excluded.scheduled_end_time,
                updated_at=excluded.updated_at`,
-          [b.id, b.centerId, b.code, b.name, b.startsOn, b.endsOn ?? null, b.updatedAt],
+          [b.id, b.centerId, b.code, b.name, b.startsOn, b.endsOn ?? null,
+           b.scheduledStartTime ?? null, b.scheduledEndTime ?? null, b.updatedAt],
         );
       }
     });

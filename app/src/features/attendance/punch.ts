@@ -297,3 +297,42 @@ export async function loadDays(batchId: string, from: string, to: string) {
   const { api } = await import('../../api/client');
   return api.days(batchId, from, to);
 }
+
+/**
+ * Returns a warning string if the current IST time is outside the batch's
+ * scheduled window, or null if no schedule is set / time is within window.
+ *
+ * scheduledStartTime / scheduledEndTime are "HH:MM" strings in IST.
+ * Tolerance: ±30 minutes (early starts and late starts within grace).
+ */
+export function checkScheduleWindow(
+  batch: BatchDto,
+  nowIso: string,
+): string | null {
+  const { scheduledStartTime, scheduledEndTime } = batch;
+  if (!scheduledStartTime && !scheduledEndTime) return null;
+
+  const istNow = new Date(new Date(nowIso).getTime() + 330 * 60_000);
+  const hhmm = (t: string) => {
+    const [h, m] = t.split(':').map(Number);
+    return (h ?? 0) * 60 + (m ?? 0);
+  };
+  const nowMin = istNow.getHours() * 60 + istNow.getMinutes();
+  const TOLERANCE = 30;
+
+  if (scheduledStartTime) {
+    const startMin = hhmm(scheduledStartTime);
+    if (nowMin < startMin - TOLERANCE) {
+      const diff = startMin - nowMin;
+      return `Session is scheduled to start at ${scheduledStartTime} IST — ${diff}m early`;
+    }
+  }
+  if (scheduledEndTime) {
+    const endMin = hhmm(scheduledEndTime);
+    if (nowMin > endMin + TOLERANCE) {
+      const diff = nowMin - endMin;
+      return `Session was scheduled to end at ${scheduledEndTime} IST — ${diff}m late`;
+    }
+  }
+  return null;
+}

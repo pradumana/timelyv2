@@ -3,9 +3,10 @@ import { session } from '../auth/session';
 import type { AttendanceEventIn } from '../api/types';
 import {
   applyAcks, dueBatch, markAttemptFailed, markAuthFailed, markUploading,
-  purgeSynced, resetStuckUploading,
+  purgeSynced, resetStuckUploading, upsertAttendanceCache,
 } from '../db/outbox';
 import { drainPhotoQueue, type PhotoDrainReport } from '../db/photoQueue';
+import { istDayKey, utcNowIso } from '../lib/time';
 
 /** Structured error log — printed to Metro/LogBox and readable in Sentry/Datadog. */
 function logSyncError(context: string, err: unknown): void {
@@ -167,8 +168,54 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
       // Photo drain failure must never abort the event drain report.
     }
 
+    // Refresh the attendance cache from the server for today so the Today view
+    // stays correct even after outbox rows are purged (7-day window).
+    // Best-effort: a network failure here must never abort the drain.
+    try {
+      await refreshTodayCache();
+    } catch (cacheErr) {
+      console.error('[Cache] today cache refresh error', cacheErr);
+    }
+
     return report;
   } finally {
     draining = false;
+  }
+}
+
+/**
+ * Fetch today's attendance from the server for all assigned batches and
+ * upsert into the local attendance_cache table. Called after every drain
+ * and on app foreground so the Today view stays correct after outbox purge.
+ * Never throws — failures are logged and ignored.
+ */
+export async function refreshTodayCache(): Promise<void> {
+  const { session: authSession } = await import('../auth/session');
+  const user = authSession.snapshot.user;
+  if (!user) return;
+
+  const { loadCached } = await import('./reference');
+  const { istDayKey: dayKey, utcNowIso: nowIso } = await import('../lib/time');
+  const today = dayKey(nowIso());
+
+  const cached = await loadCached();
+  const assignedIds = user.assignedBatchIds;
+  const batches = assignedIds == null
+    ? cached.batches
+    : cached.batches.filter((b) => assignedIds.includes(b.id));
+
+  for (const batch of batches) {
+    try {
+      const rows = await api.days(batch.id, today, today);
+      await upsertAttendanceCache(rows.map((r) => ({
+        memberId: r.memberId,
+        localDay: today,
+        firstInUtc: r.firstIn ?? null,
+        lastOutUtc: r.lastOut ?? null,
+        clientFirstIn: r.clientFirstIn ?? null,
+        status: r.attendanceStatus,
+        updatedAt: nowIso(),
+      })));
+    } catch { /* per-batch failure — skip */ }
   }
 }

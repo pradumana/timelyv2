@@ -4,7 +4,7 @@ import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
-import { drainOutbox } from '../src/sync/engine';
+import { drainOutbox, refreshTodayCache } from '../src/sync/engine';
 import { SyncProvider } from '../src/sync/SyncContext';
 import SyncBar from '../src/components/SyncBar';
 import SkeletonLoader from '../src/components/SkeletonLoader';
@@ -57,8 +57,9 @@ function AppShell() {
   const prevAuthRef = useRef(false);
   useEffect(() => {
     if (authenticated && !prevAuthRef.current) {
-      console.log('[Sync] user signed in — draining outbox');
+      console.log('[Sync] user signed in — draining outbox and refreshing today cache');
       void drainOutbox('app_foreground').catch(() => undefined);
+      void refreshTodayCache().catch(() => undefined);
     }
     prevAuthRef.current = authenticated;
   }, [authenticated]);

@@ -26,7 +26,7 @@ import type { BatchDto, MemberDto } from '../../src/api/types';
 import { api } from '../../src/api/client';
 import {
   captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, GRACE_MINUTES,
-  loadDays,
+  loadDays, checkScheduleWindow,
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
@@ -615,6 +615,10 @@ export default function SessionScreen() {
   async function startWithMarkAll() {
     if (bulkBusy.current || !batch) return;
     setStartChoiceVisible(false);
+
+    // Warn if starting outside the scheduled window (non-blocking).
+    const scheduleWarn = checkScheduleWindow(batch, utcNowIso());
+    if (scheduleWarn) flash(scheduleWarn, 'warn');
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(members.map((m) => m.id), today);
     const activeNow   = members.filter(isActive);
@@ -658,6 +662,10 @@ export default function SessionScreen() {
     setStartChoiceVisible(false);
     const today   = istDayKey(utcNowIso());
     const todayDt = new Date(`${today}T00:00:00+05:30`);
+
+    // Warn if starting outside the scheduled window (non-blocking).
+    const scheduleWarn = checkScheduleWindow(batch, utcNowIso());
+    if (scheduleWarn) flash(scheduleWarn, 'warn');
 
     // Photo is required before saving marks.
     const photoUri = await captureEndPhoto();
@@ -731,6 +739,10 @@ export default function SessionScreen() {
     if (bulkBusy.current || !batch) return;
     setStartChoiceVisible(false);
     const today = istDayKey(utcNowIso());
+
+    // Warn if starting outside the scheduled window (non-blocking).
+    const scheduleWarn = checkScheduleWindow(batch, utcNowIso());
+    if (scheduleWarn) flash(scheduleWarn, 'warn');
     bulkBusy.current = true;
     try {
       await recordSessionStartOnly(batch, today);

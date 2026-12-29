@@ -7,7 +7,7 @@ namespace Timely.Api.Sync;
 public sealed record CenterDto(Guid Id, string Code, string Name, double? Latitude, double? Longitude,
     double? GeofenceRadiusMeters, DateTime UpdatedAt);
 public sealed record BatchDto(Guid Id, string Code, string Name, Guid CenterId, DateOnly StartsOn, DateOnly? EndsOn,
-    DateTime UpdatedAt);
+    DateTime UpdatedAt, TimeOnly? ScheduledStartTime = null, TimeOnly? ScheduledEndTime = null);
 public sealed record MemberDto(Guid Id, string Code, string FirstName, string? LastName, Guid BatchId,
     string? Status, double? AttendancePercentage, DateTime UpdatedAt);
 
@@ -89,7 +89,8 @@ public static class ReferenceEndpoints
             var batches = await batchQ
                 .OrderBy(b => b.UpdatedAt).ThenBy(b => b.Id)
                 .Select(b => new BatchDto(b.Id, b.Code, b.Name, b.CenterId,
-                    b.StartsOn, b.EndsOn, b.UpdatedAt))
+                    b.StartsOn, b.EndsOn, b.UpdatedAt,
+                    b.ScheduledStartTime, b.ScheduledEndTime))
                 .ToListAsync(ct);
 
             // ── Members: scoped to assignment + optional batchId filter ──────

@@ -32,7 +32,9 @@ public sealed record DayRow(
     /// <summary>present | partial | absent</summary>
     string AttendanceStatus,
     /// <summary>active | dropout | transferred | completed — mirrors Member.Status</summary>
-    string? MemberStatus);
+    string? MemberStatus,
+    /// <summary>Device clock timestamp of the earliest punch_in — shown as-is to the trainer.</summary>
+    DateTime? ClientFirstIn = null);
 public sealed record ReconcileRow(Guid MemberId, int PunchIns, int PunchOuts, DateTime FirstIn, DateTime LastOut);
 
 public static class AttendanceEndpoints
@@ -89,11 +91,33 @@ public static class AttendanceEndpoints
                     && memberIds.Contains(d.MemberId)
                     && d.Day >= start && d.Day <= end)
                 .OrderByDescending(d => d.Day)
-                .Select(d => new DayRow(d.MemberId, d.Day, d.FirstIn, d.LastOut, d.Status, null))
+                .Select(d => new DayRow(d.MemberId, d.Day, d.FirstIn, d.LastOut, d.Status, null, null))
                 .ToListAsync(ct);
 
+            // Fetch clientTimestamp for the earliest punch_in per member-day so the
+            // app can show the device mark time (what the trainer saw) rather than
+            // the server-received time.
+            var memberDayPairs = dayRows.Select(r => new { r.MemberId, r.Day }).ToList();
+            var clientFirstIns = await db.AttendanceEvents
+                .Where(e => e.TenantId == tenantId
+                    && e.Kind == "punch_in"
+                    && memberIds.Contains(e.MemberId!.Value)
+                    && e.ServerDay >= start && e.ServerDay <= end)
+                .GroupBy(e => new { e.MemberId, e.ServerDay })
+                .Select(g => new {
+                    MemberId = g.Key.MemberId!.Value,
+                    Day = g.Key.ServerDay,
+                    ClientFirstIn = g.Min(e => e.ClientTimestamp),
+                })
+                .ToListAsync(ct);
+            var clientMap = clientFirstIns.ToDictionary(
+                x => (x.MemberId, x.Day), x => (DateTime?)x.ClientFirstIn);
+
             var results = dayRows
-                .Select(r => r with { MemberStatus = statusMap.GetValueOrDefault(r.MemberId) })
+                .Select(r => r with {
+                    MemberStatus = statusMap.GetValueOrDefault(r.MemberId),
+                    ClientFirstIn = clientMap.GetValueOrDefault((r.MemberId, r.Day)),
+                })
                 .ToList();
 
             return Results.Ok(results);

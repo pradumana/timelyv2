@@ -22,7 +22,7 @@ export interface SessionUser {
 }
 
 export interface CenterDto { id: string; code: string; name: string; latitude?: number; longitude?: number; geofenceRadiusMeters?: number; updatedAt: string }
-export interface BatchDto { id: string; code: string; name: string; centerId: string; startsOn: string; endsOn?: string | null; updatedAt: string }
+export interface BatchDto { id: string; code: string; name: string; centerId: string; startsOn: string; endsOn?: string | null; updatedAt: string; scheduledStartTime?: string | null; scheduledEndTime?: string | null }
 export interface MemberDto {
   id: string;
   code: string;
@@ -76,4 +76,6 @@ export interface DayRow {
   attendanceStatus: string;
   /** member lifecycle status at query time */
   memberStatus: MemberStatus;
+  /** Device clock timestamp of the earliest punch_in — same value the trainer saw. */
+  clientFirstIn?: string | null;
 }

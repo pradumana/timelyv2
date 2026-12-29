@@ -46,6 +46,11 @@ public sealed class DayRollupWorker(
 
                 var drained = await DrainQueueAsync(db, clock, logger, stoppingToken);
                 if (drained > 0) delay = ActiveInterval;
+
+                // Auto-close: insert session_ends for any session that was started
+                // yesterday (IST) but never explicitly ended by the trainer.
+                // Rule: a session open past midnight IST is closed at midnight IST.
+                await AutoCloseYesterdaySessionsAsync(db, clock, logger, stoppingToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -175,5 +180,99 @@ public sealed class DayRollupWorker(
         public Guid TenantId  { get; set; }
         public Guid MemberId  { get; set; }
         public DateOnly Day   { get; set; }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Auto-close: for any session that was started on a previous IST day but
+    // never explicitly ended, insert a session_ends row using midnight IST as
+    // the end time. This prevents marks from that day being accepted indefinitely.
+    //
+    // Rule: a session is auto-closed if:
+    //   - attendance_events exist for (tenant, batch, ist_day) with no session_ends row
+    //   - ist_day < today's IST day (i.e. it's a past day)
+    // ──────────────────────────────────────────────────────────────────────────
+    private static async Task AutoCloseYesterdaySessionsAsync(
+        AppDbContext db, IClock clock, ILogger logger, CancellationToken ct)
+    {
+        try
+        {
+            // IST = UTC + 5:30
+            var nowIst = clock.UtcNow.AddMinutes(330);
+            var todayIst = DateOnly.FromDateTime(nowIst);
+
+            // Find all (tenant_id, batch_id, ist_day) tuples from attendance_events
+            // that are before today and have no session_ends row.
+            var openSessions = await db.AttendanceEvents
+                .Where(e => e.BatchId.HasValue && e.ServerDay < todayIst)
+                .GroupBy(e => new { e.TenantId, BatchId = e.BatchId!.Value, e.ServerDay })
+                .Select(g => new { g.Key.TenantId, g.Key.BatchId, g.Key.ServerDay })
+                .ToListAsync(ct);
+
+            if (openSessions.Count == 0) return;
+
+            // Load existing session_ends for these (batch, day) pairs to avoid duplicates.
+            var existingEnds = await db.SessionEnds
+                .Where(s => openSessions
+                    .Select(o => o.BatchId).Contains(s.BatchId))
+                .Select(s => new { s.TenantId, s.BatchId, s.IstDay })
+                .ToListAsync(ct);
+            var endedSet = existingEnds
+                .Select(e => (e.TenantId, e.BatchId, e.IstDay))
+                .ToHashSet();
+
+            // For each open session, find a valid user (the first trainer assigned to that batch).
+            int closed = 0;
+            foreach (var sess in openSessions)
+            {
+                if (endedSet.Contains((sess.TenantId, sess.BatchId, sess.ServerDay))) continue;
+
+                // Find a trainer to attribute the auto-close to.
+                var trainerUserId = await db.TrainerBatches
+                    .Where(tb => tb.TenantId == sess.TenantId && tb.BatchId == sess.BatchId)
+                    .OrderBy(tb => tb.AssignedAt)
+                    .Select(tb => (Guid?)tb.TrainerId)
+                    .FirstOrDefaultAsync(ct);
+
+                // Fall back to any admin in the tenant if no trainer is assigned.
+                if (!trainerUserId.HasValue)
+                {
+                    trainerUserId = await db.Users
+                        .Where(u => u.TenantId == sess.TenantId && u.Role == "admin")
+                        .Select(u => (Guid?)u.Id)
+                        .FirstOrDefaultAsync(ct);
+                }
+                if (!trainerUserId.HasValue) continue;
+
+                // End time = midnight IST of the next day (= end of that IST day).
+                // midnight IST = sess.ServerDay + 1 day at 00:00 IST = UTC - 5:30.
+                var midnightIst = sess.ServerDay.ToDateTime(TimeOnly.MinValue).AddMinutes(-330);
+
+                db.SessionEnds.Add(new Domain.SessionEnd
+                {
+                    TenantId = sess.TenantId,
+                    UserId   = trainerUserId.Value,
+                    BatchId  = sess.BatchId,
+                    IstDay   = sess.ServerDay,
+                    EndedAt  = midnightIst,
+                });
+                endedSet.Add((sess.TenantId, sess.BatchId, sess.ServerDay));
+                closed++;
+            }
+
+            if (closed > 0)
+            {
+                try { await db.SaveChangesAsync(ct); }
+                catch (Exception saveEx)
+                {
+                    db.ChangeTracker.Clear();
+                    logger.LogWarning(saveEx, "auto-close: SaveChanges failed for {Count} sessions", closed);
+                }
+                logger.LogInformation("auto-close: closed {Count} past sessions", closed);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "auto-close: error scanning for open sessions");
+        }
     }
 }

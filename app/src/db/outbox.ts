@@ -329,11 +329,13 @@ export interface MemberPunchState {
 
 /**
  * Returns the punch state for every member of a batch for today (IST day).
- * Reads only from the local outbox — instant, no network.
- * Covers queued, uploading, synced, and failed rows. Quarantined rows do NOT
- * count as punched-in (the server rejected them, so the student returns to
- * the unmarked list), but their rejection reason is surfaced so the trainer
- * sees why (C12).
+ * Merges two sources — outbox rows win for unsynced/rejected marks:
+ *   1. attendance_cache  — server-authoritative; filled after every drain
+ *   2. attendance_outbox — device marks; queued/uploading/failed/quarantined
+ *
+ * Quarantined outbox rows do NOT count as present (server rejected them),
+ * but their rejection reason is surfaced so the trainer sees why.
+ * Cache rows fill the gap for marks that were synced and purged from the outbox.
  */
 export async function todayPunchStates(
   memberIds: string[],
@@ -359,36 +361,63 @@ export async function todayPunchStates(
     [...memberIds, istDay],
   );
 
+  // Seed from attendance_cache first (server-authoritative baseline).
+  const cache = await readAttendanceCache(memberIds, istDay);
+
   const result = new Map<string, MemberPunchState>(
-    memberIds.map((id) => [id, {
-      memberId: id,
-      punchedIn: false,
-      punchInTime: null,
-      punchOutTime: null,
-      punchInEventId: null,
-      punchInSynced: false,
-      punchInState: null,
-      punchInRejectReason: null,
-    }]),
+    memberIds.map((id) => {
+      const cached = cache.get(id);
+      if (cached && cached.status !== 'absent') {
+        // Server says this member was present — use cached times as baseline.
+        // Outbox rows below will override if there's a newer local mark.
+        return [id, {
+          memberId: id,
+          punchedIn: true,
+          punchInTime: cached.clientFirstIn ?? cached.firstInUtc,
+          punchOutTime: cached.lastOutUtc,
+          punchInEventId: null,
+          punchInSynced: true,
+          punchInState: 'synced' as OutboxState,
+          punchInRejectReason: null,
+        }];
+      }
+      return [id, {
+        memberId: id,
+        punchedIn: false,
+        punchInTime: null,
+        punchOutTime: null,
+        punchInEventId: null,
+        punchInSynced: false,
+        punchInState: null,
+        punchInRejectReason: null,
+      }];
+    }),
   );
 
+  // Overlay outbox rows — they represent the most recent device activity and
+  // take precedence over the cache for unsynced, failed, and quarantined marks.
   for (const row of rows) {
     const s = result.get(row.member_id);
     if (!s) continue;
-    if (row.kind === 'punch_in' && !s.punchedIn) {
+    if (row.kind === 'punch_in') {
       if (row.state === 'quarantined') {
+        // Quarantined: override cache — server rejected this mark.
+        s.punchedIn = false;
         s.punchInState = 'quarantined';
         s.punchInRejectReason = row.reject_reason ?? 'rejected';
+        s.punchInTime = null;
         continue;
       }
-      s.punchedIn = true;
-      s.punchInTime = row.created_at;
-      s.punchInEventId = row.state === 'queued' || row.state === 'failed' ? row.event_id : null;
-      s.punchInSynced  = row.state === 'synced' || row.state === 'uploading';
-      s.punchInState   = row.state as OutboxState;
+      if (!s.punchedIn || row.state === 'queued' || row.state === 'failed') {
+        // Local unsynced mark overrides cache.
+        s.punchedIn = true;
+        s.punchInTime = row.created_at;
+        s.punchInEventId = row.state === 'queued' || row.state === 'failed' ? row.event_id : null;
+        s.punchInSynced  = row.state === 'synced' || row.state === 'uploading';
+        s.punchInState   = row.state as OutboxState;
+      }
     }
     if (row.kind === 'punch_out') {
-      // Record the most recent punch_out time for display — no "Left" logic.
       s.punchOutTime = row.created_at;
     }
   }
@@ -522,6 +551,95 @@ export async function batchSessionStates(
       s.startedAt = row.started_at_iso;
       s.endedAt   = row.ended_at_iso ?? null;
     }
+  }
+  return result;
+}
+
+// ─── Attendance cache (server-authoritative day rows) ─────────────────────────
+//
+// After every drain and on app open, the engine writes server DayRows here.
+// todayPunchStates merges this cache with the outbox:
+//   - Outbox rows win for 'queued', 'uploading', 'failed', 'quarantined'
+//     (they represent unsynced / rejected marks the trainer made on this device).
+//   - Cache rows fill the gap for marks that were synced and purged from the outbox.
+//
+// This means: a trainer will always see correct attendance even if they kill and
+// reopen the app after the outbox purge window (7 days), and a second trainer on
+// the same batch sees the first trainer's marks after their next sync.
+
+export interface CachedDayRow {
+  memberId: string;
+  localDay: string;
+  firstInUtc: string | null;
+  lastOutUtc: string | null;
+  clientFirstIn: string | null;
+  status: string;
+  updatedAt: string;
+}
+
+/**
+ * Upsert server DayRows into the local attendance cache.
+ * Called after every outbox drain and on app foreground.
+ * Never deletes rows that have unsynced outbox entries — the outbox is the
+ * source of truth for pending/failed/quarantined marks.
+ */
+export async function upsertAttendanceCache(rows: CachedDayRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  const now = utcNowIso();
+  await tx(async (db) => {
+    for (const row of rows) {
+      await db.runAsync(
+        `INSERT INTO attendance_cache
+           (member_id, local_day, first_in_utc, last_out_utc, client_first_in, status, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(member_id, local_day) DO UPDATE SET
+             first_in_utc   = excluded.first_in_utc,
+             last_out_utc   = excluded.last_out_utc,
+             client_first_in = excluded.client_first_in,
+             status         = excluded.status,
+             updated_at     = excluded.updated_at`,
+        [row.memberId, row.localDay, row.firstInUtc, row.lastOutUtc,
+         row.clientFirstIn, row.status, now],
+      );
+    }
+  });
+}
+
+/**
+ * Read cached day rows for a set of members on a given IST day.
+ * Used by todayPunchStates to fill in synced marks no longer in the outbox.
+ */
+export async function readAttendanceCache(
+  memberIds: string[],
+  istDay: string,
+): Promise<Map<string, CachedDayRow>> {
+  const result = new Map<string, CachedDayRow>();
+  if (memberIds.length === 0) return result;
+  const db = await openDb();
+  const placeholders = memberIds.map(() => '?').join(',');
+  const rows = await db.getAllAsync<{
+    member_id: string;
+    first_in_utc: string | null;
+    last_out_utc: string | null;
+    client_first_in: string | null;
+    status: string;
+    updated_at: string;
+  }>(
+    `SELECT member_id, first_in_utc, last_out_utc, client_first_in, status, updated_at
+       FROM attendance_cache
+      WHERE member_id IN (${placeholders}) AND local_day = ?`,
+    [...memberIds, istDay],
+  );
+  for (const row of rows) {
+    result.set(row.member_id, {
+      memberId: row.member_id,
+      localDay: istDay,
+      firstInUtc: row.first_in_utc,
+      lastOutUtc: row.last_out_utc,
+      clientFirstIn: row.client_first_in,
+      status: row.status,
+      updatedAt: row.updated_at,
+    });
   }
   return result;
 }
