@@ -75,6 +75,26 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             sessionEndTimes = ended.ToDictionary(s => s.BatchId, s => s.EndedAt);
         }
 
+        // Pre-load existing punch_in events for today so we can detect conflicts
+        // (two trainers marking the same student from different offline phones).
+        var memberIdsInPayload = batch
+            .Where(e => e.MemberId.HasValue && e.Kind?.ToLowerInvariant() == "punch_in")
+            .Select(e => e.MemberId!.Value)
+            .Distinct().ToList();
+        HashSet<Guid> alreadyMarkedToday = [];
+        if (memberIdsInPayload.Count > 0)
+        {
+            var existing = await db.AttendanceEvents
+                .Where(e => e.TenantId == tenantId
+                    && e.Kind == "punch_in"
+                    && e.ServerDay == istDay
+                    && memberIdsInPayload.Contains(e.MemberId!.Value)
+                    && e.UserId != userId) // different trainer
+                .Select(e => e.MemberId!.Value)
+                .ToListAsync(ct);
+            alreadyMarkedToday = existing.ToHashSet();
+        }
+
         // ── Step 1: validate + de-dup within the payload ──────────────────────
         var outcomes = new string[batch.Count];
         var reasons  = new string?[batch.Count];
@@ -95,6 +115,14 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             // ClientTimestamp range check: reject clocks that are off by more than
             // the tolerance. Prevents far-future/past records and mitigates replays.
             var clientDrift = (e.ClientTimestamp - serverTs).Duration();
+
+            // Warn on >5-minute drift so ops can identify phones with wrong clocks.
+            if (clientDrift > TimeSpan.FromMinutes(5) && clientDrift <= ClientTimestampTolerance)
+            {
+                Console.WriteLine(
+                    $"[Ingestor] clock drift warning: event {e.Id} member {e.MemberId} " +
+                    $"drift={clientDrift.TotalMinutes:F1}m client={e.ClientTimestamp:O} server={serverTs:O}");
+            }
 
             if (e.Id == Guid.Empty
                 || string.IsNullOrWhiteSpace(e.IdempotencyKey)
@@ -134,6 +162,16 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             else
             {
                 outcomes[i] = "pending";
+                // Log a conflict warning when another trainer already marked this
+                // student today — both records are kept; the audit trail shows the history.
+                if (normKind == "punch_in"
+                    && e.MemberId.HasValue
+                    && alreadyMarkedToday.Contains(e.MemberId.Value))
+                {
+                    reasons[i] = "conflict_other_trainer_marked";
+                    // Note: outcome stays "pending" (accepted) — we keep both marks.
+                    // The admin dashboard can query sync_audits for reason=conflict_other_trainer_marked.
+                }
                 // Store normalised strings so DB values are always lowercase.
                 accepted.Add((i, e with { Kind = normKind, Source = normSource }));
             }

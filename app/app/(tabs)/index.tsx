@@ -3,7 +3,7 @@ import { Animated, FlatList, RefreshControl, StyleSheet, Text, View } from 'reac
 import { useFocusEffect, useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto } from '../../src/api/types';
-import { loadCached, refreshReference } from '../../src/sync/reference';
+import { loadCached, refreshReference, fullSync } from '../../src/sync/reference';
 import { todayPunchStates, batchSessionStates, computeAttendanceCounts } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
@@ -265,8 +265,16 @@ export default function DashboardScreen() {
   const reload = useCallback(async () => {
     setBusy(true);
     try {
+      // Show cached data immediately while network pull happens
       await buildCards();
-      try { await refreshReference(); await buildCards(); } catch { /* use cache */ }
+      try {
+        // Full pull: batches + members + attendance + session state
+        await fullSync();
+        await buildCards();
+      } catch {
+        // If network is down: build from cache (may be empty on fresh install)
+        await buildCards();
+      }
     } finally { setBusy(false); }
   }, [buildCards]);
 
@@ -330,7 +338,14 @@ export default function DashboardScreen() {
         ListEmptyComponent={
           busy
             ? <SkeletonLoader rows={3} style={{ paddingTop: 8 }} />
-            : <Text style={s.empty}>No batches assigned.</Text>
+            : !online && cards.length === 0
+              ? (
+                <View style={s.offlineEmpty}>
+                  <Text style={s.offlineEmptyTitle}>No internet connection</Text>
+                  <Text style={s.offlineEmptyHint}>Connect to load your batches and attendance</Text>
+                </View>
+              )
+              : <Text style={s.empty}>No batches assigned.</Text>
         }
         contentContainerStyle={{ paddingBottom: 32 }}
         initialNumToRender={10}
@@ -375,4 +390,7 @@ const s = StyleSheet.create({
   endedHint:    { fontSize: 12, color: colors.textMuted, fontWeight: weight.label },
 
   empty:        { color: colors.textFaint, textAlign: 'center', marginTop: 48, fontSize: 14, paddingHorizontal: spacing.h },
+  offlineEmpty: { alignItems: 'center', marginTop: 64, paddingHorizontal: spacing.h },
+  offlineEmptyTitle: { fontSize: 16, fontWeight: weight.heading, color: colors.textSoft, marginBottom: 8 },
+  offlineEmptyHint:  { fontSize: 13, color: colors.textFaint, textAlign: 'center' },
 });

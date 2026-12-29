@@ -1,6 +1,8 @@
 import { api } from '../api/client';
 import { kvGet, kvSet, openDb, tx } from '../db/db';
 import type { BatchDto, CenterDto, MemberDto } from '../api/types';
+import { upsertAttendanceCache, upsertServerSessionState } from '../db/outbox';
+import { istDayKey, utcNowIso } from '../lib/time';
 
 // ─── Cursor keys ──────────────────────────────────────────────────────────────
 // Each batch has its own cursor so syncing batch A never advances the cursor
@@ -75,26 +77,36 @@ export async function loadCached(): Promise<CachedReference> {
               status,
               attendance_percentage AS attendancePercentage,
               updated_at  AS updatedAt
-         FROM members`,
+         FROM members
+        WHERE deleted = 0`,
     ),
   ]);
   return { centers, batches, members };
 }
 
 /**
- * Fetch reference data for a specific batch (or all assigned batches if
- * batchId is undefined) and upsert into the local SQLite cache.
+ * Fetch reference data for all assigned batches (or a specific one) and
+ * upsert into the local SQLite cache, including all members.
  *
- * Uses per-batch cursors so syncing one batch never corrupts the cursor
- * of another — critical for offline multi-batch workflows.
+ * On first login / fresh install this performs a full pull of every batch
+ * the trainer is assigned to. Subsequent calls are delta-only (cursor-based).
  */
 export async function refreshReference(batchId?: string): Promise<CachedReference> {
-  // Global sync: centers + batch metadata (no member pages, small payload).
+  // Global sync: centers + batch metadata.
   await syncGlobal();
 
-  // Per-batch member sync.
+  // Member sync: if a specific batch is requested sync only that one;
+  // otherwise sync ALL assigned batches so fresh installs and Device B
+  // get all members without requiring the trainer to tap each batch.
+  const cached = await loadCached();
   if (batchId) {
     await syncBatch(batchId);
+  } else {
+    // Sync members for every batch we have locally (populated by syncGlobal above).
+    // Run sequentially — parallel member fetches can saturate the Render server.
+    for (const batch of cached.batches) {
+      try { await syncBatch(batch.id); } catch { /* one batch failing must not abort others */ }
+    }
   }
 
   return loadCached();
@@ -195,6 +207,18 @@ async function syncBatch(batchId: string): Promise<void> {
       }
     }
 
+    // Soft-delete members the server says were removed.
+    // Never touch pending outbox rows — their history is preserved.
+    if (delta.deletedMemberIds && delta.deletedMemberIds.length > 0) {
+      const db = await openDb();
+      for (const id of delta.deletedMemberIds) {
+        await db.runAsync(
+          `UPDATE members SET deleted = 1, updated_at = ? WHERE id = ?`,
+          [new Date().toISOString(), id],
+        );
+      }
+    }
+
     currentSince   = delta.cursor;
     currentAfterId = delta.nextAfterId ?? undefined;
 
@@ -204,4 +228,80 @@ async function syncBatch(batchId: string): Promise<void> {
 
     if (!delta.hasMore) break;
   }
+}
+
+// ─── Full sync — login, app resume, pull-to-refresh ───────────────────────────
+//
+// Order: batches → all members → today's attendance → today's session state.
+// Never throws — callers receive the error so they can show a retry UI.
+// Never overwrites pending outbox records (upsertAttendanceCache and
+// upsertServerSessionState both preserve local pending state).
+
+export interface FullSyncResult {
+  batches: number;
+  members: number;
+  attendanceRows: number;
+  sessionStates: number;
+}
+
+export async function fullSync(): Promise<FullSyncResult> {
+  const result: FullSyncResult = { batches: 0, members: 0, attendanceRows: 0, sessionStates: 0 };
+
+  // ── 1: centers + batches ─────────────────────────────────────────────────
+  await syncGlobal();
+  const withBatches = await loadCached();
+  result.batches = withBatches.batches.length;
+
+  // ── 2: members for every batch (paginated, one at a time) ────────────────
+  for (const batch of withBatches.batches) {
+    try { await syncBatch(batch.id); result.members += 1; } catch { /* skip */ }
+  }
+  const withMembers = await loadCached();
+
+  // ── 3+4: attendance + session state for today ────────────────────────────
+  const { session: authSession } = await import('../auth/session');
+  const user = authSession.snapshot.user;
+  if (!user) return result;
+
+  const today = istDayKey(utcNowIso());
+  const assignedIds = user.assignedBatchIds;
+  const visibleBatches = assignedIds == null
+    ? withMembers.batches
+    : withMembers.batches.filter((b) => assignedIds.includes(b.id));
+
+  for (const batch of visibleBatches) {
+    // attendance cache
+    try {
+      const rows = await api.days(batch.id, today, today);
+      await upsertAttendanceCache(rows.map((r) => ({
+        memberId:     r.memberId,
+        localDay:     today,
+        firstInUtc:   r.firstIn ?? null,
+        lastOutUtc:   r.lastOut ?? null,
+        clientFirstIn: r.clientFirstIn ?? null,
+        status:       r.attendanceStatus,
+        updatedAt:    utcNowIso(),
+      })));
+      result.attendanceRows += rows.length;
+    } catch { /* network — keep existing cache */ }
+
+    // session state
+    try {
+      const ss = await api.sessionEnded(batch.id, today);
+      const days = await api.days(batch.id, today, today);
+      const earliestIn = days
+        .filter((d) => d.firstIn)
+        .map((d) => d.clientFirstIn ?? d.firstIn!)
+        .sort()[0];
+
+      if (earliestIn) {
+        await upsertServerSessionState(
+          batch.id, today, earliestIn, ss.ended ? (ss.endedAt ?? null) : null,
+        );
+        result.sessionStates++;
+      }
+    } catch { /* best-effort */ }
+  }
+
+  return result;
 }

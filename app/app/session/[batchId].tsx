@@ -31,7 +31,7 @@ import {
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
   todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, recordSessionStart, voidPunchIn,
-  computeAttendanceCounts,
+  computeAttendanceCounts, upsertServerSessionState,
   type MemberPunchState, type OutboxState,
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
@@ -522,16 +522,35 @@ export default function SessionScreen() {
     setBusy(true);
     const t0 = Date.now();
     try {
+      // Show cached data immediately
       const cached = await loadCached();
       setBatch(cached.batches.find((x) => x.id === batchId) ?? null);
       setMembers(cached.members.filter((m) => m.batchId === batchId));
       await refreshStates(cached.members);
       console.log(`[Perf] session reload (cache): ${Date.now() - t0}ms`);
       try {
+        // Pull fresh members, attendance, and session state from server
         await refreshReference(batchId);
         const fresh = await loadCached();
         setBatch(fresh.batches.find((x) => x.id === batchId) ?? null);
         setMembers(fresh.members.filter((m) => m.batchId === batchId));
+
+        // Pull server session state so Phone B sees Phone A's session
+        const today = istDayKey(utcNowIso());
+        try {
+          const ss = await api.sessionEnded(batchId, today);
+          const days = await api.days(batchId, today, today);
+          const earliestIn = days
+            .filter((d) => d.firstIn)
+            .map((d) => d.clientFirstIn ?? d.firstIn!)
+            .sort()[0];
+          if (earliestIn) {
+            await upsertServerSessionState(
+              batchId, today, earliestIn, ss.ended ? (ss.endedAt ?? null) : null,
+            );
+          }
+        } catch { /* session state is best-effort */ }
+
         await refreshStates(fresh.members);
         console.log(`[Perf] session reload (network): ${Date.now() - t0}ms`);
       } catch {

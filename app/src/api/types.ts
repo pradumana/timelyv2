@@ -42,6 +42,7 @@ export interface ReferenceResponse {
   cursor: string;
   nextAfterId?: string | null;
   hasMore: boolean;
+  deletedMemberIds?: string[] | null;
 }
 
 export type PunchKind = 'punch_in' | 'punch_out';

@@ -9,7 +9,7 @@ export interface PresignResponse { uploadUrl: string; objectKey: string } // kep
 
 const http: AxiosInstance = axios.create({
   baseURL: CURRENT_API_URL,
-  timeout: 40_000, // 40s — covers Render cold-start (~30s) with margin
+  timeout: 60_000, // 60s — Render free tier cold-starts can take 50s
   headers: { 'Content-Type': 'application/json' },
 });
 

@@ -90,9 +90,11 @@ const MIGRATIONS: string[] = [
   // batch_not_assigned | session_ended) — surfaced on the row and in the UI.
   `ALTER TABLE attendance_outbox ADD COLUMN reject_reason TEXT`,
   // Per-batch daily schedule window (IST HH:MM strings, nullable).
-  // Used by the app to warn trainers starting outside the scheduled window.
   `ALTER TABLE batches ADD COLUMN scheduled_start_time TEXT`,
   `ALTER TABLE batches ADD COLUMN scheduled_end_time TEXT`,
+  // Soft-delete flag for members removed on the server.
+  // Hidden from the UI but history is kept. Pending outbox rows are never voided.
+  `ALTER TABLE members ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`,
   // Attendance cache: server-authoritative day rows merged into local SQLite
   // so the Today view survives outbox purge without losing synced marks.
   `CREATE TABLE IF NOT EXISTS attendance_cache (

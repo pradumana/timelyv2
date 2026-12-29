@@ -17,7 +17,9 @@ public sealed record ReferenceResponse(
     IReadOnlyList<MemberDto> Members,
     DateTime Cursor,
     Guid? NextAfterId,
-    bool HasMore);
+    bool HasMore,
+    /// <summary>Member IDs removed from this tenant since the cursor. App should soft-delete these locally.</summary>
+    IReadOnlyList<Guid>? DeletedMemberIds = null);
 
 public static class ReferenceEndpoints
 {
@@ -125,7 +127,8 @@ public static class ReferenceEndpoints
             Guid? nextAfterId = hasMore ? members.LastOrDefault()?.Id : null;
 
             return Results.Ok(new ReferenceResponse(
-                centers, batches, members, nextCursor, nextAfterId, hasMore));
+                centers, batches, members, nextCursor, nextAfterId, hasMore,
+                DeletedMemberIds: [])); // future: populate from a deletions log table
         });
     }
 }

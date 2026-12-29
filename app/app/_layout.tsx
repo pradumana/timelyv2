@@ -1,10 +1,11 @@
-import { useEffect, useRef } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { StyleSheet, Text, View, ActivityIndicator } from 'react-native';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
 import { drainOutbox, refreshTodayCache } from '../src/sync/engine';
+import { fullSync } from '../src/sync/reference';
 import { SyncProvider } from '../src/sync/SyncContext';
 import SyncBar from '../src/components/SyncBar';
 import SkeletonLoader from '../src/components/SkeletonLoader';
@@ -30,11 +31,26 @@ function SplashScreen() {
   );
 }
 
+function SyncingScreen() {
+  return (
+    <View style={styles.splash}>
+      <ActivityIndicator size="large" color={colors.primary} />
+      <Text style={[styles.brand, { fontSize: fs(16), marginTop: ms(16) }]}>
+        Loading your data…
+      </Text>
+      <Text style={{ color: colors.textMuted, fontSize: fs(13), marginTop: ms(8) }}>
+        This may take a moment on first login
+      </Text>
+    </View>
+  );
+}
+
 function AppShell() {
   const { ready, authenticated } = useSession();
   const insets   = useSafeAreaInsets();
   const router   = useRouter();
   const segments = useSegments();
+  const [syncing, setSyncing] = useState(false);
 
   // Check for OTA updates on launch and every time the app foregrounds.
   useOtaUpdate();
@@ -51,15 +67,24 @@ function AppShell() {
     if (ready) void ensureSchedulerRegistered();
   }, [ready]);
 
-  // A: drain any queued marks immediately after sign-in so marks made
-  // before logout (and kept in SQLite) reach the server as soon as
-  // the trainer logs in again.
+  // On sign-in: drain pending records first, then run a full pull so Device B
+  // sees Phone A's session and attendance without tapping anything.
+  // Show a loader ("syncing") until the full pull completes — never default
+  // to "Start session" before data has arrived (requirement 3).
   const prevAuthRef = useRef(false);
   useEffect(() => {
     if (authenticated && !prevAuthRef.current) {
-      console.log('[Sync] user signed in — draining outbox and refreshing today cache');
-      void drainOutbox('app_foreground').catch(() => undefined);
-      void refreshTodayCache().catch(() => undefined);
+      setSyncing(true);
+      void (async () => {
+        try {
+          // Push first so pending offline marks reach the server
+          await drainOutbox('app_foreground').catch(() => undefined);
+          // Then pull everything: batches, members, attendance, session state
+          await fullSync().catch(() => undefined);
+        } finally {
+          setSyncing(false);
+        }
+      })();
     }
     prevAuthRef.current = authenticated;
   }, [authenticated]);
@@ -83,6 +108,7 @@ function AppShell() {
   }, [ready, authenticated, segments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!ready) return <SplashScreen />;
+  if (syncing) return <SyncingScreen />;
 
   return (
     <SyncProvider>

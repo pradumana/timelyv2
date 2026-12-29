@@ -478,6 +478,39 @@ export async function recordSessionStart(batchId: string, istDay: string): Promi
 }
 
 /**
+ * Upserts server-authoritative session start/end times pulled from the server.
+ * Called after a full reference sync so Device B sees the session Phone A started.
+ * Never overwrites a locally-started session that hasn't synced yet.
+ */
+export async function upsertServerSessionState(
+  batchId: string,
+  istDay: string,
+  startedAtIso: string,
+  endedAtIso: string | null,
+): Promise<void> {
+  const db = await openDb();
+  // Insert if no local row exists. If a local row exists, update ended_at only
+  // (the local started_at is the trainer's own mark time and must be preserved).
+  const existing = await db.getAllAsync<{ started_at_iso: string }>(
+    `SELECT started_at_iso FROM session_starts WHERE batch_id = ? AND local_day = ?`,
+    [batchId, istDay],
+  );
+  if (existing.length === 0) {
+    await db.runAsync(
+      `INSERT INTO session_starts (batch_id, local_day, started_at_iso, ended_at_iso)
+         VALUES (?, ?, ?, ?)`,
+      [batchId, istDay, startedAtIso, endedAtIso],
+    );
+  } else if (endedAtIso) {
+    // Only update ended_at — never overwrite the local started_at.
+    await db.runAsync(
+      `UPDATE session_starts SET ended_at_iso = ? WHERE batch_id = ? AND local_day = ? AND ended_at_iso IS NULL`,
+      [endedAtIso, batchId, istDay],
+    );
+  }
+}
+
+/**
  * Returns the session start ISO timestamp for a batch on a given IST day,
  * or null if the trainer hasn't started the session yet.
  */
