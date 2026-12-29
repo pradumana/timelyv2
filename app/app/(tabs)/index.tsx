@@ -265,17 +265,25 @@ export default function DashboardScreen() {
   const reload = useCallback(async () => {
     setBusy(true);
     try {
-      // Show cached data immediately while network pull happens
+      // Show cached data instantly, then refresh from server in background
       await buildCards();
       try {
-        // Full pull: batches + members + attendance + session state
-        await fullSync();
-        await buildCards();
+        await fullSync();     // pull batches + members + attendance + session state
+        await buildCards();   // repaint with fresh data
       } catch {
-        // If network is down: build from cache (may be empty on fresh install)
+        // Network down — show cache; if cache is empty show offline message
         await buildCards();
       }
     } finally { setBusy(false); }
+  }, [buildCards]);
+
+  // Background refresh on focus — fast delta-only, not a full re-sync
+  const backgroundRefresh = useCallback(async () => {
+    try {
+      const { refreshReference: ref } = await import('../../src/sync/reference');
+      await ref();
+      await buildCards();
+    } catch { /* silent */ }
   }, [buildCards]);
 
   // Reload on mount
@@ -283,9 +291,10 @@ export default function DashboardScreen() {
 
   // Rebuild cards every time user focuses this tab (returns from session screen)
   useFocusEffect(useCallback(() => {
-    void buildCards();
+    void buildCards();                       // instant from SQLite
+    void backgroundRefresh();               // then delta-refresh from server
     void refreshTodayCache().catch(() => undefined);
-  }, [buildCards]));
+  }, [buildCards, backgroundRefresh]));
 
   // Rebuild cards whenever a sync completes (syncEpoch bumps after every drain).
   // This is what makes present-counts update on the home tab without a manual

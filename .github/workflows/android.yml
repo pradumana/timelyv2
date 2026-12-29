@@ -82,6 +82,26 @@ jobs:
           echo "version_code=$VERSION_CODE" >> $GITHUB_OUTPUT
           echo "Computed versionCode: $VERSION_CODE"
 
+      # ── 6a. Wake backend (Render free tier cold-starts in up to 50 s) ─────────
+      # Retries every 10 s for up to 2 minutes. Fails the build if the backend
+      # never comes up, so the APK is never shipped pointing at a dead API.
+      - name: Ping backend health
+        run: |
+          echo "Waiting for backend at ${{ secrets.API_BASE_URL }}/health ..."
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              --max-time 15 \
+              "${{ secrets.API_BASE_URL }}/health" || echo "000")
+            echo "Attempt $i: HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "Backend is healthy."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Backend did not respond after 2 minutes. Failing build."
+          exit 1
+
       # ── 6. Write .env for the app ─────────────────────────────────────────────
       # EXPO_PUBLIC_API_BASE_URL is used at JS bundle time (Metro inlines it).
       # The secret is set in repo Settings → Secrets → Actions.
@@ -140,6 +160,7 @@ jobs:
             -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
+            -PreactNativeArchitectures=arm64-v8a \
             --no-daemon \
             --stacktrace
 

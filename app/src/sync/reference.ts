@@ -247,18 +247,26 @@ export interface FullSyncResult {
 export async function fullSync(): Promise<FullSyncResult> {
   const result: FullSyncResult = { batches: 0, members: 0, attendanceRows: 0, sessionStates: 0 };
 
-  // ── 1: centers + batches ─────────────────────────────────────────────────
+  // ── 1: centers + batches (always sequential — small payload) ─────────────
   await syncGlobal();
   const withBatches = await loadCached();
   result.batches = withBatches.batches.length;
 
-  // ── 2: members for every batch (paginated, one at a time) ────────────────
-  for (const batch of withBatches.batches) {
-    try { await syncBatch(batch.id); result.members += 1; } catch { /* skip */ }
+  // ── 2: member pages — run in parallel (max 3 concurrent) ─────────────────
+  // Sequential per-batch was the latency killer. 3 concurrent keeps pressure
+  // on the Render server manageable while cutting wall-clock time by ~3×.
+  const CONCURRENCY = 3;
+  for (let i = 0; i < withBatches.batches.length; i += CONCURRENCY) {
+    const slice = withBatches.batches.slice(i, i + CONCURRENCY);
+    await Promise.all(slice.map(async (batch) => {
+      try { await syncBatch(batch.id); result.members += 1; } catch { /* skip */ }
+    }));
   }
   const withMembers = await loadCached();
 
-  // ── 3+4: attendance + session state for today ────────────────────────────
+  // ── 3+4: attendance + session state — one api.days() call per batch ──────
+  // Reuse the same days response for both attendance cache and session state
+  // so we make exactly N calls, not 2N.
   const { session: authSession } = await import('../auth/session');
   const user = authSession.snapshot.user;
   if (!user) return result;
@@ -269,27 +277,28 @@ export async function fullSync(): Promise<FullSyncResult> {
     ? withMembers.batches
     : withMembers.batches.filter((b) => assignedIds.includes(b.id));
 
-  for (const batch of visibleBatches) {
-    // attendance cache
+  await Promise.all(visibleBatches.map(async (batch) => {
     try {
-      const rows = await api.days(batch.id, today, today);
+      // Single call covers both attendance cache and session-start derivation.
+      const [rows, ss] = await Promise.all([
+        api.days(batch.id, today, today),
+        api.sessionEnded(batch.id, today),
+      ]);
+
+      // Attendance cache
       await upsertAttendanceCache(rows.map((r) => ({
-        memberId:     r.memberId,
-        localDay:     today,
-        firstInUtc:   r.firstIn ?? null,
-        lastOutUtc:   r.lastOut ?? null,
+        memberId:      r.memberId,
+        localDay:      today,
+        firstInUtc:    r.firstIn ?? null,
+        lastOutUtc:    r.lastOut ?? null,
         clientFirstIn: r.clientFirstIn ?? null,
-        status:       r.attendanceStatus,
-        updatedAt:    utcNowIso(),
+        status:        r.attendanceStatus,
+        updatedAt:     utcNowIso(),
       })));
       result.attendanceRows += rows.length;
-    } catch { /* network — keep existing cache */ }
 
-    // session state
-    try {
-      const ss = await api.sessionEnded(batch.id, today);
-      const days = await api.days(batch.id, today, today);
-      const earliestIn = days
+      // Session state — derive start from earliest clientFirstIn across members
+      const earliestIn = rows
         .filter((d) => d.firstIn)
         .map((d) => d.clientFirstIn ?? d.firstIn!)
         .sort()[0];
@@ -300,8 +309,8 @@ export async function fullSync(): Promise<FullSyncResult> {
         );
         result.sessionStates++;
       }
-    } catch { /* best-effort */ }
-  }
+    } catch { /* per-batch failure — existing cache untouched */ }
+  }));
 
   return result;
 }

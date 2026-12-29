@@ -3,6 +3,12 @@ import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
 import BackgroundTask from 'expo-background-task';
 import * as TaskManager from 'expo-task-manager';
 import { drainOutbox } from './engine';
+import { fullSync } from './reference';
+
+// Throttle background reference refresh to once per 5 minutes so
+// foreground transitions don't hammer the server.
+const FOREGROUND_REFRESH_INTERVAL_MS = 5 * 60_000;
+let lastForegroundRefresh = 0;
 
 export const SYNC_TASK_NAME = 'timely-outbox-drain-v2';
 
@@ -57,8 +63,17 @@ function addListeners(): void {
 
 function onAppState(status: AppStateStatus): void {
   if (status === 'active') {
-    cancelRetry(); // foreground is the reliable path; cancel pending retry timers
+    cancelRetry();
     void drainWithRetry('app_foreground');
+
+    // Also run a background reference refresh (members + attendance + session state)
+    // so Device B sees Phone A's data when it resumes, without manual pull-to-refresh.
+    // Throttled to once per 5 minutes so rapid app switches don't pile up requests.
+    const now = Date.now();
+    if (now - lastForegroundRefresh > FOREGROUND_REFRESH_INTERVAL_MS) {
+      lastForegroundRefresh = now;
+      void fullSync().catch(() => undefined);
+    }
   }
 }
 

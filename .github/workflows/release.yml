@@ -58,6 +58,23 @@ jobs:
           COMMITS=$(git rev-list --count HEAD)
           echo "version_code=$COMMITS" >> $GITHUB_OUTPUT
 
+      - name: Ping backend health
+        run: |
+          echo "Waiting for backend at ${{ secrets.API_BASE_URL }}/health ..."
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              --max-time 15 \
+              "${{ secrets.API_BASE_URL }}/health" || echo "000")
+            echo "Attempt $i: HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "Backend is healthy."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Backend did not respond after 2 minutes. Failing build."
+          exit 1
+
       - name: Write app .env
         working-directory: ${{ env.APP_DIR }}
         run: echo "EXPO_PUBLIC_API_BASE_URL=${{ secrets.API_BASE_URL }}" > .env
@@ -97,6 +114,7 @@ jobs:
             -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
+            -PreactNativeArchitectures=arm64-v8a \
             --no-daemon
 
       - name: Rename APK

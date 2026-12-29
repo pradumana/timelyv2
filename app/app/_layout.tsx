@@ -31,15 +31,21 @@ function SplashScreen() {
   );
 }
 
-function SyncingScreen() {
+function SyncingScreen({ onSkip }: { onSkip: () => void }) {
   return (
     <View style={styles.splash}>
       <ActivityIndicator size="large" color={colors.primary} />
       <Text style={[styles.brand, { fontSize: fs(16), marginTop: ms(16) }]}>
         Loading your data…
       </Text>
-      <Text style={{ color: colors.textMuted, fontSize: fs(13), marginTop: ms(8) }}>
-        This may take a moment on first login
+      <Text style={{ color: colors.textMuted, fontSize: fs(13), marginTop: ms(8), textAlign: 'center', paddingHorizontal: ms(32) }}>
+        Connecting to server for the first time
+      </Text>
+      <Text
+        style={{ color: colors.primary, fontSize: fs(13), marginTop: ms(24), fontWeight: weight.heading }}
+        onPress={onSkip}
+      >
+        Skip — use cached data
       </Text>
     </View>
   );
@@ -50,6 +56,9 @@ function AppShell() {
   const insets   = useSafeAreaInsets();
   const router   = useRouter();
   const segments = useSegments();
+  // syncing is true only during the very first pull after a fresh login
+  // when SQLite has NO data yet. If SQLite already has cached data, we
+  // show that immediately and sync in the background — no blocking loader.
   const [syncing, setSyncing] = useState(false);
 
   // Check for OTA updates on launch and every time the app foregrounds.
@@ -67,20 +76,32 @@ function AppShell() {
     if (ready) void ensureSchedulerRegistered();
   }, [ready]);
 
-  // On sign-in: drain pending records first, then run a full pull so Device B
-  // sees Phone A's session and attendance without tapping anything.
-  // Show a loader ("syncing") until the full pull completes — never default
-  // to "Start session" before data has arrived (requirement 3).
   const prevAuthRef = useRef(false);
   useEffect(() => {
     if (authenticated && !prevAuthRef.current) {
-      setSyncing(true);
       void (async () => {
         try {
-          // Push first so pending offline marks reach the server
-          await drainOutbox('app_foreground').catch(() => undefined);
-          // Then pull everything: batches, members, attendance, session state
-          await fullSync().catch(() => undefined);
+          // Check whether SQLite already has data for this user.
+          const { loadCached } = await import('../src/sync/reference');
+          const cached = await loadCached();
+          const hasLocalData = cached.batches.length > 0 && cached.members.length > 0;
+
+          if (!hasLocalData) {
+            // Fresh install or first login on this device — show loader,
+            // block navigation until data arrives.
+            setSyncing(true);
+          }
+
+          // Auto-skip after 30s so a cold Render server never blocks indefinitely.
+          const skipTimer = setTimeout(() => setSyncing(false), 30_000);
+
+          try {
+            // Push pending records first, then pull everything in parallel.
+            await drainOutbox('app_foreground').catch(() => undefined);
+            await fullSync().catch(() => undefined);
+          } finally {
+            clearTimeout(skipTimer);
+          }
         } finally {
           setSyncing(false);
         }
@@ -108,7 +129,7 @@ function AppShell() {
   }, [ready, authenticated, segments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!ready) return <SplashScreen />;
-  if (syncing) return <SyncingScreen />;
+  if (syncing) return <SyncingScreen onSkip={() => setSyncing(false)} />;
 
   return (
     <SyncProvider>

@@ -4,9 +4,6 @@ import type { AttendanceEventIn } from '../api/types';
 import { istDayKey, utcNowIso } from '../lib/time';
 
 // Outbox lifecycle: queued → uploading → synced | failed | quarantined.
-// Rows survive restarts; only a 2xx per-event ack clears a row (legacy defect:
-// whole-batch marking on aggregate success).
-
 export type OutboxState = 'queued' | 'uploading' | 'synced' | 'failed' | 'quarantined' | 'voided';
 
 export interface OutboxRow {
@@ -269,6 +266,33 @@ export async function pendingCount(): Promise<number> {
   const rows = await db.getAllAsync<{ n: number }>(
     `SELECT COUNT(*) AS n FROM attendance_outbox WHERE state IN ('queued','failed','uploading')`);
   return rows[0]?.n ?? 0;
+}
+
+/**
+ * Returns the count of pending records whose batchId belongs to a different
+ * set of batches than the currently logged-in trainer.
+ *
+ * Called on login. If > 0, the app warns the trainer and keeps the records
+ * as-is — they will be uploaded under the original trainer's session context
+ * via idempotency keys, never re-attributed to the new user.
+ *
+ * We never delete or void these records silently (requirement: never discard
+ * unsynced data). We also never drain them under the wrong user's JWT
+ * (the server checks batchId against the JWT's batches claim).
+ */
+export async function pendingCountForBatches(batchIds: string[]): Promise<number> {
+  if (batchIds.length === 0) return 0;
+  const db = await openDb();
+  const all = await db.getAllAsync<{ payload: string }>(
+    `SELECT payload FROM attendance_outbox WHERE state IN ('queued','failed')`,
+  );
+  const foreign = all.filter((row) => {
+    try {
+      const ev = JSON.parse(row.payload) as AttendanceEventIn;
+      return ev.batchId != null && !batchIds.includes(ev.batchId);
+    } catch { return false; }
+  });
+  return foreign.length;
 }
 
 /** How many events are quarantined (server-rejected). Surfaced in the SyncBar (A3). */

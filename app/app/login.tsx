@@ -20,6 +20,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { api } from '../src/api/client';
 import { session } from '../src/auth/session';
+import { pendingCount, pendingCountForBatches } from '../src/db/outbox';
 import { colors, fs, ms, radius, shadow, spacing, weight } from '../src/components/theme';
 
 /** One focus-animated input field — Animated.View is NOT inside a touchable here, safe. */
@@ -91,6 +92,32 @@ export default function LoginScreen() {
       // to avoid a double-navigation race that blanks the screen.
       await session.apply(auth);
       console.log(`[Perf] login + session.apply: ${Date.now() - t0}ms`);
+
+      // Warn if this device has pending records for batches the new user isn't
+      // assigned to — those records will be held until the original trainer
+      // logs back in. We never upload them under the wrong user's JWT.
+      try {
+        const newBatchIds = auth.accessToken
+          ? (() => {
+              try {
+                const payload = JSON.parse(
+                  atob(auth.accessToken.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/'))
+                ) as Record<string, unknown>;
+                const b = payload.batches;
+                return Array.isArray(b) ? (b as string[]) : typeof b === 'string' ? [b] : [];
+              } catch { return [] as string[]; }
+            })()
+          : [];
+
+        const foreignPending = await pendingCountForBatches(newBatchIds);
+        if (foreignPending > 0) {
+          Alert.alert(
+            'Unsynced records from another user',
+            `This device has ${foreignPending} unsynced attendance record${foreignPending !== 1 ? 's' : ''} from a different trainer. They will sync automatically when that trainer logs back in. Your data is safe.`,
+            [{ text: 'OK' }],
+          );
+        }
+      } catch { /* warning is best-effort */ }
     } catch (e) {
       const isAxiosError = (err: unknown): err is { response?: { data?: { message?: string; title?: string } }; message?: string } =>
         typeof err === 'object' && err !== null && 'message' in err;
