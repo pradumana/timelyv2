@@ -22,7 +22,7 @@ import { useSession } from '../../src/auth/useSession';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { loadCached } from '../../src/sync/reference';
 import {
-  todayPunchStates, getSessionStart, getSessionEnd,
+  todayPunchStates, getSessionStart, getSessionEnd, computeAttendanceCounts,
 } from '../../src/db/outbox';
 import { loadDays } from '../../src/features/attendance/punch';
 import type { MemberDto, DayRow, MemberStatus } from '../../src/api/types';
@@ -75,7 +75,9 @@ function dayHeaderLabel(day: string): string {
   }).format(new Date(`${day}T00:00:00Z`));
 }
 
-/** Bug 3a: map server statuses to display labels. */
+/** Partial = missing Out after session ended = genuinely partial.
+ *  During a live session, partial means the session is still running — show "In progress".
+ *  On past days, partial means the Out mark was never recorded — keep "Partial". */
 function attendanceStatusLabel(s: string, sessionLive: boolean): string {
   if (s === 'partial' && sessionLive) return 'In progress';
   switch (s) {
@@ -93,7 +95,7 @@ type Tab = 'today' | 'history';
 /** Bug 2: 'unmarked' state used during a live session. */
 interface TodayRow {
   member: MemberDto;
-  status: 'present' | 'left' | 'absent' | 'unmarked';
+  status: 'present' | 'absent' | 'unmarked';
   punchInTime: string | null;
   punchOutTime: string | null;
   lateMin: number | null;
@@ -102,15 +104,12 @@ interface TodayRow {
 const TodayRowItem = memo(function TodayRowItem({
   row, sessionLive,
 }: { row: TodayRow; sessionLive: boolean }) {
-  // Bug 2: colour/label reflects live-session state
   const statusColor =
     row.status === 'present'  ? colors.success :
-    row.status === 'left'     ? colors.neutral  :
     row.status === 'absent'   ? colors.danger   : colors.textMuted;
 
   const statusLabel =
     row.status === 'present'  ? 'Present' :
-    row.status === 'left'     ? 'Left'    :
     row.status === 'absent'   ? 'Absent'  :
     sessionLive               ? 'Unmarked': 'Absent';
 
@@ -263,9 +262,9 @@ export default function CalendarScreen() {
           const diff = (new Date(inTime).getTime() - new Date(start).getTime()) / 60_000;
           if (diff > 15) lateMin = Math.round(diff - 15);
         }
-        // Bug 2: status is 'unmarked' during live session, 'absent' after end
+        // present = has a punch_in (with or without punch_out)
+        // unmarked during live session, absent after end
         const status: TodayRow['status'] =
-          ps?.punchedOut ? 'left'     :
           ps?.punchedIn  ? 'present'  :
           end !== null   ? 'absent'   : 'unmarked';
 
@@ -273,7 +272,7 @@ export default function CalendarScreen() {
       });
 
       rows.sort((a, b) => {
-        const order = { present: 0, left: 1, absent: 2, unmarked: 3 };
+        const order = { present: 0, absent: 1, unmarked: 2 };
         return order[a.status] - order[b.status];
       });
       setTodayRows(rows);
@@ -322,18 +321,13 @@ export default function CalendarScreen() {
 
   useEffect(() => { if (tab === 'history') void loadHistory(); }, [tab, loadHistory]);
 
-  // Bug 4: separate active-only vs dropout counts for Today summary
-  const { presentN, leftN, absentN, unmarkedN, dropoutPresentN, activeTotal } = useMemo(() => {
-    let present = 0, left = 0, absent = 0, unmarked = 0, dropoutPresent = 0, activeCount = 0;
-    for (const r of todayRows) {
-      const isDropout = r.member.status === 'dropout';
-      if (!isDropout) activeCount++;
-      if (r.status === 'present') { if (isDropout) dropoutPresent++; else present++; }
-      else if (r.status === 'left')     left++;
-      else if (r.status === 'absent'  && !isDropout) absent++;
-      else if (r.status === 'unmarked' && !isDropout) unmarked++;
-    }
-    return { presentN: present, leftN: left, absentN: absent, unmarkedN: unmarked, dropoutPresentN: dropoutPresent, activeTotal: activeCount };
+  const { presentN, dropoutPresentN, absentN, unmarkedN, activeTotal } = useMemo(() => {
+    const allMembers = todayRows.map((r) => ({ id: r.member.id, status: r.member.status }));
+    const stateMap = new Map(todayRows.map((r) => [r.member.id, { punchedIn: r.status === 'present' }]));
+    const { present, dropoutPresent, absent } = computeAttendanceCounts(allMembers, stateMap as never);
+    const activeCount = todayRows.filter((r) => r.member.status !== 'dropout').length;
+    const unmarked = todayRows.filter((r) => r.status === 'unmarked' && r.member.status !== 'dropout').length;
+    return { presentN: present, dropoutPresentN: dropoutPresent, absentN: absent, unmarkedN: unmarked, activeTotal: activeCount };
   }, [todayRows]);
 
   // Bug 1: is the session live right now?

@@ -4,7 +4,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto } from '../../src/api/types';
 import { loadCached, refreshReference } from '../../src/sync/reference';
-import { todayPunchStates, batchSessionStates } from '../../src/db/outbox';
+import { todayPunchStates, batchSessionStates, computeAttendanceCounts } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
@@ -18,12 +18,8 @@ interface BatchCard {
   batch: BatchDto;
   totalActive: number;
   presentCount: number;
-  /** Active students who punched in and then out. */
-  leftCount: number;
-  /** Dropout students who are currently marked present. */
   dropoutPresentCount: number;
   sessionStart: string | null;
-  /** ISO timestamp set when the trainer tapped "End Session"; null = still open. */
   sessionEnd: string | null;
   graceOpen: boolean;
   graceSecsLeft: number | null;
@@ -87,8 +83,8 @@ const BatchCardRow = memo(function BatchCardRow({
   const pct    = !noStudents ? Math.round((card.presentCount / card.totalActive) * 100) : 0;
   const pctClr = pct >= 75 ? colors.success : pct >= 50 ? colors.warning : colors.danger;
 
-  // absent = enrolled - present (currently checked in) - left
-  const absentCount = card.totalActive - card.presentCount - card.leftCount;
+  // absent = enrolled - present (a student is present if they have an In mark, with or without Out)
+  const absentCount = card.totalActive - card.presentCount;
 
   const sessionEnded = card.sessionEnd !== null;
 
@@ -241,22 +237,14 @@ export default function DashboardScreen() {
       const sessionStart = sessionSt?.startedAt ?? null;
       const sessionEnd   = sessionSt?.endedAt   ?? null;
 
-      let presentCount = 0, leftCount = 0, dropoutPresentCount = 0;
-      for (const m of active) {
-        const s = allStates.get(m.id);
-        if (s?.punchedIn && !s.anyPunchOut) presentCount++;
-        if (s?.punchedOut) leftCount++;
-      }
-      for (const m of dropouts) {
-        const s = allStates.get(m.id);
-        if (s?.punchedIn) dropoutPresentCount++;
-      }
+      const { present: presentCount, dropoutPresent: dropoutPresentCount } =
+        computeAttendanceCounts([...active, ...dropouts], allStates);
 
       const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
       const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000 && sessionEnd === null;
       const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed!) / 1_000) : null;
       result.push({
-        batch, totalActive: active.length, presentCount, leftCount, dropoutPresentCount,
+        batch, totalActive: active.length, presentCount, dropoutPresentCount,
         sessionStart, sessionEnd,
         graceOpen, graceSecsLeft,
         elapsedSecs: elapsed !== null ? Math.floor(elapsed / 1_000) : null,

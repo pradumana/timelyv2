@@ -104,10 +104,25 @@ public sealed class DayRollupWorker(
                 })
                 .FirstOrDefaultAsync(ct);
 
+            // Look up the batch for this member so we can check session_ends.
+            var batchId = await db.Members
+                .Where(m => m.TenantId == tenantId && m.Id == memberId)
+                .Select(m => (Guid?)m.BatchId)
+                .FirstOrDefaultAsync(ct);
+
+            var sessionEnded = batchId.HasValue && await db.SessionEnds
+                .AnyAsync(s => s.TenantId == tenantId
+                    && s.BatchId == batchId.Value
+                    && s.IstDay == day, ct);
+
+            // present  = has In mark (with or without Out)
+            // partial  = has In but no Out, AND session has ended (Out was truly missed)
+            // absent   = no In mark at all
             var status = agg switch
             {
                 { FirstIn: not null, LastOut: not null } => "present",
-                { FirstIn: not null }                    => "partial",
+                { FirstIn: not null } when sessionEnded  => "partial",
+                { FirstIn: not null }                    => "present",
                 _                                        => "absent",
             };
 

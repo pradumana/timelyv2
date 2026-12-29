@@ -34,14 +34,13 @@ const INSERT_SQL = `INSERT INTO attendance_outbox
 async function insertOne(db: SQLite.SQLiteDatabase, event: AttendanceEventIn, now: string): Promise<void> {
   // For punch_out: a second session on the same IST day produces a new checkout
   // that conflicts with the unique index (one punch_out per member per day).
-  // Delete any queued/failed punch_out for this member+day before inserting so
-  // the second session's checkout isn't silently dropped. Already-synced rows
-  // are left untouched — the new row will hit the UNIQUE catch below.
+  // Delete ALL existing punch_out rows for this member+day — including synced ones —
+  // so a second session's checkout is never silently dropped.
+  // (Synced rows are already on the server; re-sending the new checkout is correct.)
   if (event.kind === 'punch_out' && event.memberId) {
     await db.runAsync(
       `DELETE FROM attendance_outbox
-        WHERE member_id = ? AND local_day = ? AND kind = 'punch_out'
-          AND state IN ('queued','failed')`,
+        WHERE member_id = ? AND local_day = ? AND kind = 'punch_out'`,
       [event.memberId, istDayKey(event.clientTimestamp)],
     );
   }
@@ -314,18 +313,17 @@ export async function purgeSynced(): Promise<void> {
 
 export interface MemberPunchState {
   memberId: string;
+  /** True if this student has a non-quarantined punch_in today. */
   punchedIn: boolean;
-  /** true only if punch_out was recorded > 60s after punch_in (genuine departure, not a correction) */
-  punchedOut: boolean;
-  /** true if any punch_out exists, including corrective ones — used internally */
-  anyPunchOut: boolean;
+  /** ISO timestamp of the punch_in (device clock, for display). */
   punchInTime: string | null;
+  /** ISO timestamp of the punch_out, if any (device clock, for display). */
   punchOutTime: string | null;
   punchInEventId: string | null;
   punchInSynced: boolean;
-  /** Full outbox state of the punch_in row — for per-row sync indicator (A3) */
+  /** Full outbox state of the punch_in row — for per-row sync indicator */
   punchInState: OutboxState | null;
-  /** Server rejection reason when the punch_in was quarantined (C12) */
+  /** Server rejection reason when the punch_in was quarantined */
   punchInRejectReason: string | null;
 }
 
@@ -365,8 +363,6 @@ export async function todayPunchStates(
     memberIds.map((id) => [id, {
       memberId: id,
       punchedIn: false,
-      punchedOut: false,
-      anyPunchOut: false,
       punchInTime: null,
       punchOutTime: null,
       punchInEventId: null,
@@ -380,8 +376,6 @@ export async function todayPunchStates(
     const s = result.get(row.member_id);
     if (!s) continue;
     if (row.kind === 'punch_in' && !s.punchedIn) {
-      // Quarantined punch-ins do not count as present — the server rejected
-      // them — but we keep the reason so the UI can explain it (C12).
       if (row.state === 'quarantined') {
         s.punchInState = 'quarantined';
         s.punchInRejectReason = row.reject_reason ?? 'rejected';
@@ -394,18 +388,43 @@ export async function todayPunchStates(
       s.punchInState   = row.state as OutboxState;
     }
     if (row.kind === 'punch_out') {
-      s.anyPunchOut   = true;
-      s.punchOutTime  = row.created_at;
-      // "Genuinely left" = punch_out came at least 60 seconds after punch_in.
-      // A corrective punch_out (absence correction) arrives within a few seconds.
-      const genuineLeave = s.punchInTime
-        ? (new Date(row.created_at).getTime() - new Date(s.punchInTime).getTime()) > 60_000
-        : false;
-      s.punchedOut = genuineLeave;
+      // Record the most recent punch_out time for display — no "Left" logic.
+      s.punchOutTime = row.created_at;
     }
   }
 
   return result;
+}
+
+// ─── Shared attendance count helper ──────────────────────────────────────────
+
+/**
+ * Single shared function used by Home, Session, and Calendar to compute
+ * attendance counts from a punch-state map.
+ *
+ * Rules:
+ *   present      = non-dropout students with punchedIn = true
+ *   dropoutPresent = dropout students with punchedIn = true
+ *   absent       = non-dropout students with punchedIn = false
+ *
+ * "Left" is not a status. A student with both In and Out is still Present.
+ */
+export function computeAttendanceCounts(
+  members: { id: string; status?: string | null }[],
+  states: Map<string, MemberPunchState>,
+): { present: number; dropoutPresent: number; absent: number } {
+  let present = 0, dropoutPresent = 0, absent = 0;
+  for (const m of members) {
+    const isDropout = m.status === 'dropout';
+    const punchedIn = states.get(m.id)?.punchedIn ?? false;
+    if (isDropout) {
+      if (punchedIn) dropoutPresent++;
+    } else {
+      if (punchedIn) present++;
+      else absent++;
+    }
+  }
+  return { present, dropoutPresent, absent };
 }
 
 // ─── Session start tracking ───────────────────────────────────────────────────

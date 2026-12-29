@@ -31,6 +31,7 @@ import {
 import { loadCached, refreshReference } from '../../src/sync/reference';
 import {
   todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, recordSessionStart, voidPunchIn,
+  computeAttendanceCounts,
   type MemberPunchState, type OutboxState,
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
@@ -185,9 +186,7 @@ type SessionRow =
       histPct: number | null; timeLabel: string | null;
       statusBadge: string | null; statusBadgeColor: string;
       rowDimmed: boolean; rowDisabled: boolean;
-      /** Outbox state of the punch_in — for per-row sync indicator (A3) */
       syncState: OutboxState | null;
-      /** Server rejection reason when this student's punch was quarantined (C12) */
       rejectReason: string | null;
     };
 
@@ -236,20 +235,17 @@ const MemberRow = memo(function MemberRow({
   endSelected: boolean;
   onEndSelectToggle: (member: MemberDto) => void;
 }) {
-  const cbState: 'checked' | 'unchecked' | 'left' =
-    item.left    ? 'left'    :
+  const cbState: 'checked' | 'unchecked' =
     item.checked ? 'checked' : 'unchecked';
 
-  // Absent + (active OR dropout) + session open + not ended = selectable for multi-mark
-  const isAbsentSelectable = !item.checked && !item.left && !item.rowDimmed && sessionOpen && !sessionEnded;
-  // Already-present (but not left) = tappable to uncheck (active only; dropouts can't be unchecked by bulk)
-  const isPresentUncheckable = item.checked && !item.left && !sessionEnded && sessionOpen;
+  const isAbsentSelectable = !item.checked && !item.rowDimmed && sessionOpen && !sessionEnded;
+  const isPresentUncheckable = item.checked && !sessionEnded && sessionOpen;
 
   const histColor = item.histPct == null ? colors.textFaint
     : item.histPct >= 75 ? colors.success : item.histPct >= 50 ? colors.warning : colors.danger;
 
   function handlePress() {
-    if (endSelectMode && item.checked && !item.left) {
+    if (endSelectMode && item.checked) {
       onEndSelectToggle(item.member);
     } else if (isAbsentSelectable) {
       onSelectToggle(item.member);
@@ -263,15 +259,14 @@ const MemberRow = memo(function MemberRow({
       style={[
         styles.row,
         item.rowDimmed && styles.rowInactive,
-        item.checked && !item.left && styles.rowPresent,
+        item.checked && styles.rowPresent,
         (selected || endSelected) && styles.rowSelected,
       ]}
       onPress={handlePress}
       activeOpacity={(!isAbsentSelectable && !isPresentUncheckable && !(endSelectMode && item.checked)) ? 1 : 0.75}
       disabled={false}
     >
-      {/* End-select mode on present rows = checkout selection circle */}
-      {endSelectMode && item.checked && !item.left ? (
+      {endSelectMode && item.checked ? (
         <View style={[styles.selectionCircle, endSelected && styles.selectionCircleActive]}>
           {endSelected && <Ionicons name="checkmark" size={ms(14)} color="#ffffff" />}
         </View>
@@ -289,8 +284,7 @@ const MemberRow = memo(function MemberRow({
             style={[
               styles.name,
               item.member.status === 'dropout' && styles.nameDropout,
-              item.left    && styles.nameLeft,
-              item.checked && !item.left && styles.namePresent,
+              item.checked && styles.namePresent,
             ]}
             numberOfLines={1}
           >
@@ -304,11 +298,6 @@ const MemberRow = memo(function MemberRow({
           {item.lateMin !== null && (
             <View style={styles.lateBadge}>
               <Text style={styles.lateTxt}>{item.lateMin}m late · ~{item.latePct}%</Text>
-            </View>
-          )}
-          {item.left && (
-            <View style={styles.leftBadge}>
-              <Text style={styles.leftTxt}>Left</Text>
             </View>
           )}
         </View>
@@ -326,7 +315,7 @@ const MemberRow = memo(function MemberRow({
 
       {item.rowDisabled && item.member.status !== 'dropout' && (
         <Text style={styles.doneHint}>
-          {item.left ? 'done' : item.checked ? 'present' : 'absent'}
+          {item.checked ? 'present' : 'absent'}
         </Text>
       )}
 
@@ -578,17 +567,8 @@ export default function SessionScreen() {
   const {
     presentActiveCount, dropoutPresentCount,
   } = useMemo(() => {
-    let presentActive = 0, dropoutPresent = 0;
-    for (const m of visibleMembers) {
-      const s = punchStates.get(m.id);
-      const isIn = s?.punchedIn ?? false;
-      if (isDropout(m)) {
-        if (isIn) dropoutPresent++;
-      } else if (isActive(m)) {
-        if (isIn) presentActive++;
-      }
-    }
-    return { presentActiveCount: presentActive, dropoutPresentCount: dropoutPresent };
+    const { present, dropoutPresent } = computeAttendanceCounts(visibleMembers, punchStates);
+    return { presentActiveCount: present, dropoutPresentCount: dropoutPresent };
   }, [visibleMembers, punchStates]);
 
   // Present = active students marked present this session. A marked dropout
@@ -599,17 +579,9 @@ export default function SessionScreen() {
   // this count so Enrolled + Unmarked/Absent always add up consistently (C14).
   const absentCount   = activeMembers.length - presentActiveCount;
 
-  // Visible students currently marked present (not yet left) — drives the
-  // Present tab count so the tab label matches the rows it renders (C14).
+  // Students with an In mark — shown on the Present tab regardless of Out mark.
   const presentVisible = useMemo(
-    () => visibleMembers.filter((m) => {
-      const s = punchStates.get(m.id);
-      return s?.punchedIn && !s.anyPunchOut;
-    }),
-    [visibleMembers, punchStates],
-  );
-  const leftVisible = useMemo(
-    () => visibleMembers.filter((m) => punchStates.get(m.id)?.punchedOut),
+    () => visibleMembers.filter((m) => punchStates.get(m.id)?.punchedIn),
     [visibleMembers, punchStates],
   );
 
@@ -776,11 +748,10 @@ export default function SessionScreen() {
     const today       = istDayKey(utcNowIso());
     const freshStates = await todayPunchStates(members.map((m) => m.id), today);
 
-    // Build the present list (active + dropouts who are checked in, not yet left)
+    // Build the present list (active + dropouts who are checked in)
     const presentMembers = members.filter(
       (m) => (isActive(m) || isDropout(m)) &&
-             freshStates.get(m.id)?.punchedIn &&
-             !freshStates.get(m.id)?.anyPunchOut,
+             freshStates.get(m.id)?.punchedIn,
     );
 
     if (presentMembers.length === 0) {
@@ -987,7 +958,7 @@ export default function SessionScreen() {
           const est     = Math.max(0, Math.round(((SESSION_DURATION_MIN - lateMin) / SESSION_DURATION_MIN) * 100));
           flash(`${member.firstName} checked in — ${lateMin}m late · ~${est}% attendance`, 'warn');
         }
-      } else if (!ps.anyPunchOut) {
+      } else if (!ps.punchOutTime) {
         const voided = await voidPunchIn(member.id, today);
         if (voided) {
           bumpEpoch();
@@ -1133,8 +1104,7 @@ export default function SessionScreen() {
     }
 
     const absent   = scoped.filter((m) => !punchStates.get(m.id)?.punchedIn);
-    const present  = scoped.filter((m) =>  punchStates.get(m.id)?.punchedIn && !punchStates.get(m.id)?.anyPunchOut);
-    const leftList = scoped.filter((m) =>  punchStates.get(m.id)?.punchedOut);
+    const present  = scoped.filter((m) =>  punchStates.get(m.id)?.punchedIn);
 
     // ── Tab-based rendering (C8, C11) ─────────────────────────────────────────
     // Before session start: single section "Unmarked (N)" (C8: no Absent before session ends)
@@ -1143,23 +1113,21 @@ export default function SessionScreen() {
     // After session ends: Absent section only (D16: no Present tab, no mark button)
     let displayList: MemberDto[];
     let sectionTitle: string;
-    let showLeftSection = false;
 
     if (!sessionOpen) {
       // Not started — show all as Unmarked (C9: marking disabled until Start)
       displayList = scoped;
       sectionTitle = `Unmarked (${scoped.length})`;
     } else if (sessionEnded) {
-      // Session ended — show Absent only (D16) or empty message
+      // Session ended — show Absent only
       displayList = absent;
       sectionTitle = `Absent (${absent.length})`;
     } else if (activeTab === 'present') {
-      // Present tab — present + left students
+      // Present tab — all students with an In mark
       displayList = present;
       sectionTitle = `Present (${present.length})`;
-      showLeftSection = leftList.length > 0;
     } else {
-      // Unmarked tab (default during session) — only unmarked (C11)
+      // Unmarked tab (default during session)
       displayList = absent;
       sectionTitle = `Unmarked (${absent.length})`;
     }
@@ -1173,7 +1141,6 @@ export default function SessionScreen() {
       for (const m of list) {
         const ps   = punchStates.get(m.id);
         const checked = ps?.punchedIn ?? false;
-        const left    = ps?.punchedOut ?? false;
         const late    = checked && ps?.punchInTime ? lateEstimate(ps.punchInTime) : null;
         const histPct = m.attendancePercentage ?? null;
         out.push({
@@ -1181,18 +1148,17 @@ export default function SessionScreen() {
           key: m.id,
           member: m,
           checked,
-          left,
+          left: false,
           lateMin: late?.lateMin ?? null,
           latePct: late?.pct ?? null,
           histPct,
-          timeLabel: (checked || left)
-            ? `${checked ? `In: ${fmtTime(ps?.punchInTime ?? null)}` : ''}${checked && left ? '  ·  ' : ''}${left ? `Out: ${fmtTime(ps?.punchOutTime ?? null)}` : ''}`
+          timeLabel: checked
+            ? `In: ${fmtTime(ps?.punchInTime ?? null)}${ps?.punchOutTime ? `  ·  Out: ${fmtTime(ps.punchOutTime)}` : ''}`
             : null,
           statusBadge: m.status && m.status !== 'active' ? statusLabel(m.status) : null,
           statusBadgeColor: statusColor(m.status),
-          // Dimmed = transferred or completed (read-only); dropout is tappable during a session.
           rowDimmed: m.status === 'transferred' || m.status === 'completed',
-          rowDisabled: left || sessionEnded,
+          rowDisabled: sessionEnded,
           syncState: checked ? (ps?.punchInState ?? null) : null,
           rejectReason: !checked ? (ps?.punchInRejectReason ?? null) : null,
         });
@@ -1200,7 +1166,6 @@ export default function SessionScreen() {
     };
 
     if (!sessionOpen) {
-      // Not started — main list plus dropouts pinned at the bottom (C13)
       pushSection(sectionTitle, displayList.filter((m) => !isDropout(m)));
       const dropouts = displayList.filter(isDropout);
       if (dropouts.length > 0) pushSection(`Dropouts (${dropouts.length}) — mark manually`, dropouts);
@@ -1210,9 +1175,7 @@ export default function SessionScreen() {
       if (dropouts.length > 0) pushSection(`Dropouts (${dropouts.length})`, dropouts);
     } else if (activeTab === 'present') {
       pushSection(sectionTitle, displayList);
-      if (showLeftSection) pushSection(`Left (${leftList.length})`, leftList);
     } else {
-      // Unmarked tab — dropouts pinned at the bottom, excluded from bulk paths (C13)
       pushSection(sectionTitle, displayList.filter((m) => !isDropout(m)));
       const dropouts = displayList.filter(isDropout);
       if (dropouts.length > 0) pushSection(`Dropouts (${dropouts.length}) — mark manually`, dropouts);
@@ -1493,7 +1456,7 @@ export default function SessionScreen() {
             activeOpacity={0.75}
           >
             <Text style={[styles.tabTxt, activeTab === 'present' && styles.tabTxtActive]}>
-              Present ({presentVisible.length + leftVisible.length})
+              Present ({presentVisible.length})
             </Text>
           </TouchableOpacity>
         </View>
