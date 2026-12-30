@@ -21,7 +21,7 @@ jobs:
       - name: Ping /health
         run: |
           STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            --max-time 20 \
+            --max-time 70 \
             https://timelyv2.onrender.com/health)
           echo "Response: $STATUS"
           if [ "$STATUS" != "200" ]; then
