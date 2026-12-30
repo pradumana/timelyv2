@@ -139,6 +139,12 @@ class Session {
     if (!res.ok) {
       // 401/403 from the server means the refresh token is genuinely expired/revoked.
       await this.clear();
+      // Report to Sentry — this is a terminal failure that signs the user out.
+      // Only report on genuine server rejection, not network errors.
+      try {
+        const { captureTokenRefreshFailed } = await import('../lib/sentry');
+        captureTokenRefreshFailed(`HTTP ${res.status}`);
+      } catch { /* Sentry not initialised */ }
       throw new Error('refresh-rejected');
     }
     await this.apply((await res.json()) as AuthResponse);

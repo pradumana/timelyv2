@@ -27,6 +27,9 @@ http.interceptors.request.use((config) => {
   // X-Device-Time: device's current clock at send time, used by the server
   // for pure clock-error detection (no offline delay mixed in).
   config.headers['X-Device-Time'] = new Date().toISOString();
+  // X-Request-ID: a per-request UUID correlated in Sentry and backend logs.
+  // Uses Math.random — no crypto needed here; it's a correlation tag only.
+  config.headers['X-Request-ID'] = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
   return config;
 });
 

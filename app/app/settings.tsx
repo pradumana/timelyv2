@@ -307,6 +307,22 @@ export default function SettingsScreen() {
         </View>
       </ScrollView>
 
+      {/* Sentry test button — dev builds only, never shown in production */}
+      {__DEV__ && (
+        <TouchableOpacity
+          style={{ margin: 16, padding: 12, backgroundColor: '#fef3c7', borderRadius: 8, alignItems: 'center' }}
+          onPress={() => {
+            // This throw is intentional and disabled in production.
+            // It verifies the Sentry DSN, source-maps and ErrorBoundary.
+            throw new Error('Timely App: intentional Sentry test error — ignore in dev.');
+          }}
+        >
+          <Text style={{ color: '#92400e', fontWeight: '600', fontSize: 13 }}>
+            🧪 Trigger Sentry test error (dev only)
+          </Text>
+        </TouchableOpacity>
+      )}
+
       {/* Add modal */}
       {addOpen && (
         <ProfileModal

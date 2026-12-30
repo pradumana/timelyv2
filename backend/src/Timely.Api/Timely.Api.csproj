@@ -24,6 +24,7 @@
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="9.0.4" />
     <PackageReference Include="AWSSDK.S3" Version="3.7.400.4" />
     <PackageReference Include="FirebaseAdmin" Version="3.1.0" />
+    <PackageReference Include="Sentry.AspNetCore" Version="5.3.0" />
   </ItemGroup>
 
 </Project>

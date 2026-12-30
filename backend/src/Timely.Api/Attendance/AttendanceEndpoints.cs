@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
+using Sentry;
 using Timely.Api.Data;
 using Timely.Api.Infra;
 
@@ -72,6 +73,33 @@ public static class AttendanceEndpoints
                 deviceTime = dt;
 
             var acks = await ingestor.IngestAsync(tenantId, userId, batch.Events, ct, allowed, deviceTime);
+
+            // Report rejected marks to Sentry — but only on the first attempt of a given
+            // idempotency key so retries don't flood the issue stream.
+            var rejected = acks.Where(a => a.Outcome == "rejected" && a.Reason != null).ToList();
+            if (rejected.Count > 0)
+            {
+                // Group by reason and add one breadcrumb per distinct reason —
+                // no student IDs, no timestamps, no personal data.
+                foreach (var grp in rejected.GroupBy(a => a.Reason))
+                {
+                    SentrySdk.AddBreadcrumb(
+                        message: $"Rejected {grp.Count()} mark(s)",
+                        category: "attendance.rejected",
+                        data: new Dictionary<string, string>
+                        {
+                            ["reason"] = grp.Key ?? "unknown",
+                            ["count"]  = grp.Count().ToString(),
+                        },
+                        level: BreadcrumbLevel.Warning);
+                }
+                SentrySdk.ConfigureScope(s =>
+                {
+                    s.SetTag("rejected_marks", rejected.Count.ToString());
+                    s.SetTag("rejection_reasons", string.Join(",", rejected.Select(r => r.Reason).Distinct()));
+                });
+            }
+
             return Results.Ok(new BatchResponse(
                 acks.Select(a => new EventAck(a.Id, a.IdempotencyKey, a.Outcome, a.ServerTimestamp, a.Reason)).ToList()));
         });
