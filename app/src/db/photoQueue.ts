@@ -166,6 +166,12 @@ async function markFailed(row: PhotoQueueRow): Promise<void> {
       WHERE event_id = ?`,
     [attempts, state, nextRetry, utcNowIso(), row.event_id],
   );
+  // Report to Sentry when the row is quarantined — terminal, not a retry.
+  if (state === 'quarantined') {
+    void import('../sync/sentryEngine').then(({ capturePhotoUploadFailed }) =>
+      capturePhotoUploadFailed(row.event_id),
+    ).catch(() => undefined);
+  }
 }
 
 /** Reset rows stuck in 'uploading' (crash recovery). */

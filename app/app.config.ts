@@ -37,6 +37,16 @@ const config: ExpoConfig = {
     ],
   },
   plugins: [
+    // Sentry plugin: wires source-map upload into the EAS build and adds the
+    // native crash handler. SENTRY_AUTH_TOKEN and SENTRY_ORG / SENTRY_PROJECT
+    // must be set in the EAS secret environment (never in this file).
+    // When EXPO_PUBLIC_SENTRY_DSN is empty the SDK is a no-op at runtime.
+    ['@sentry/react-native/expo', {
+      organization:  process.env.SENTRY_ORG     ?? 'CHANGE_ME',
+      project:       process.env.SENTRY_PROJECT  ?? 'timely-app',
+      // authToken is only used at build time (source-map upload); never bundled.
+      authToken:     process.env.SENTRY_AUTH_TOKEN ?? '',
+    }],
     'expo-router',
     'expo-sqlite',
     ['expo-camera', { cameraPermission: 'Allow Timely to use the camera for attendance photos.', recordAudioAndroid: false }],

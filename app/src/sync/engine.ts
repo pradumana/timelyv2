@@ -12,6 +12,9 @@ import {
 } from '../db/outbox';
 import { drainPhotoQueue, type PhotoDrainReport } from '../db/photoQueue';
 import { istDayKey, utcNowIso } from '../lib/time';
+import {
+  captureQuarantinedMark, captureSessionStartFailed, captureSessionEndFailed,
+} from './sentryEngine';
 
 /** Structured error log — printed to Metro/LogBox and readable in Sentry/Datadog. */
 function logSyncError(context: string, err: unknown): void {
@@ -120,7 +123,10 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
         report.uploaded   += accepted.length;
         report.quarantined += rejected.length;
 
-        // Log each rejection with its reason so it appears in Metro / logcat
+        // Log each rejection with its reason so it appears in Metro / logcat.
+        // Capture to Sentry only on the final attempt (attempt >= 10 means
+        // the outbox will quarantine the row after applyAcks) so retries
+        // don't flood the error stream.
         for (const rej of rejected) {
           const row = rows.find((r) => r.event_id === rej.id.toString());
           const payload = row ? JSON.parse(row.payload) as AttendanceEventIn : null;
@@ -131,6 +137,11 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
             ` reason=${rej.reason ?? 'none'}` +
             ` attempt=${payload?.attempt ?? '?'}`,
           );
+          // Report to Sentry only on what will become a quarantine (attempt ≥ 9,
+          // the outbox quarantines at 10). No student IDs — just reason + batchId.
+          if ((payload?.attempt ?? 0) >= 9 && rej.reason) {
+            captureQuarantinedMark(rej.reason, payload?.batchId ?? null);
+          }
         }
 
         // Collect batch IDs from rejected events so caller can decide whether
@@ -277,7 +288,10 @@ async function drainSessionEndOutbox(): Promise<number> {
         await markSessionEndTransientRetry(row);
       }
       else if (isTransientSyncError(err)) await markSessionEndTransientRetry(row);
-      else                                 await markSessionEndFailed(row);
+      else {
+        await markSessionEndFailed(row);
+        if ((row.attempts + 1) >= 9) captureSessionEndFailed(row.batch_id, row.ist_day);
+      }
     }
   }
   return uploaded;
@@ -307,7 +321,11 @@ async function drainSessionStartOutbox(): Promise<number> {
         await markSessionStartTransientRetry(row);
       }
       else if (isTransientSyncError(err)) await markSessionStartTransientRetry(row);
-      else                                 await markSessionStartFailed(row);
+      else {
+        await markSessionStartFailed(row);
+        // Report to Sentry if this will become a quarantine.
+        if ((row.attempts + 1) >= 9) captureSessionStartFailed(row.batch_id, row.ist_day);
+      }
     }
   }
   return uploaded;

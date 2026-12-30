@@ -2,6 +2,7 @@ using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Sentry;
 using Timely.Api.Admin;
 using Timely.Api.Attendance;
 using Timely.Api.Auth;
@@ -13,6 +14,34 @@ using Timely.Api.Sync;
 using Timely.Api.Workers;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// ── Sentry ───────────────────────────────────────────────────────────────────
+// DSN is read from Sentry__Dsn env var. When absent (dev) Sentry is a no-op.
+// Never put the DSN in appsettings.json or any committed file.
+var sentryDsn = builder.Configuration["Sentry:Dsn"] ?? string.Empty;
+builder.WebHost.UseSentry(o =>
+{
+    o.Dsn = sentryDsn;
+    o.Environment = builder.Environment.EnvironmentName;
+    o.TracesSampleRate = builder.Environment.IsProduction() ? 0.1 : 1.0;
+    // Keep request bodies small in error reports — bodies may contain credentials.
+    o.MaxRequestBodySize = Sentry.Extensibility.RequestSize.None;
+    // Keep breadcrumb volume manageable.
+    o.MaxBreadcrumbs = 20;
+    // Don't capture PII (IP addresses, user emails).
+    o.SendDefaultPii = false;
+
+    // Scrub events that contain both "token" and "password" strings.
+    // Belt-and-suspenders guard on top of SendDefaultPii=false.
+    o.SetBeforeSend((e, _) =>
+    {
+        var msg = e.Message?.Message ?? string.Empty;
+        if (msg.Contains("token", StringComparison.OrdinalIgnoreCase)
+            && msg.Contains("password", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return e;
+    });
+});
 
 // Allow multipart form uploads up to 20 MB (15 MB image + multipart overhead).
 // This covers the photo upload endpoint which uses FormData from React Native.
@@ -154,6 +183,23 @@ builder.Services.ConfigureHttpJsonOptions(o =>
 var app = builder.Build();
 
 app.UseCors();
+
+// ── X-Request-ID ─────────────────────────────────────────────────────────────
+// App sends X-Request-ID on every request (see app/src/api/client.ts).
+// Echo it on the response and attach it to the active Sentry transaction so
+// every error can be correlated to the specific mobile request.
+app.Use(async (ctx, next) =>
+{
+    var reqId = ctx.Request.Headers["X-Request-ID"].FirstOrDefault();
+    if (!string.IsNullOrEmpty(reqId))
+    {
+        ctx.Response.Headers["X-Request-ID"] = reqId;
+        SentrySdk.ConfigureScope(s => s.SetTag("request_id", reqId));
+    }
+    await next(ctx);
+});
+
+app.UseSentryTracing();
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -165,6 +211,19 @@ app.MapPhotoEndpoints();
 app.MapDeviceTokenEndpoints();
 app.MapAdminEndpoints();
 app.MapHealthChecks("/health");
+
+// ── Sentry test endpoint (dev / staging only) ────────────────────────────────
+// Hit GET /sentry-test to verify the DSN and event pipeline.
+// Disabled unless Sentry:EnableTestEndpoint=true (never set in production).
+if (builder.Configuration.GetValue<bool>("Sentry:EnableTestEndpoint"))
+{
+    app.MapGet("/sentry-test", () =>
+    {
+        SentrySdk.CaptureMessage("Timely API Sentry test — if you see this, the DSN works.",
+            SentryLevel.Info);
+        throw new InvalidOperationException("Timely API: intentional test error for Sentry — ignore.");
+    }).WithTags("sentry");
+}
 
 // Auto-seed: runs on startup when Seed:Enabled is not explicitly "false".
 // Seed.RunAsync is idempotent — it checks for existing data before inserting

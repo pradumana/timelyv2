@@ -3,6 +3,7 @@ import { StyleSheet, Text, View, ActivityIndicator } from 'react-native';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Sentry from '@sentry/react-native';
 import { ensureSchedulerRegistered } from '../src/sync/scheduler';
 import { drainOutbox, refreshTodayCache } from '../src/sync/engine';
 import { fullSync } from '../src/sync/reference';
@@ -16,6 +17,11 @@ import { getActiveUrl } from '../src/server/profiles';
 import { setCurrentApiUrl } from '../src/api/config';
 import { updateClientBaseUrl } from '../src/api/client';
 import { useOtaUpdate } from '../src/hooks/useOtaUpdate';
+import { initSentry, setSentryUser, clearSentryUser } from '../src/lib/sentry';
+
+// Initialise Sentry once at module load time.
+// When EXPO_PUBLIC_SENTRY_DSN is unset (local dev without a DSN), initSentry is a no-op.
+initSentry();
 
 function SplashScreen() {
   return (
@@ -79,6 +85,13 @@ function AppShell() {
   const prevAuthRef = useRef(false);
   useEffect(() => {
     if (authenticated && !prevAuthRef.current) {
+      // Set Sentry user context immediately on login.
+      // We read the user from useSession which decodes the JWT claims — no PII.
+      import('../src/auth/session').then(({ session: s }) => {
+        const u = s.snapshot.user;
+        if (u) setSentryUser(u.userId, u.role);
+      }).catch(() => undefined);
+
       void (async () => {
         try {
           // Check whether SQLite already has data for this user.
@@ -108,6 +121,8 @@ function AppShell() {
       })();
     }
     prevAuthRef.current = authenticated;
+    // Clear Sentry user on logout.
+    if (!authenticated && prevAuthRef.current) clearSentryUser();
   }, [authenticated]);
 
   useEffect(() => {
@@ -149,11 +164,21 @@ function AppShell() {
 
 export default function RootLayout() {
   return (
-    <ErrorBoundary>
-      <SafeAreaProvider>
-        <AppShell />
-      </SafeAreaProvider>
-    </ErrorBoundary>
+    <Sentry.ErrorBoundary
+      fallback={({ error, resetError }) => (
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <Text style={{ fontSize: 16, fontWeight: '600', marginBottom: 8 }}>Something went wrong</Text>
+          <Text style={{ color: '#6b7280', marginBottom: 16 }}>{String((error as Error | null)?.message ?? '')}</Text>
+          <Text onPress={resetError} style={{ color: '#2563eb', fontWeight: '600' }}>Try again</Text>
+        </View>
+      )}
+    >
+      <ErrorBoundary>
+        <SafeAreaProvider>
+          <AppShell />
+        </SafeAreaProvider>
+      </ErrorBoundary>
+    </Sentry.ErrorBoundary>
   );
 }
 
