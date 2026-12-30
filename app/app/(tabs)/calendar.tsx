@@ -156,6 +156,7 @@ type HistItem =
       kind: 'row'; key: string; name: string; memberId: string;
       timeLabel: string; statusLabel: string; statusColor: string;
       msLabel: string | null; msColor: string;
+      pct: number | null; missingCheckout: boolean;
     };
 
 const HistHeaderItem = memo(function HistHeaderItem({
@@ -183,6 +184,16 @@ const HistRowItem = memo(function HistRowItem({
           {item.msLabel && (
             <View style={[styles.miniTag, { backgroundColor: item.msColor }]}>
               <Text style={styles.miniTagTxt}>{item.msLabel}</Text>
+            </View>
+          )}
+          {item.pct !== null && (
+            <View style={styles.lateTag}>
+              <Text style={styles.lateTxt}>{item.pct}%</Text>
+            </View>
+          )}
+          {item.missingCheckout && (
+            <View style={[styles.lateTag, { backgroundColor: '#ede9fe' }]}>
+              <Text style={[styles.lateTxt, { color: '#6d28d9' }]}>No check-out</Text>
             </View>
           )}
         </View>
@@ -241,6 +252,11 @@ export default function CalendarScreen() {
       setTodayBatch(batch.name);
 
       const today   = istDayKey(utcNowIso());
+      // Server rule: late is measured from the SCHEDULED class start when the
+      // batch has a timetable; the session start is only the fallback.
+      const schedStartIso = batch.scheduledStartTime
+        ? `${today}T${batch.scheduledStartTime}:00+05:30`
+        : null;
       // Bug 4: include all members but filter dropouts from counts
       const members = cached.members.filter((m) => m.batchId === batch.id);
       const ids     = members.map((m) => m.id);
@@ -258,9 +274,10 @@ export default function CalendarScreen() {
         const ps     = states.get(m.id);
         const inTime = ps?.punchInTime ?? null;
         let lateMin: number | null = null;
-        if (inTime && start) {
-          const diff = (new Date(inTime).getTime() - new Date(start).getTime()) / 60_000;
-          if (diff > 15) lateMin = Math.round(diff - 15);
+        const lateFromIso = schedStartIso ?? start;
+        if (inTime && lateFromIso) {
+          const diff = (new Date(inTime).getTime() - new Date(lateFromIso).getTime()) / 60_000;
+          if (diff > 15) lateMin = Math.floor(diff);
         }
         // present = has a punch_in (with or without punch_out)
         // unmarked during live session, absent after end
@@ -373,6 +390,9 @@ export default function CalendarScreen() {
           statusColor: sColor,
           msLabel: memberStatusLabel(r.memberStatus ?? member?.status),
           msColor: memberStatusColor(r.memberStatus ?? member?.status),
+          // Server-computed rule values — same numbers the admin report shows.
+          pct: r.attendanceStatus === 'absent' ? 0 : (r.percentage ?? null),
+          missingCheckout: r.missingCheckout ?? false,
         });
       }
     }

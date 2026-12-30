@@ -19,6 +19,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<DeviceToken> DeviceTokens => Set<DeviceToken>();
     public DbSet<SessionEnd> SessionEnds => Set<SessionEnd>();
     public DbSet<SessionStart> SessionStarts => Set<SessionStart>();
+    public DbSet<AttendanceCorrection> AttendanceCorrections => Set<AttendanceCorrection>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -137,6 +138,14 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.HasIndex(x => new { x.TenantId, x.BatchId, x.IstDay }).IsUnique();
             // For AutoCloseFinalisedSessionsAsync: find all open past sessions efficiently.
             e.HasIndex(x => new { x.TenantId, x.IstDay });
+        });
+
+        b.Entity<AttendanceCorrection>(e =>
+        {
+            // Edit history is append-only; the index serves the per-member-day
+            // history lookup used by the admin dashboard.
+            e.HasIndex(x => new { x.TenantId, x.MemberId, x.Day });
+            e.Property(x => x.Reason).HasMaxLength(256);
         });
     }
 

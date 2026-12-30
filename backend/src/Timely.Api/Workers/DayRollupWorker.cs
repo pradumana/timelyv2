@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Timely.Api.Attendance;
 using Timely.Api.Data;
 using Timely.Api.Domain;
 using Timely.Api.Infra;
@@ -93,67 +94,15 @@ public sealed class DayRollupWorker(
         var now = clock.UtcNow;
         foreach (var entry in entries.DistinctBy(e => (e.TenantId, e.MemberId, e.Day)))
         {
-            var tenantId = entry.TenantId;
-            var memberId = entry.MemberId;
-            var day      = entry.Day;
-
-            var agg = await db.AttendanceEvents
-                .Where(e => e.TenantId == tenantId
-                    && (e.MemberId == memberId || e.UserId == memberId)
-                    && e.ServerDay == day)
-                .GroupBy(_ => 1)
-                .Select(g => new
-                {
-                    FirstIn  = g.Where(e => e.Kind == "punch_in") .Min(e => (DateTime?)e.ServerTimestamp),
-                    LastOut  = g.Where(e => e.Kind == "punch_out").Max(e => (DateTime?)e.ServerTimestamp),
-                })
-                .FirstOrDefaultAsync(ct);
-
-            // Look up the batch for this member so we can check session_ends.
-            var batchId = await db.Members
-                .Where(m => m.TenantId == tenantId && m.Id == memberId)
-                .Select(m => (Guid?)m.BatchId)
-                .FirstOrDefaultAsync(ct);
-
-            var sessionEnded = batchId.HasValue && await db.SessionEnds
-                .AnyAsync(s => s.TenantId == tenantId
-                    && s.BatchId == batchId.Value
-                    && s.IstDay == day, ct);
-
-            // present  = has In mark (with or without Out)
-            // partial  = has In but no Out, AND session has ended (Out was truly missed)
-            // absent   = no In mark at all
-            var status = agg switch
-            {
-                { FirstIn: not null, LastOut: not null } => "present",
-                { FirstIn: not null } when sessionEnded  => "partial",
-                { FirstIn: not null }                    => "present",
-                _                                        => "absent",
-            };
+            var day = await ComputeMemberDayAsync(db, clock, entry.TenantId, entry.MemberId, entry.Day, now, ct);
 
             var existing = await db.AttendanceDays
-                .FindAsync([tenantId, memberId, day], ct);
+                .FindAsync([entry.TenantId, entry.MemberId, entry.Day], ct);
 
             if (existing is null)
-            {
-                db.AttendanceDays.Add(new AttendanceDay
-                {
-                    TenantId  = tenantId,
-                    MemberId  = memberId,
-                    Day       = day,
-                    FirstIn   = agg?.FirstIn,
-                    LastOut   = agg?.LastOut,
-                    Status    = status,
-                    UpdatedAt = now,
-                });
-            }
+                db.AttendanceDays.Add(day);
             else
-            {
-                existing.FirstIn   = agg?.FirstIn;
-                existing.LastOut   = agg?.LastOut;
-                existing.Status    = status;
-                existing.UpdatedAt = now;
-            }
+                CopyInto(existing, day);
         }
 
         await db.SaveChangesAsync(ct);
@@ -180,6 +129,158 @@ public sealed class DayRollupWorker(
         public Guid TenantId  { get; set; }
         public Guid MemberId  { get; set; }
         public DateOnly Day   { get; set; }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Per-member-day computation — the ONLY place the attendance rule runs for
+    // normal data flow. Also called by admin corrections and by tests so the
+    // app, the admin report, and the test suite can never drift apart.
+    //
+    // Real tap times: FirstIn / LastOut store the device-clock timestamps of
+    // the earliest punch_in and the latest punch_out — exactly what the trainer
+    // saw on the phone. Two offline phones marking the same student collapse
+    // to the earliest In and the latest Out for that day.
+    // ──────────────────────────────────────────────────────────────────────────
+    public static async Task<AttendanceDay> ComputeMemberDayAsync(
+        AppDbContext db, IClock clock,
+        Guid tenantId, Guid memberId, DateOnly day,
+        DateTime? nowUtc = null, CancellationToken ct = default)
+    {
+        var now = nowUtc ?? clock.UtcNow;
+
+        // Arrival / departure from the event log — client timestamps first
+        // (the real tap), server timestamps only as a fallback for legacy rows
+        // whose client clock was never trustworthy.
+        var agg = await db.AttendanceEvents
+            .Where(e => e.TenantId == tenantId
+                && (e.MemberId == memberId || e.UserId == memberId)
+                && e.ServerDay == day)
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                ArrivalClient = g.Where(e => e.Kind == "punch_in").Min(e => (DateTime?)e.ClientTimestamp),
+                ArrivalServer = g.Where(e => e.Kind == "punch_in").Min(e => (DateTime?)e.ServerTimestamp),
+                DepartureClient = g.Where(e => e.Kind == "punch_out").Max(e => (DateTime?)e.ClientTimestamp),
+                DepartureServer = g.Where(e => e.Kind == "punch_out").Max(e => (DateTime?)e.ServerTimestamp),
+            })
+            .FirstOrDefaultAsync(ct);
+
+        var batchId = await db.Members
+            .Where(m => m.TenantId == tenantId && m.Id == memberId)
+            .Select(m => (Guid?)m.BatchId)
+            .FirstOrDefaultAsync(ct);
+
+        // Class window, in priority order:
+        //   1. timetable snapshot captured when the session started (immune to
+        //      later timetable edits),
+        //   2. the batch's CURRENT timetable (session-start row missing),
+        //   3. the session's own start/end times (no timetable at all),
+        //   4. nothing — the arrival defines the day (full credit).
+        DateTime? schedStart = null, schedEnd = null;
+        DateTime? sessionStart = null, sessionEnd = null;
+        if (batchId.HasValue)
+        {
+            (schedStart, schedEnd, sessionStart, sessionEnd) =
+                await ResolveWindowAsync(db, tenantId, batchId.Value, day, ct);
+        }
+
+        var calc = AttendancePercentage.Compute(new AttendancePercentage.Input(
+            ScheduledStartUtc: schedStart,
+            ScheduledEndUtc: schedEnd,
+            SessionStartUtc: sessionStart,
+            SessionEndUtc: sessionEnd,
+            ArrivalUtc: agg?.ArrivalClient ?? agg?.ArrivalServer,
+            DepartureUtc: agg?.DepartureClient ?? agg?.DepartureServer));
+
+        // Status stays present/absent for the app; "partial" is kept for rows
+        // where the Out mark was genuinely missed — surfaced additionally via
+        // the MissingCheckout flag so the admin report can list them.
+        var status = calc.Absent ? "absent"
+            : calc.MissingCheckout ? "partial"
+            : "present";
+
+        return new AttendanceDay
+        {
+            TenantId = tenantId,
+            MemberId = memberId,
+            Day = day,
+            FirstIn = agg?.ArrivalClient ?? agg?.ArrivalServer,
+            LastOut = agg?.DepartureClient ?? agg?.DepartureServer,
+            Status = status,
+            UpdatedAt = now,
+            ScheduledStartUtc = calc.EffectiveStartUtc,
+            ScheduledEndUtc = calc.EffectiveEndUtc,
+            LateMinutes = calc.LateMinutes,
+            EarlyLeaveMinutes = calc.EarlyLeaveMinutes,
+            CountedMinutes = calc.CountedMinutes,
+            Percentage = calc.Percentage,
+            MissingCheckout = calc.MissingCheckout,
+        };
+    }
+
+    /// <summary>Copies computed values onto an existing row (admin correction recompute).</summary>
+    public static void CopyInto(AttendanceDay target, AttendanceDay source)
+    {
+        target.FirstIn = source.FirstIn;
+        target.LastOut = source.LastOut;
+        target.Status = source.Status;
+        target.ScheduledStartUtc = source.ScheduledStartUtc;
+        target.ScheduledEndUtc = source.ScheduledEndUtc;
+        target.LateMinutes = source.LateMinutes;
+        target.EarlyLeaveMinutes = source.EarlyLeaveMinutes;
+        target.CountedMinutes = source.CountedMinutes;
+        target.Percentage = source.Percentage;
+        target.MissingCheckout = source.MissingCheckout;
+        target.UpdatedAt = source.UpdatedAt;
+    }
+
+    /// <summary>
+    /// Resolves the class window for a batch on an IST day, in priority order:
+    ///   1. timetable snapshot captured when the session started (immune to
+    ///      later timetable edits — a timetable change never rewrites a past day),
+    ///   2. the batch's CURRENT timetable (session-start row missing),
+    ///   3. the session's own start/end times (no timetable at all).
+    /// Shared by the rollup worker and admin corrections so both see the
+    /// identical window for the same member-day.
+    /// </summary>
+    public static async Task<(DateTime? ScheduledStart, DateTime? ScheduledEnd,
+                                 DateTime? SessionStart, DateTime? SessionEnd)> ResolveWindowAsync(
+        AppDbContext db, Guid tenantId, Guid batchId, DateOnly day, CancellationToken ct = default)
+    {
+        DateTime? schedStart = null, schedEnd = null;
+        DateTime? sessionStart = null, sessionEnd = null;
+
+        var startRow = await db.SessionStarts
+            .Where(s => s.TenantId == tenantId && s.BatchId == batchId && s.IstDay == day)
+            .Select(s => new { s.ScheduledStartUtc, s.ScheduledEndUtc, s.ClientStartedAt })
+            .FirstOrDefaultAsync(ct);
+        if (startRow is not null)
+        {
+            schedStart = startRow.ScheduledStartUtc;
+            schedEnd   = startRow.ScheduledEndUtc;
+            sessionStart = startRow.ClientStartedAt;
+        }
+
+        if (schedStart is null || schedEnd is null)
+        {
+            var sched = await db.Batches
+                .Where(b => b.TenantId == tenantId && b.Id == batchId)
+                .Select(b => new { b.ScheduledStartTime, b.ScheduledEndTime })
+                .FirstOrDefaultAsync(ct);
+            if (sched is not null)
+            {
+                schedStart ??= SessionEndpoints.ToUtcForIstDay(day, sched.ScheduledStartTime);
+                schedEnd   ??= SessionEndpoints.ToUtcForIstDay(day, sched.ScheduledEndTime);
+            }
+        }
+
+        var endRow = await db.SessionEnds
+            .Where(s => s.TenantId == tenantId && s.BatchId == batchId && s.IstDay == day)
+            .Select(s => new { OfficialEnd = s.ClientEndedAt ?? s.EndedAt })
+            .FirstOrDefaultAsync(ct);
+        sessionEnd = endRow?.OfficialEnd;
+
+        return (schedStart, schedEnd, sessionStart, sessionEnd);
     }
 
     // ──────────────────────────────────────────────────────────────────────────

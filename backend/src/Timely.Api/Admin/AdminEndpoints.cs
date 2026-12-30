@@ -1,8 +1,10 @@
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
+using Timely.Api.Attendance;
 using Timely.Api.Data;
 using Timely.Api.Domain;
 using Timely.Api.Infra;
+using Timely.Api.Workers;
 
 namespace Timely.Api.Admin;
 
@@ -10,10 +12,21 @@ namespace Timely.Api.Admin;
 public sealed record UserSummary(Guid Id, string EmployeeCode, string FullName, string Role, DateTime CreatedAt);
 public sealed record CreateUserRequest(string? EmployeeCode, string? FullName, string? Role, string? Password);
 public sealed record AttendanceSummary(Guid MemberId, string MemberCode, string FirstName, string? LastName,
-    DateOnly Day, string Status, DateTime? FirstIn, DateTime? LastOut);
+    DateOnly Day, string Status, DateTime? FirstIn, DateTime? LastOut,
+    double Percentage = 0, int LateMinutes = 0, int EarlyLeaveMinutes = 0, int CountedMinutes = 0,
+    bool MissingCheckout = false, DateTime? ScheduledStartUtc = null, DateTime? ScheduledEndUtc = null);
 public sealed record AttendanceReport(IReadOnlyList<AttendanceSummary> Rows, int Page, int PageSize, int Total);
 public sealed record CorrectionRequest(Guid EventId, string? Reason);
 public sealed record CorrectedDay(Guid MemberId, DateOnly Day, string OldStatus, string NewStatus);
+
+// ── Admin time correction with edit history ───────────────────────────────────
+public sealed record CorrectTimesRequest(Guid? MemberId, DateOnly? Day,
+    DateTime? FirstIn, DateTime? LastOut, string? Reason);
+public sealed record CorrectTimesResponse(Guid MemberId, DateOnly Day, string Status,
+    double Percentage, int LateMinutes, int EarlyLeaveMinutes, int CountedMinutes, bool MissingCheckout);
+public sealed record CorrectionHistoryRow(Guid MemberId, DateOnly Day, Guid ActorUserId,
+    DateTime? OldFirstIn, DateTime? NewFirstIn, DateTime? OldLastOut, DateTime? NewLastOut,
+    double OldPercentage, double NewPercentage, string? Reason, DateTime CreatedAt);
 
 public sealed record BatchRef(Guid Id, string Code, string Name);
 public sealed record TrainerSummary(Guid Id, string EmployeeCode, string FullName, DateTime CreatedAt,
@@ -529,7 +542,9 @@ public static class AdminEndpoints
                 .Skip((p - 1) * size).Take(size)
                 .Select(x => new AttendanceSummary(
                     x.m.Id, x.m.Code, x.m.FirstName, x.m.LastName,
-                    x.d.Day, x.d.Status, x.d.FirstIn, x.d.LastOut))
+                    x.d.Day, x.d.Status, x.d.FirstIn, x.d.LastOut,
+                    x.d.Percentage, x.d.LateMinutes, x.d.EarlyLeaveMinutes, x.d.CountedMinutes,
+                    x.d.MissingCheckout, x.d.ScheduledStartUtc, x.d.ScheduledEndUtc))
                 .ToListAsync(ct);
 
             return Results.Ok(new AttendanceReport(rows, p, size, total));
@@ -563,6 +578,103 @@ public static class AdminEndpoints
             evt.Reason = req.Reason;
             await db.SaveChangesAsync(ct);
             return Results.Ok(new CorrectedDay(day.MemberId, day.Day, oldStatus, day.Status));
+        });
+
+        // ── Admin time correction with edit history ──────────────────────────────
+        // POST /v1/admin/attendance/correct-times
+        //   { memberId, day, firstIn?, lastOut?, reason? }
+        // Applies the admin-supplied times to the member-day row (only fields
+        // present in the request change), recomputes the attendance rule from
+        // the SAME scheduled window the rollup used, and appends an immutable
+        // edit-history row capturing old → new times and old → new percentage.
+        group.MapPost("/attendance/correct-times", async (CorrectTimesRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var actorId  = Guid.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier)
+                ?? principal.FindFirstValue("sub")
+                ?? throw new InvalidOperationException("missing sub claim"));
+
+            if (req?.MemberId is not { } memberId || memberId == Guid.Empty)
+                return Results.BadRequest(new { error = "memberId is required" });
+            if (req.Day is not { } day)
+                return Results.BadRequest(new { error = "day is required" });
+            if (req.FirstIn is null && req.LastOut is null)
+                return Results.BadRequest(new { error = "at least one of firstIn or lastOut is required" });
+
+            var member = await db.Members
+                .Where(m => m.TenantId == tenantId && m.Id == memberId)
+                .Select(m => new { m.BatchId })
+                .SingleOrDefaultAsync(ct);
+            if (member is null) return Results.NotFound(new { error = "member not found" });
+
+            var row = await db.AttendanceDays.FindAsync([tenantId, memberId, day], ct);
+            if (row is null) return Results.NotFound(new { error = "no attendance record for this member-day" });
+
+            var oldFirstIn = row.FirstIn;
+            var oldLastOut = row.LastOut;
+            var oldPct     = row.Percentage;
+
+            if (req.FirstIn.HasValue)  row.FirstIn = SessionEndpoints.NormalizeUtc(req.FirstIn.Value);
+            if (req.LastOut.HasValue)  row.LastOut = SessionEndpoints.NormalizeUtc(req.LastOut.Value);
+
+            // Recompute from the same class window the rollup worker used.
+            var (schedStart, schedEnd, sessionStart, sessionEnd) =
+                await DayRollupWorker.ResolveWindowAsync(db, tenantId, member.BatchId, day, ct);
+
+            var calc = AttendancePercentage.Compute(new AttendancePercentage.Input(
+                schedStart, schedEnd, sessionStart, sessionEnd, row.FirstIn, row.LastOut));
+
+            row.Status            = "corrected";
+            row.ScheduledStartUtc = calc.EffectiveStartUtc;
+            row.ScheduledEndUtc   = calc.EffectiveEndUtc;
+            row.LateMinutes       = calc.LateMinutes;
+            row.EarlyLeaveMinutes = calc.EarlyLeaveMinutes;
+            row.CountedMinutes    = calc.CountedMinutes;
+            row.Percentage        = calc.Percentage;
+            row.MissingCheckout   = calc.MissingCheckout;
+            row.UpdatedAt         = clock.UtcNow;
+
+            db.AttendanceCorrections.Add(new AttendanceCorrection
+            {
+                TenantId   = tenantId,
+                MemberId   = memberId,
+                Day        = day,
+                ActorUserId= actorId,
+                OldFirstIn = oldFirstIn,
+                NewFirstIn = row.FirstIn,
+                OldLastOut = oldLastOut,
+                NewLastOut = row.LastOut,
+                OldPercentage = oldPct,
+                NewPercentage = calc.Percentage,
+                Reason     = string.IsNullOrWhiteSpace(req.Reason) ? null : req.Reason.Trim(),
+                CreatedAt  = clock.UtcNow,
+            });
+            await db.SaveChangesAsync(ct);
+
+            return Results.Ok(new CorrectTimesResponse(memberId, day, row.Status,
+                row.Percentage, row.LateMinutes, row.EarlyLeaveMinutes, row.CountedMinutes, row.MissingCheckout));
+        });
+
+        // Edit history for a member-day (or a whole member / whole tenant-day slice).
+        // Append-only rows ordered newest-first, capped at 200 per response.
+        group.MapGet("/attendance/corrections", async (ClaimsPrincipal principal, AppDbContext db,
+            Guid? memberId, DateOnly? day, int? limit, CancellationToken ct) =>
+        {
+            var tenantId = GetTenantId(principal);
+            var cap = Math.Clamp(limit ?? 100, 1, 200);
+            var q = db.AttendanceCorrections.Where(c => c.TenantId == tenantId);
+            if (memberId.HasValue) q = q.Where(c => c.MemberId == memberId.Value);
+            if (day.HasValue)      q = q.Where(c => c.Day == day.Value);
+            var rows = await q
+                .OrderByDescending(c => c.Id)
+                .Take(cap)
+                .Select(c => new CorrectionHistoryRow(
+                    c.MemberId, c.Day, c.ActorUserId,
+                    c.OldFirstIn, c.NewFirstIn, c.OldLastOut, c.NewLastOut,
+                    c.OldPercentage, c.NewPercentage, c.Reason, c.CreatedAt))
+                .ToListAsync(ct);
+            return Results.Ok(rows);
         });
 
         // ── Sync audit overview ──────────────────────────────────────────────────

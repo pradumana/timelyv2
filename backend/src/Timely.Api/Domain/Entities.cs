@@ -125,7 +125,13 @@ public sealed class AttendanceEvent
     public bool IsClockSuspicious { get; set; }
 }
 
-/// <summary>Materialized daily state maintained by the rollup worker.</summary>
+/// <summary>
+/// Materialized daily state maintained by the rollup worker.
+///
+/// FirstIn / LastOut keep the REAL tap times (device clock / client timestamps)
+/// — the times the trainer saw. The counted time and percentage are stored
+/// separately and are the only values used for attendance-% reporting.
+/// </summary>
 public sealed class AttendanceDay
 {
     public Guid TenantId { get; set; }
@@ -136,6 +142,44 @@ public sealed class AttendanceDay
     /// <summary>present | absent | partial | corrected</summary>
     public required string Status { get; set; }
     public DateTime UpdatedAt { get; set; }
+
+    // ── Attendance rule (computed server-side, shown identically in app + admin) ──
+    /// <summary>Scheduled class start used for this day's computation (UTC). Null = no timetable.</summary>
+    public DateTime? ScheduledStartUtc { get; set; }
+    /// <summary>Scheduled class end used for this day's computation (UTC). Null = no timetable.</summary>
+    public DateTime? ScheduledEndUtc { get; set; }
+    /// <summary>Whole minutes late after the 15-minute grace window (0 = on time).</summary>
+    public int LateMinutes { get; set; }
+    /// <summary>Whole minutes the student left before the scheduled end.</summary>
+    public int EarlyLeaveMinutes { get; set; }
+    /// <summary>Scheduled minutes minus late minus early-leave, clamped to 0..scheduled.</summary>
+    public int CountedMinutes { get; set; }
+    /// <summary>0–100, rounded to 2 decimals. Absent days store 0.</summary>
+    public double Percentage { get; set; }
+    /// <summary>True when the student has an In mark but no Out mark — full time till end, flagged for admin.</summary>
+    public bool MissingCheckout { get; set; }
+}
+
+/// <summary>
+/// Append-only edit history for admin attendance corrections.
+/// One row per correction; nothing is ever updated or deleted here.
+/// </summary>
+public sealed class AttendanceCorrection
+{
+    public long Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid MemberId { get; set; }
+    public DateOnly Day { get; set; }
+    /// <summary>Admin user who made the change (from token).</summary>
+    public Guid ActorUserId { get; set; }
+    public DateTime? OldFirstIn { get; set; }
+    public DateTime? NewFirstIn { get; set; }
+    public DateTime? OldLastOut { get; set; }
+    public DateTime? NewLastOut { get; set; }
+    public double OldPercentage { get; set; }
+    public double NewPercentage { get; set; }
+    public string? Reason { get; set; }
+    public DateTime CreatedAt { get; set; }
 }
 
 /// <summary>Append-only sync audit trail. Never deleted, only queried.</summary>

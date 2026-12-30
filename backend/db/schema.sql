@@ -119,6 +119,92 @@ CREATE TABLE IF NOT EXISTS attendance_days (
 CREATE INDEX IF NOT EXISTS ix_attendance_days_member_day ON attendance_days (tenant_id, member_id, day);
 CREATE INDEX IF NOT EXISTS ix_attendance_days_tenant_day ON attendance_days (tenant_id, day);
 
+-- Attendance rule columns: the server computes counted time and percentage;
+-- first_in / last_out keep the real device tap times for display and audit.
+ALTER TABLE attendance_days ADD COLUMN IF NOT EXISTS scheduled_start_utc timestamptz;
+ALTER TABLE attendance_days ADD COLUMN IF NOT EXISTS scheduled_end_utc   timestamptz;
+ALTER TABLE attendance_days ADD COLUMN IF NOT EXISTS late_minutes        int NOT NULL DEFAULT 0;
+ALTER TABLE attendance_days ADD COLUMN IF NOT EXISTS early_leave_minutes int NOT NULL DEFAULT 0;
+ALTER TABLE attendance_days ADD COLUMN IF NOT EXISTS counted_minutes     int NOT NULL DEFAULT 0;
+ALTER TABLE attendance_days ADD COLUMN IF NOT EXISTS percentage          double precision NOT NULL DEFAULT 0;
+ALTER TABLE attendance_days ADD COLUMN IF NOT EXISTS missing_checkout    boolean NOT NULL DEFAULT false;
+
+-- Append-only edit history for admin attendance corrections.
+CREATE TABLE IF NOT EXISTS attendance_corrections (
+  id            bigserial PRIMARY KEY,
+  tenant_id     uuid NOT NULL,
+  member_id     uuid NOT NULL,
+  day           date NOT NULL,
+  actor_user_id uuid NOT NULL,
+  old_first_in  timestamptz,
+  new_first_in  timestamptz,
+  old_last_out  timestamptz,
+  new_last_out  timestamptz,
+  old_percentage double precision NOT NULL DEFAULT 0,
+  new_percentage double precision NOT NULL DEFAULT 0,
+  reason        varchar(256),
+  created_at    timestamptz NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_attendance_corrections_member_day
+  ON attendance_corrections (tenant_id, member_id, day);
+
+-- ── Session start/end (change-4 parity — tables previously missing here) ─────
+CREATE TABLE IF NOT EXISTS session_starts (
+  id                  uuid PRIMARY KEY,
+  tenant_id           uuid NOT NULL REFERENCES tenants(id),
+  user_id             uuid NOT NULL REFERENCES users(id),
+  batch_id            uuid NOT NULL REFERENCES batches(id),
+  ist_day             date NOT NULL,
+  client_started_at   timestamptz NOT NULL,
+  server_received_at  timestamptz NOT NULL,
+  clock_drift_seconds int NOT NULL DEFAULT 0,
+  is_suspicious       boolean NOT NULL DEFAULT false,
+  scheduled_start_utc timestamptz,
+  scheduled_end_utc   timestamptz);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_session_starts_batch_day
+  ON session_starts (tenant_id, batch_id, ist_day);
+CREATE INDEX IF NOT EXISTS ix_session_starts_tenant_day
+  ON session_starts (tenant_id, ist_day);
+
+CREATE TABLE IF NOT EXISTS session_ends (
+  id                  uuid PRIMARY KEY,
+  tenant_id           uuid NOT NULL REFERENCES tenants(id),
+  user_id             uuid NOT NULL REFERENCES users(id),
+  batch_id            uuid NOT NULL REFERENCES batches(id),
+  ist_day             date NOT NULL,
+  ended_at            timestamptz NOT NULL,
+  client_ended_at     timestamptz,
+  server_received_at  timestamptz NOT NULL,
+  clock_drift_seconds int NOT NULL DEFAULT 0,
+  is_suspicious       boolean NOT NULL DEFAULT false);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_session_ends_trainer_batch_day
+  ON session_ends (tenant_id, user_id, batch_id, ist_day);
+CREATE INDEX IF NOT EXISTS ix_session_ends_batch_day
+  ON session_ends (tenant_id, batch_id, ist_day);
+
+-- Clock-error audit columns written by the ingestor (change-4 parity).
+ALTER TABLE attendance_events ADD COLUMN IF NOT EXISTS clock_drift_seconds  int NOT NULL DEFAULT 0;
+ALTER TABLE attendance_events ADD COLUMN IF NOT EXISTS is_clock_suspicious boolean NOT NULL DEFAULT false;
+
+-- Timetable columns on batches (change-4 parity).
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS scheduled_start_time time;
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS scheduled_end_time   time;
+
+ALTER TABLE session_starts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE session_ends ENABLE ROW LEVEL SECURITY;
+ALTER TABLE attendance_corrections ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS api_full_access ON session_starts;
+CREATE POLICY api_full_access ON session_starts
+  FOR ALL TO postgres, service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS api_full_access ON session_ends;
+CREATE POLICY api_full_access ON session_ends
+  FOR ALL TO postgres, service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS api_full_access ON attendance_corrections;
+CREATE POLICY api_full_access ON attendance_corrections
+  FOR ALL TO postgres, service_role USING (true) WITH CHECK (true);
+
 CREATE TABLE IF NOT EXISTS sync_audits (
   id bigserial PRIMARY KEY,
   tenant_id uuid NOT NULL,
