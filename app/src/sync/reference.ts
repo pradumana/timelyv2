@@ -52,6 +52,36 @@ export interface CachedReference {
   members: MemberDto[];
 }
 
+// ─── In-memory mirror ─────────────────────────────────────────────────────────
+// Kept in sync with SQLite after every write. React components read from this
+// synchronously — zero async wait on render. SQLite is the durable store;
+// this is just the hot read cache.
+let _mirror: CachedReference = { centers: [], batches: [], members: [] };
+let _mirrorReady = false;
+const _listeners = new Set<() => void>();
+
+/** Subscribe to reference changes. Returns unsubscribe fn. */
+export function subscribeReference(fn: () => void): () => void {
+  _listeners.add(fn);
+  return () => _listeners.delete(fn);
+}
+
+function notifyListeners() {
+  for (const fn of _listeners) fn();
+}
+
+/** Synchronous read — returns the in-memory mirror instantly. */
+export function getCachedReference(): CachedReference {
+  return _mirror;
+}
+
+/** True once the mirror has been populated from SQLite at least once. */
+export function isMirrorReady(): boolean {
+  return _mirrorReady;
+}
+
+/** Load from SQLite into the in-memory mirror. Called once on startup, then
+ *  after every network sync to keep the mirror fresh. */
 export async function loadCached(): Promise<CachedReference> {
   const db = await openDb();
   const [centers, batches, members] = await Promise.all([
@@ -81,7 +111,10 @@ export async function loadCached(): Promise<CachedReference> {
         WHERE deleted = 0`,
     ),
   ]);
-  return { centers, batches, members };
+  _mirror = { centers, batches, members };
+  _mirrorReady = true;
+  notifyListeners();
+  return _mirror;
 }
 
 /**

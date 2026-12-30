@@ -28,7 +28,7 @@ import {
   captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, GRACE_MINUTES,
   loadDays, checkScheduleWindow,
 } from '../../src/features/attendance/punch';
-import { loadCached, refreshReference } from '../../src/sync/reference';
+import { loadCached, refreshReference, getCachedReference } from '../../src/sync/reference';
 import {
   todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, recordSessionStart, voidPunchIn,
   computeAttendanceCounts, upsertServerSessionState,
@@ -447,8 +447,14 @@ export default function SessionScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
 
-  const [batch,         setBatch]         = useState<BatchDto | null>(null);
-  const [members,       setMembers]       = useState<MemberDto[]>([]);
+  // Seed from in-memory mirror synchronously — no async wait on first render.
+  const mirrorRef = getCachedReference();
+  const [batch,   setBatch]   = useState<BatchDto | null>(
+    () => mirrorRef.batches.find((x) => x.id === batchId) ?? null,
+  );
+  const [members, setMembers] = useState<MemberDto[]>(
+    () => mirrorRef.members.filter((m) => m.batchId === batchId),
+  );
   const [punchStates,   setPunchStates]   = useState<Map<string, MemberPunchState>>(new Map());
   const [sessionStart,  setSessionStart]  = useState<string | null>(null);
   const [sessionEnd,    setSessionEnd]    = useState<string | null>(null);
@@ -525,8 +531,8 @@ export default function SessionScreen() {
     setBusy(true);
     const t0 = Date.now();
     try {
-      // Show cached data immediately
-      const cached = await loadCached();
+      // Mirror already seeded synchronously; refresh states from SQLite first
+      const cached = getCachedReference();
       setBatch(cached.batches.find((x) => x.id === batchId) ?? null);
       setMembers(cached.members.filter((m) => m.batchId === batchId));
       await refreshStates(cached.members);
@@ -534,7 +540,7 @@ export default function SessionScreen() {
       try {
         // Pull fresh members, attendance, and session state from server
         await refreshReference(batchId);
-        const fresh = await loadCached();
+        const fresh = getCachedReference();
         setBatch(fresh.batches.find((x) => x.id === batchId) ?? null);
         setMembers(fresh.members.filter((m) => m.batchId === batchId));
 

@@ -3,13 +3,12 @@ import { Animated, FlatList, RefreshControl, StyleSheet, Text, View } from 'reac
 import { useFocusEffect, useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto } from '../../src/api/types';
-import { loadCached, refreshReference, fullSync } from '../../src/sync/reference';
-import { todayPunchStates, batchSessionStates, computeAttendanceCounts } from '../../src/db/outbox';
+import { getCachedReference, isMirrorReady, loadCached, fullSync, subscribeReference } from '../../src/sync/reference';
+import { todayPunchStates, batchSessionStates, computeAttendanceCounts, type MemberPunchState, type BatchSessionState } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
 import { GRACE_MINUTES } from '../../src/features/attendance/punch';
-import { refreshTodayCache } from '../../src/sync/engine';
 import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
 import SkeletonLoader from '../../src/components/SkeletonLoader';
@@ -183,21 +182,20 @@ export default function DashboardScreen() {
   const { state } = useSession();
   const { triggerSync, syncEpoch } = useSyncStatus();
 
-  const [cards,  setCards]  = useState<BatchCard[]>([]);
-  const [busy,   setBusy]   = useState(false);
-  const [online, setOnline] = useState(true);
-  const [nowMs, setNowMs] = useState(Date.now());
-  // Only tick when at least one session is live and not ended.
-  // Avoids a useMemo re-run every second when no session is active.
-  const hasLiveSession = cards.some((c) => c.sessionStart !== null && c.sessionEnd === null);
+  // ── Attendance state kept in memory — updated after every drain/mark ──────
+  // These two maps are the only async reads; they populate once on mount
+  // and refresh after sync. The render path reads them synchronously.
+  const [punchMap,   setPunchMap]   = useState<Map<string, MemberPunchState>>(new Map());
+  const [sessionMap, setSessionMap] = useState<Map<string, BatchSessionState>>(new Map());
+  const [busy,       setBusy]       = useState(false);
+  const [online,     setOnline]     = useState(true);
+
+  // ── Reference mirror — subscribe so we re-render when members/batches change
+  const [, forceReferenceUpdate] = useState(0);
   useEffect(() => {
-    if (!hasLiveSession) return;
-    const id = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [hasLiveSession]);
-  useEffect(() => {
-    const unsub = NetInfo.addEventListener((s) => setOnline(s.isConnected === true && s.isInternetReachable !== false));
-    return unsub;
+    // If the mirror isn't loaded yet, kick off a loadCached to populate it.
+    if (!isMirrorReady()) { void loadCached(); }
+    return subscribeReference(() => forceReferenceUpdate(n => n + 1));
   }, []);
 
   const assignedIds = useMemo((): Set<string> | null => {
@@ -205,123 +203,105 @@ export default function DashboardScreen() {
     return ids == null ? null : new Set(ids);
   }, [state.user]);
 
-  // Build batch cards from local SQLite — always fast, no network needed.
-  // Uses two bulk queries (all members + all session states) instead of
-  // N per-batch round-trips, so a 10-batch screen is ~10× faster to build.
-  const buildCards = useCallback(async () => {
-    const t0 = Date.now();
-    const cached = await loadCached();
-    const today  = istDayKey(utcNowIso());
-    const visible = assignedIds === null
-      ? cached.batches
-      : cached.batches.filter((b) => assignedIds.has(b.id));
+  // ── Synchronous card derivation from in-memory data ───────────────────────
+  // No await, no SQLite call — runs in <1ms.
+  const today = useMemo(() => istDayKey(utcNowIso()), []); // stable for the day
 
-    if (visible.length === 0) { setCards([]); return; }
+  const { batches: allBatches, members: allMembers } = getCachedReference();
 
-    // ── Bulk query 1: all active member IDs for all visible batches ───────────
-    // Build a map of batchId → active + dropout members using the already-loaded cached list.
-    const activeMembersByBatch = new Map<string, typeof cached.members>();
-    const dropoutMembersByBatch = new Map<string, typeof cached.members>();
-    for (const batch of visible) {
-      activeMembersByBatch.set(
-        batch.id,
-        cached.members.filter(
-          (m) => m.batchId === batch.id && (!m.status || m.status === 'active'),
-        ),
-      );
-      dropoutMembersByBatch.set(
-        batch.id,
-        cached.members.filter((m) => m.batchId === batch.id && m.status === 'dropout'),
-      );
-    }
+  const visible = useMemo(() => {
+    return assignedIds === null
+      ? allBatches
+      : allBatches.filter((b) => assignedIds.has(b.id));
+  }, [allBatches, assignedIds]);
 
-    // All active + dropout member IDs across all batches — one todayPunchStates call.
-    const allActiveIds = [...activeMembersByBatch.values()].flatMap((ms) => ms.map((m) => m.id));
-    const allDropoutIds = [...dropoutMembersByBatch.values()].flatMap((ms) => ms.map((m) => m.id));
-
-    // ── Bulk query 2: session start/end for all visible batches in one query ──
-    const batchIds = visible.map((b) => b.id);
-
-    const [allStates, sessionStateMap] = await Promise.all([
-      (allActiveIds.length + allDropoutIds.length) > 0
-        ? todayPunchStates([...allActiveIds, ...allDropoutIds], today)
-        : Promise.resolve(new Map()),
-      batchSessionStates(batchIds, today),
-    ]);
-
-    // ── Assemble cards from pre-loaded data — no more per-batch DB calls ──────
+  const cards = useMemo(() => {
     const result: BatchCard[] = [];
     for (const batch of visible) {
-      const active     = activeMembersByBatch.get(batch.id) ?? [];
-      const dropouts   = dropoutMembersByBatch.get(batch.id) ?? [];
-      const sessionSt  = sessionStateMap.get(batch.id);
+      const active   = allMembers.filter((m) => m.batchId === batch.id && (!m.status || m.status === 'active'));
+      const dropouts = allMembers.filter((m) => m.batchId === batch.id && m.status === 'dropout');
+      const sessionSt    = sessionMap.get(batch.id);
       const sessionStart = sessionSt?.startedAt ?? null;
       const sessionEnd   = sessionSt?.endedAt   ?? null;
-
       const { present: presentCount, dropoutPresent: dropoutPresentCount } =
-        computeAttendanceCounts([...active, ...dropouts], allStates);
-
+        computeAttendanceCounts([...active, ...dropouts], punchMap);
       const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
       const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000 && sessionEnd === null;
       const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed!) / 1_000) : null;
       result.push({
         batch, totalActive: active.length, presentCount, dropoutPresentCount,
-        sessionStart, sessionEnd,
-        graceOpen, graceSecsLeft,
+        sessionStart, sessionEnd, graceOpen, graceSecsLeft,
         elapsedSecs: elapsed !== null ? Math.floor(elapsed / 1_000) : null,
       });
     }
-    setCards(result);
-    console.log(`[Perf] buildCards (${result.length} batches): ${Date.now() - t0}ms`);
-  }, [assignedIds]);
+    return result;
+  }, [visible, allMembers, sessionMap, punchMap]);
 
+  // ── Load punch + session maps from SQLite (async, happens in background) ──
+  const refreshAttendanceMaps = useCallback(async () => {
+    const ref = getCachedReference();
+    if (ref.members.length === 0) return;
+    const memberIds = ref.members.map((m) => m.id);
+    const batchIds  = ref.batches.map((b) => b.id);
+    const [states, sessions] = await Promise.all([
+      todayPunchStates(memberIds, today),
+      batchSessionStates(batchIds, today),
+    ]);
+    setPunchMap(states);
+    setSessionMap(sessions);
+  }, [today]);
+
+  // ── Live countdown — only tick when a live session exists ──────────────────
+  const [nowMs, setNowMs] = useState(Date.now());
+  const hasLiveSession = cards.some((c) => c.sessionStart !== null && c.sessionEnd === null);
+  useEffect(() => {
+    if (!hasLiveSession) return;
+    const id = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [hasLiveSession]);
+
+  useEffect(() => {
+    const unsub = NetInfo.addEventListener((s) => setOnline(s.isConnected === true && s.isInternetReachable !== false));
+    return unsub;
+  }, []);
+
+  // ── Initial load: populate attendance maps from SQLite ────────────────────
+  useEffect(() => { void refreshAttendanceMaps(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── After every drain, refresh attendance maps ────────────────────────────
+  useEffect(() => { void refreshAttendanceMaps(); }, [syncEpoch, refreshAttendanceMaps]);
+
+  // ── On focus: refresh attendance maps (instant SQLite read) ───────────────
+  useFocusEffect(useCallback(() => {
+    void refreshAttendanceMaps();
+    // Background network refresh throttled to once per 60s
+    void backgroundRefresh();
+  }, [refreshAttendanceMaps])); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Pull-to-refresh: full network sync ────────────────────────────────────
   const reload = useCallback(async () => {
     setBusy(true);
     try {
-      // Show cached data instantly, then refresh from server in background
-      await buildCards();
-      try {
-        await fullSync();     // pull batches + members + attendance + session state
-        await buildCards();   // repaint with fresh data
-      } catch {
-        // Network down — show cache; if cache is empty show offline message
-        await buildCards();
-      }
-    } finally { setBusy(false); }
-  }, [buildCards]);
+      await fullSync();
+      await refreshAttendanceMaps();
+    } catch { await refreshAttendanceMaps(); }
+    finally { setBusy(false); }
+  }, [refreshAttendanceMaps]);
 
-  // Background refresh on focus — fast delta-only, throttled to once per 60s
   const lastFocusRefreshRef = useRef(0);
   const backgroundRefresh = useCallback(async () => {
     const now = Date.now();
-    if (now - lastFocusRefreshRef.current < 60_000) return; // already refreshed recently
+    if (now - lastFocusRefreshRef.current < 60_000) return;
     lastFocusRefreshRef.current = now;
     try {
-      const { refreshReference: ref } = await import('../../src/sync/reference');
-      await ref();
-      await buildCards();
+      await fullSync();
+      await refreshAttendanceMaps();
     } catch { /* silent */ }
-  }, [buildCards]);
+  }, [refreshAttendanceMaps]);
 
-  // Reload on mount
-  useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Rebuild cards every time user focuses this tab (returns from session screen)
-  useFocusEffect(useCallback(() => {
-    void buildCards();                       // instant from SQLite
-    void backgroundRefresh();               // then delta-refresh from server
-    void refreshTodayCache().catch(() => undefined);
-  }, [buildCards, backgroundRefresh]));
-
-  // Rebuild cards whenever a sync completes (syncEpoch bumps after every drain).
-  // This is what makes present-counts update on the home tab without a manual
-  // tab-switch after the outbox drains in the background.
-  useEffect(() => { void buildCards(); }, [syncEpoch, buildCards]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Live countdown — recompute from nowMs tick without SQLite
+  // ── Live cards (countdown recomputed from nowMs without any DB call) ───────
   const liveCards = useMemo(() => cards.map((c) => {
     if (!c.sessionStart) return c;
-    // Once the session is ended, freeze the timer — don't keep counting up.
     if (c.sessionEnd !== null) {
       const finalElapsed = Math.floor(
         (new Date(c.sessionEnd).getTime() - new Date(c.sessionStart).getTime()) / 1_000,
@@ -334,7 +314,7 @@ export default function DashboardScreen() {
     return { ...c, graceOpen, graceSecsLeft, elapsedSecs: Math.floor(elapsed / 1_000) };
   }), [cards, nowMs]);
 
-  const openBatch = useCallback((id: string) => router.push(`/session/${id}` as never), [router]);
+  const openBatch  = useCallback((id: string) => router.push(`/session/${id}` as never), [router]);
   const renderCard = useCallback(({ item }: { item: BatchCard }) => <BatchCardRow card={item} onPress={openBatch} />, [openBatch]);
 
   const dateLabel = useMemo(() => new Intl.DateTimeFormat('en-IN', {
@@ -364,14 +344,16 @@ export default function DashboardScreen() {
         ListEmptyComponent={
           busy
             ? <SkeletonLoader rows={3} style={{ paddingTop: 8 }} />
-            : !online && cards.length === 0
+            : !online && liveCards.length === 0
               ? (
                 <View style={s.offlineEmpty}>
                   <Text style={s.offlineEmptyTitle}>No internet connection</Text>
                   <Text style={s.offlineEmptyHint}>Connect to load your batches and attendance</Text>
                 </View>
               )
-              : <Text style={s.empty}>No batches assigned.</Text>
+              : !isMirrorReady()
+                ? <SkeletonLoader rows={3} style={{ paddingTop: 8 }} />
+                : <Text style={s.empty}>No batches assigned.</Text>
         }
         contentContainerStyle={{ paddingBottom: 32 }}
         initialNumToRender={10}
