@@ -24,13 +24,25 @@ public static class Seed
         // password re-synced when config changes. Reference-data seeding below
         // runs only once (guarded by TRAINER01's first creation) so restarts
         // never duplicate batches/members/assignments.
+        var adminPassword = config["Seed:AdminPassword"];
+        if (string.IsNullOrWhiteSpace(adminPassword))
+            throw new InvalidOperationException(
+                "Seed:AdminPassword is required when Seed:Enabled=true. " +
+                "Set the environment variable Seed__AdminPassword on the server " +
+                "and do not add a default value here.");
+
         var admin = await EnsureUserAsync(db, hasher, tenant.Id,
             employeeCode: config["Seed:AdminEmployeeCode"] ?? "ADMIN01",
             fullName: "Timely Admin",
             role: "admin",
-            password: config["Seed:AdminPassword"] ?? "Admin#12345", ct);
+            password: adminPassword, ct);
 
-        var trainerPassword = config["Seed:TrainerPassword"] ?? "Praduman@94";
+        var trainerPassword = config["Seed:TrainerPassword"];
+        if (string.IsNullOrWhiteSpace(trainerPassword))
+            throw new InvalidOperationException(
+                "Seed:TrainerPassword is required when Seed:Enabled=true. " +
+                "Set the environment variable Seed__TrainerPassword on the server " +
+                "and do not add a default value here.");
         var trainer = await db.Users
             .FirstOrDefaultAsync(u => u.TenantId == tenant.Id && u.EmployeeCode == "TRAINER01", ct);
 
