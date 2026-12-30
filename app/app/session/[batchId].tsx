@@ -32,6 +32,7 @@ import { loadCached, refreshReference, getCachedReference } from '../../src/sync
 import {
   todayPunchStates, getSessionStart, getSessionEnd, recordSessionEnd, recordSessionStart, voidPunchIn,
   computeAttendanceCounts, upsertServerSessionState,
+  reloadAttendanceMirror, getAttendanceMirror, subscribeAttendance, applyOptimisticMark, rollbackOptimisticMark,
   type MemberPunchState, type OutboxState,
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
@@ -455,10 +456,19 @@ export default function SessionScreen() {
   const [members, setMembers] = useState<MemberDto[]>(
     () => mirrorRef.members.filter((m) => m.batchId === batchId),
   );
-  const [punchStates,   setPunchStates]   = useState<Map<string, MemberPunchState>>(new Map());
-  const [sessionStart,  setSessionStart]  = useState<string | null>(null);
-  const [sessionEnd,    setSessionEnd]    = useState<string | null>(null);
-  const sessionEndRef = useRef<string | null>(null); // survives refreshStates re-runs
+  // ── Attendance state read from mirror synchronously ────────────────────────
+  const [, forceAttn] = useState(0);
+  useEffect(() => {
+    const unsub = subscribeAttendance(() => forceAttn(n => n + 1));
+    return unsub;
+  }, []);
+
+  const today = istDayKey(utcNowIso());
+  const { punchStates, sessionStates } = getAttendanceMirror(today);
+  const sessionSt    = batchId ? sessionStates.get(batchId) : undefined;
+  const [sessionStart,  setSessionStart]  = useState<string | null>(sessionSt?.startedAt ?? null);
+  const [sessionEnd,    setSessionEnd]    = useState<string | null>(sessionSt?.endedAt   ?? null);
+  const sessionEndRef = useRef<string | null>(sessionSt?.endedAt ?? null);
   const [graceSecsLeft, setGraceSecsLeft]   = useState<number | null>(null);
   const [sessionElapsedSecs, setSessionElapsedSecs] = useState<number | null>(null);
   const [busy,          setBusy]          = useState(false);
@@ -503,28 +513,23 @@ export default function SessionScreen() {
 
   const refreshStates = useCallback(async (mems: MemberDto[]) => {
     if (!batchId) return;
-    const today = istDayKey(utcNowIso());
-    const ids = mems.filter((m) => m.batchId === batchId).map((m) => m.id);
-    if (!ids.length) {
-      setPunchStates(new Map());
+    const memberIds = mems.filter((m) => m.batchId === batchId).map((m) => m.id);
+    if (!memberIds.length) {
       setSessionStart(null);
       setSessionEnd(null);
       sessionEndRef.current = null;
       return;
     }
-    const [states, start, persistedEnd] = await Promise.all([
-      todayPunchStates(ids, today),
-      getSessionStart(batchId, today),
-      getSessionEnd(batchId, today),
-    ]);
-    setPunchStates(states);
-    setSessionStart(start);
-    // Session end: only use persisted DB value (explicitly set by trainer).
-    // Never derive from punch_out times — corrective punch_outs and old sessions
-    // would falsely show the session as ended.
+    // Reload the attendance mirror (async SQLite → mirror → listeners fire → re-render)
+    await reloadAttendanceMirror(memberIds, [batchId], today);
+    // Session start/end come from the mirror after reload
+    const { sessionStates: ss } = getAttendanceMirror(today);
+    const st = ss.get(batchId);
+    setSessionStart(st?.startedAt ?? null);
+    const persistedEnd = st?.endedAt ?? null;
     sessionEndRef.current = persistedEnd;
     setSessionEnd(persistedEnd);
-  }, [batchId]);
+  }, [batchId, today]);
 
   const reload = useCallback(async () => {
     if (!batchId) return;
@@ -958,23 +963,15 @@ export default function SessionScreen() {
 
     const today = istDayKey(utcNowIso());
     const ps    = punchStates.get(member.id);
+    // Snapshot for rollback
+    const prevState = ps ?? {
+      memberId: member.id, punchedIn: false, punchInTime: null, punchOutTime: null,
+      punchInEventId: null, punchInSynced: false, punchInState: null, punchInRejectReason: null,
+    };
 
-    // Bug 7: optimistic update — flip the row immediately without waiting for
-    // refreshStates so the UI responds within one animation frame
+    // Apply optimistic mark to mirror immediately — renders in one frame
     if (!ps?.punchedIn) {
-      setPunchStates((prev) => {
-        const next = new Map(prev);
-        next.set(member.id, {
-          ...( prev.get(member.id) ?? {
-            memberId: member.id, punchedIn: false,
-            punchInTime: null, punchOutTime: null,
-            punchInEventId: null, punchInSynced: false,
-            punchInState: 'queued' as const, punchInRejectReason: null,
-          }),
-          punchedIn: true, punchInTime: utcNowIso(), punchInState: 'queued' as const,
-        });
-        return next;
-      });
+      applyOptimisticMark(member.id, 'punch_in', today, utcNowIso());
     }
 
     const t0 = Date.now();
@@ -987,8 +984,7 @@ export default function SessionScreen() {
           const { status } = await Camera.Camera.requestCameraPermissionsAsync();
           if (status !== Camera.PermissionStatus.GRANTED) {
             flash('Camera permission required to mark present.', 'warn');
-            // Undo optimistic update.
-            setPunchStates((prev) => { const next = new Map(prev); next.delete(member.id); return next; });
+            rollbackOptimisticMark(member.id, today, prevState);
             return;
           }
           const result = await ImagePicker.launchCameraAsync({
@@ -996,13 +992,13 @@ export default function SessionScreen() {
           });
           if (result.canceled || !result.assets?.[0]?.uri) {
             flash('Photo required — tap the student again to mark present.', 'warn');
-            setPunchStates((prev) => { const next = new Map(prev); next.delete(member.id); return next; });
+            rollbackOptimisticMark(member.id, today, prevState);
             return;
           }
           photoUri = result.assets[0].uri;
         } catch {
           flash('Camera error — could not open camera. Try again.', 'warn');
-          setPunchStates((prev) => { const next = new Map(prev); next.delete(member.id); return next; });
+          rollbackOptimisticMark(member.id, today, prevState);
           return;
         }
 

@@ -453,6 +453,88 @@ export async function todayPunchStates(
   return result;
 }
 
+// ─── In-memory attendance mirror ─────────────────────────────────────────────
+// Kept in sync after every outbox write and every attendance_cache upsert.
+// Home and Session screens read from this synchronously — zero SQLite wait on render.
+
+interface AttendanceMirrorDay {
+  punchStates: Map<string, MemberPunchState>;
+  sessionStates: Map<string, { startedAt: string | null; endedAt: string | null }>;
+}
+
+const _attendanceMirror = new Map<string, AttendanceMirrorDay>(); // key: istDay
+const _attendanceListeners = new Set<() => void>();
+
+export function subscribeAttendance(fn: () => void): () => void {
+  _attendanceListeners.add(fn);
+  return () => _attendanceListeners.delete(fn);
+}
+
+function notifyAttendanceListeners() {
+  for (const fn of _attendanceListeners) fn();
+}
+
+/** Synchronous read — returns the in-memory maps for a given IST day. */
+export function getAttendanceMirror(istDay: string): AttendanceMirrorDay {
+  if (!_attendanceMirror.has(istDay)) {
+    _attendanceMirror.set(istDay, { punchStates: new Map(), sessionStates: new Map() });
+  }
+  return _attendanceMirror.get(istDay)!;
+}
+
+/**
+ * Reload punch + session state from SQLite into the in-memory mirror.
+ * Called once on mount and after every outbox write / cache upsert.
+ */
+export async function reloadAttendanceMirror(
+  memberIds: string[],
+  batchIds: string[],
+  istDay: string,
+): Promise<void> {
+  if (memberIds.length === 0) return;
+  const [punches, sessions] = await Promise.all([
+    todayPunchStates(memberIds, istDay),
+    batchSessionStates(batchIds, istDay),
+  ]);
+  const day = _attendanceMirror.get(istDay) ?? { punchStates: new Map(), sessionStates: new Map() };
+  day.punchStates = punches;
+  day.sessionStates = sessions;
+  _attendanceMirror.set(istDay, day);
+  notifyAttendanceListeners();
+}
+
+/** Apply a single optimistic mark to the mirror immediately — zero latency. */
+export function applyOptimisticMark(
+  memberId: string,
+  kind: 'punch_in' | 'punch_out',
+  istDay: string,
+  nowIso: string,
+): void {
+  const day = getAttendanceMirror(istDay);
+  const existing = day.punchStates.get(memberId) ?? {
+    memberId, punchedIn: false, punchInTime: null, punchOutTime: null,
+    punchInEventId: null, punchInSynced: false, punchInState: null, punchInRejectReason: null,
+  };
+  if (kind === 'punch_in') {
+    day.punchStates.set(memberId, {
+      ...existing,
+      punchedIn: true,
+      punchInTime: nowIso,
+      punchInState: 'queued' as OutboxState,
+    });
+  } else {
+    day.punchStates.set(memberId, { ...existing, punchOutTime: nowIso });
+  }
+  notifyAttendanceListeners();
+}
+
+/** Roll back an optimistic mark if the enqueue fails. */
+export function rollbackOptimisticMark(memberId: string, istDay: string, previous: MemberPunchState): void {
+  const day = getAttendanceMirror(istDay);
+  day.punchStates.set(memberId, previous);
+  notifyAttendanceListeners();
+}
+
 // ─── Shared attendance count helper ──────────────────────────────────────────
 
 /**
@@ -664,6 +746,9 @@ export async function upsertAttendanceCache(rows: CachedDayRow[]): Promise<void>
       );
     }
   });
+  // Notify attendance listeners so Home/Session re-render with server data
+  // without waiting for the next syncEpoch bump.
+  notifyAttendanceListeners();
 }
 
 /**

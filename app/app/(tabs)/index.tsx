@@ -4,7 +4,10 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import NetInfo from '@react-native-community/netinfo';
 import type { BatchDto } from '../../src/api/types';
 import { getCachedReference, isMirrorReady, loadCached, fullSync, subscribeReference } from '../../src/sync/reference';
-import { todayPunchStates, batchSessionStates, computeAttendanceCounts, type MemberPunchState, type BatchSessionState } from '../../src/db/outbox';
+import {
+  reloadAttendanceMirror, getAttendanceMirror, subscribeAttendance,
+  computeAttendanceCounts, type MemberPunchState, type BatchSessionState,
+} from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
@@ -180,22 +183,26 @@ const BatchCardRow = memo(function BatchCardRow({
 export default function DashboardScreen() {
   const router  = useRouter();
   const { state } = useSession();
-  const { triggerSync, syncEpoch } = useSyncStatus();
+  const { syncEpoch } = useSyncStatus();
 
-  // ── Attendance state kept in memory — updated after every drain/mark ──────
-  // These two maps are the only async reads; they populate once on mount
-  // and refresh after sync. The render path reads them synchronously.
-  const [punchMap,   setPunchMap]   = useState<Map<string, MemberPunchState>>(new Map());
-  const [sessionMap, setSessionMap] = useState<Map<string, BatchSessionState>>(new Map());
-  const [busy,       setBusy]       = useState(false);
-  const [online,     setOnline]     = useState(true);
+  const [busy,   setBusy]   = useState(false);
+  const [online, setOnline] = useState(true);
 
-  // ── Reference mirror — subscribe so we re-render when members/batches change
-  const [, forceReferenceUpdate] = useState(0);
+  // ── Subscribe to in-memory mirrors — re-render when either updates ─────────
+  const [, forceRef]  = useState(0);
+  const [, forceAttn] = useState(0);
   useEffect(() => {
-    // If the mirror isn't loaded yet, kick off a loadCached to populate it.
     if (!isMirrorReady()) { void loadCached(); }
-    return subscribeReference(() => forceReferenceUpdate(n => n + 1));
+    const u1 = subscribeReference(() => forceRef(n => n + 1));
+    const u2 = subscribeAttendance(() => forceAttn(n => n + 1));
+    return () => { u1(); u2(); };
+  }, []);
+
+  const today = useMemo(() => istDayKey(utcNowIso()), []); // stable for the day
+
+  useEffect(() => {
+    const unsub = NetInfo.addEventListener((s) => setOnline(s.isConnected === true && s.isInternetReachable !== false));
+    return unsub;
   }, []);
 
   const assignedIds = useMemo((): Set<string> | null => {
@@ -203,28 +210,25 @@ export default function DashboardScreen() {
     return ids == null ? null : new Set(ids);
   }, [state.user]);
 
-  // ── Synchronous card derivation from in-memory data ───────────────────────
-  // No await, no SQLite call — runs in <1ms.
-  const today = useMemo(() => istDayKey(utcNowIso()), []); // stable for the day
-
+  // ── Synchronous card derivation — reads from both mirrors, 0ms ────────────
   const { batches: allBatches, members: allMembers } = getCachedReference();
+  const { punchStates, sessionStates } = getAttendanceMirror(today);
 
-  const visible = useMemo(() => {
-    return assignedIds === null
-      ? allBatches
-      : allBatches.filter((b) => assignedIds.has(b.id));
-  }, [allBatches, assignedIds]);
+  const visible = useMemo(
+    () => assignedIds === null ? allBatches : allBatches.filter((b) => assignedIds.has(b.id)),
+    [allBatches, assignedIds],
+  );
 
   const cards = useMemo(() => {
     const result: BatchCard[] = [];
     for (const batch of visible) {
       const active   = allMembers.filter((m) => m.batchId === batch.id && (!m.status || m.status === 'active'));
       const dropouts = allMembers.filter((m) => m.batchId === batch.id && m.status === 'dropout');
-      const sessionSt    = sessionMap.get(batch.id);
-      const sessionStart = sessionSt?.startedAt ?? null;
-      const sessionEnd   = sessionSt?.endedAt   ?? null;
+      const ss = sessionStates.get(batch.id);
+      const sessionStart = ss?.startedAt ?? null;
+      const sessionEnd   = ss?.endedAt   ?? null;
       const { present: presentCount, dropoutPresent: dropoutPresentCount } =
-        computeAttendanceCounts([...active, ...dropouts], punchMap);
+        computeAttendanceCounts([...active, ...dropouts], punchStates);
       const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
       const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000 && sessionEnd === null;
       const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed!) / 1_000) : null;
@@ -235,21 +239,23 @@ export default function DashboardScreen() {
       });
     }
     return result;
-  }, [visible, allMembers, sessionMap, punchMap]);
+  }, [visible, allMembers, sessionStates, punchStates]);
 
-  // ── Load punch + session maps from SQLite (async, happens in background) ──
-  const refreshAttendanceMaps = useCallback(async () => {
+  // ── Background: reload attendance mirror from SQLite after marks/drains ────
+  const reloadMirror = useCallback(async () => {
     const ref = getCachedReference();
     if (ref.members.length === 0) return;
-    const memberIds = ref.members.map((m) => m.id);
-    const batchIds  = ref.batches.map((b) => b.id);
-    const [states, sessions] = await Promise.all([
-      todayPunchStates(memberIds, today),
-      batchSessionStates(batchIds, today),
-    ]);
-    setPunchMap(states);
-    setSessionMap(sessions);
+    await reloadAttendanceMirror(
+      ref.members.map((m) => m.id),
+      ref.batches.map((b) => b.id),
+      today,
+    );
   }, [today]);
+
+  // Initial mirror load
+  useEffect(() => { void reloadMirror(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // After every drain
+  useEffect(() => { void reloadMirror(); }, [syncEpoch, reloadMirror]);
 
   // ── Live countdown — only tick when a live session exists ──────────────────
   const [nowMs, setNowMs] = useState(Date.now());
@@ -260,46 +266,27 @@ export default function DashboardScreen() {
     return () => clearInterval(id);
   }, [hasLiveSession]);
 
-  useEffect(() => {
-    const unsub = NetInfo.addEventListener((s) => setOnline(s.isConnected === true && s.isInternetReachable !== false));
-    return unsub;
-  }, []);
-
-  // ── Initial load: populate attendance maps from SQLite ────────────────────
-  useEffect(() => { void refreshAttendanceMaps(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ── After every drain, refresh attendance maps ────────────────────────────
-  useEffect(() => { void refreshAttendanceMaps(); }, [syncEpoch, refreshAttendanceMaps]);
-
-  // ── On focus: refresh attendance maps (instant SQLite read) ───────────────
+  // ── On focus: instant repaint from mirror + throttled background refresh ───
+  const lastFocusRefreshRef = useRef(0);
   useFocusEffect(useCallback(() => {
-    void refreshAttendanceMaps();
-    // Background network refresh throttled to once per 60s
-    void backgroundRefresh();
-  }, [refreshAttendanceMaps])); // eslint-disable-line react-hooks/exhaustive-deps
+    // Mirror is already up to date — render is instant.
+    // Background: full server pull at most once per 60s.
+    const now = Date.now();
+    if (now - lastFocusRefreshRef.current > 60_000) {
+      lastFocusRefreshRef.current = now;
+      void fullSync().then(() => reloadMirror()).catch(() => undefined);
+    }
+  }, [reloadMirror]));
 
-  // ── Pull-to-refresh: full network sync ────────────────────────────────────
+  // ── Pull-to-refresh ────────────────────────────────────────────────────────
   const reload = useCallback(async () => {
     setBusy(true);
-    try {
-      await fullSync();
-      await refreshAttendanceMaps();
-    } catch { await refreshAttendanceMaps(); }
+    try { await fullSync(); await reloadMirror(); }
+    catch { await reloadMirror(); }
     finally { setBusy(false); }
-  }, [refreshAttendanceMaps]);
+  }, [reloadMirror]);
 
-  const lastFocusRefreshRef = useRef(0);
-  const backgroundRefresh = useCallback(async () => {
-    const now = Date.now();
-    if (now - lastFocusRefreshRef.current < 60_000) return;
-    lastFocusRefreshRef.current = now;
-    try {
-      await fullSync();
-      await refreshAttendanceMaps();
-    } catch { /* silent */ }
-  }, [refreshAttendanceMaps]);
-
-  // ── Live cards (countdown recomputed from nowMs without any DB call) ───────
+  // ── Live cards (countdown without any DB call) ─────────────────────────────
   const liveCards = useMemo(() => cards.map((c) => {
     if (!c.sessionStart) return c;
     if (c.sessionEnd !== null) {
@@ -316,8 +303,7 @@ export default function DashboardScreen() {
 
   const openBatch  = useCallback((id: string) => router.push(`/session/${id}` as never), [router]);
   const renderCard = useCallback(({ item }: { item: BatchCard }) => <BatchCardRow card={item} onPress={openBatch} />, [openBatch]);
-
-  const dateLabel = useMemo(() => new Intl.DateTimeFormat('en-IN', {
+  const dateLabel  = useMemo(() => new Intl.DateTimeFormat('en-IN', {
     timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'long',
   }).format(new Date()), []);
 
