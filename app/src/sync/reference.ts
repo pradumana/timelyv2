@@ -312,10 +312,12 @@ export async function fullSync(): Promise<FullSyncResult> {
 
   await Promise.all(visibleBatches.map(async (batch) => {
     try {
-      // Single call covers both attendance cache and session-start derivation.
-      const [rows, ss] = await Promise.all([
+      // Single call covers attendance cache; session start/end come from the
+      // authoritative server /sessions/state endpoint so Device B sees exactly
+      // what Device A recorded (device start time + server end time).
+      const [rows, st] = await Promise.all([
         api.days(batch.id, today, today),
-        api.sessionEnded(batch.id, today),
+        api.sessionState(batch.id, today),
       ]);
 
       // Attendance cache
@@ -330,16 +332,16 @@ export async function fullSync(): Promise<FullSyncResult> {
       })));
       result.attendanceRows += rows.length;
 
-      // Session state — derive start from earliest clientFirstIn across members
+      // Session state — server-authoritative start; earliestIn kept only as a
+      // pre-Change-4 fallback when no session_starts row exists yet.
       const earliestIn = rows
         .filter((d) => d.firstIn)
         .map((d) => d.clientFirstIn ?? d.firstIn!)
         .sort()[0];
-
-      if (earliestIn) {
-        await upsertServerSessionState(
-          batch.id, today, earliestIn, ss.ended ? (ss.endedAt ?? null) : null,
-        );
+      const startedAt = st.started ? (st.clientStartedAt ?? earliestIn ?? null) : null;
+      const endedAt    = st.ended ? (st.endedAt ?? null) : null;
+      if (startedAt) {
+        await upsertServerSessionState(batch.id, today, startedAt, endedAt);
         result.sessionStates++;
       }
     } catch { /* per-batch failure — existing cache untouched */ }

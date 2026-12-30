@@ -18,6 +18,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<RollupQueue> RollupQueue => Set<RollupQueue>();
     public DbSet<DeviceToken> DeviceTokens => Set<DeviceToken>();
     public DbSet<SessionEnd> SessionEnds => Set<SessionEnd>();
+    public DbSet<SessionStart> SessionStarts => Set<SessionStart>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -128,6 +129,14 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             // One session-end per trainer per batch per IST day.
             e.HasIndex(x => new { x.TenantId, x.UserId, x.BatchId, x.IstDay }).IsUnique();
             e.HasIndex(x => new { x.TenantId, x.BatchId, x.IstDay });
+        });
+
+        b.Entity<SessionStart>(e =>
+        {
+            // First write wins — no two start records for the same batch on the same IST day.
+            e.HasIndex(x => new { x.TenantId, x.BatchId, x.IstDay }).IsUnique();
+            // For AutoCloseFinalisedSessionsAsync: find all open past sessions efficiently.
+            e.HasIndex(x => new { x.TenantId, x.IstDay });
         });
     }
 

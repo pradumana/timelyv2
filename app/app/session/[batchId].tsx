@@ -552,16 +552,18 @@ export default function SessionScreen() {
         // Pull server session state so Phone B sees Phone A's session
         const today = istDayKey(utcNowIso());
         try {
-          const ss = await api.sessionEnded(batchId, today);
+          // /sessions/state is authoritative for BOTH start and end — the same
+          // values Phone A recorded (device start time, server end time).
+          const st = await api.sessionState(batchId, today);
           const days = await api.days(batchId, today, today);
           const earliestIn = days
             .filter((d) => d.firstIn)
             .map((d) => d.clientFirstIn ?? d.firstIn!)
             .sort()[0];
-          if (earliestIn) {
-            await upsertServerSessionState(
-              batchId, today, earliestIn, ss.ended ? (ss.endedAt ?? null) : null,
-            );
+          const startedAt = st.started ? (st.clientStartedAt ?? earliestIn ?? null) : null;
+          const endedAt    = st.ended ? (st.endedAt ?? null) : null;
+          if (startedAt) {
+            await upsertServerSessionState(batchId, today, startedAt, endedAt);
           }
         } catch { /* session state is best-effort */ }
 
@@ -927,7 +929,13 @@ export default function SessionScreen() {
       setEndSelectMode(false);
       setEndCheckoutSelection(new Set());
       await recordSessionEnd(b.id, today, endTime);
-      void api.endSession(b.id, today).catch(() => undefined);
+      // Enqueue End Session for durable offline delivery — replaces fire-and-forget.
+      const { enqueueSessionEnd } = await import('../../src/db/outbox');
+      await enqueueSessionEnd(b.id, today, endTime);
+      // Best-effort immediate drain; session_end_outbox retries if offline.
+      void import('../../src/sync/engine').then(({ drainOutbox }) =>
+        drainOutbox().catch(() => undefined),
+      );
       await refreshStates(members);
       bumpEpoch();
       refreshPending();

@@ -107,6 +107,28 @@ const MIGRATIONS: string[] = [
      updated_at     TEXT NOT NULL,
      PRIMARY KEY (member_id, local_day)
    )`,
+  // Session-start outbox: queues POST /v1/attendance/sessions/start offline.
+  // One row per batch per IST day. Drained by engine.ts after the attendance outbox.
+  `CREATE TABLE IF NOT EXISTS session_start_outbox (
+     batch_id          TEXT NOT NULL,
+     ist_day           TEXT NOT NULL,
+     client_started_at TEXT NOT NULL,
+     attempts          INTEGER NOT NULL DEFAULT 0,
+     next_retry_at     INTEGER NOT NULL DEFAULT 0,
+     state             TEXT NOT NULL DEFAULT 'queued',
+     PRIMARY KEY (batch_id, ist_day)
+   )`,
+  // Session-end outbox: queues POST /v1/attendance/sessions/end offline.
+  // One row per batch per IST day. Drained by engine.ts after the attendance outbox.
+  `CREATE TABLE IF NOT EXISTS session_end_outbox (
+     batch_id      TEXT NOT NULL,
+     ist_day       TEXT NOT NULL,
+     ended_at_iso  TEXT NOT NULL,
+     attempts      INTEGER NOT NULL DEFAULT 0,
+     next_retry_at INTEGER NOT NULL DEFAULT 0,
+     state         TEXT NOT NULL DEFAULT 'queued',
+     PRIMARY KEY (batch_id, ist_day)
+   )`,
 ];
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;

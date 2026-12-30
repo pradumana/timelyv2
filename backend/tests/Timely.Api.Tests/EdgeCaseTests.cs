@@ -371,28 +371,48 @@ public sealed class Case8_OneEndsSessionWhileOtherMarkingTests : IDisposable
     }
 
     [Fact]
-    public async Task Marks_arriving_after_session_end_are_rejected()
+    public async Task Marks_made_before_session_end_synced_after_end_are_accepted()
     {
         var (tenantId, batchId) = await Seed();
         var istDay = new DateOnly(2026, 12, 16);
-
         _db.SessionEnds.Add(new SessionEnd
         {
             TenantId = tenantId, UserId = tenantId,
             BatchId = batchId, IstDay = istDay, EndedAt = _clock.UtcNow,
         });
         await _db.SaveChangesAsync();
-
         var ingestor = new AttendanceIngestor(_db, _clock);
-        // Event clientTimestamp before session end → rejected
+        // Event clientTimestamp BEFORE session end — accepted however late it syncs.
         var lateEvt = MakeEvent() with
         {
             BatchId = batchId,
             ClientTimestamp = _clock.UtcNow.AddMinutes(-5),
         };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [lateEvt], default);
-        Assert.Equal("rejected", result.Single().Outcome);
-        Assert.Equal("session_ended", result.Single().Reason);
+        Assert.Equal("accepted", result.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
+    }
+    [Fact]
+    public async Task Punch_in_claimed_made_after_session_end_is_rejected()
+    {
+        var (tenantId, batchId) = await Seed();
+        var istDay = new DateOnly(2026, 12, 16);
+        var endedAt = _clock.UtcNow;
+        _db.SessionEnds.Add(new SessionEnd
+        {
+            TenantId = tenantId, UserId = tenantId,
+            BatchId = batchId, IstDay = istDay, EndedAt = endedAt,
+        });
+        await _db.SaveChangesAsync();
+        var ingestor = new AttendanceIngestor(_db, _clock);
+        var evt = MakeEvent() with
+        {
+            BatchId = batchId,
+            ClientTimestamp = endedAt.AddMinutes(10), // claimed AFTER the session ended
+        };
+        var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
+        Assert.Equal("rejected",       result.Single().Outcome);
+        Assert.Equal("session_ended",  result.Single().Reason);
     }
 
     [Fact]
@@ -575,7 +595,7 @@ public sealed class Case10_OneMarksOutWhileOtherHasStaleDataTests : IDisposable
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Case 11: OldAppVersion_ClockDriftRejection
-//   A client timestamp >48 h from server time is rejected with clock_drift.
+//   Clock drift is recorded, never used to reject (see Change 4).
 // ═══════════════════════════════════════════════════════════════════════════════
 public sealed class Case11_ClockDriftRejectionTests : IDisposable
 {
@@ -591,15 +611,17 @@ public sealed class Case11_ClockDriftRejectionTests : IDisposable
     }
 
     [Fact]
-    public async Task Clock_49h_ahead_is_rejected_with_clock_drift()
+    public async Task Clock_49h_ahead_is_accepted_no_data_loss()
     {
+        // Change 4 contract: clock error never rejects a mark — offline delay and
+        // wrong clocks must not cause data loss. The event is accepted; drift is
+        // recorded for ops via the X-Device-Time path, not via ClientTimestamp.
         var tenantId = await Seed();
         var ingestor = new AttendanceIngestor(_db, _clock);
         var evt = MakeEvent() with { ClientTimestamp = _clock.UtcNow.AddHours(49) };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
-        Assert.Equal("rejected",    result.Single().Outcome);
-        Assert.Equal("clock_drift", result.Single().Reason);
-        Assert.Equal(0, await _db.AttendanceEvents.CountAsync());
+        Assert.Equal("accepted", result.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
     }
 
     [Fact]
@@ -613,14 +635,15 @@ public sealed class Case11_ClockDriftRejectionTests : IDisposable
     }
 
     [Fact]
-    public async Task Clock_49h_behind_is_rejected_with_clock_drift()
+    public async Task Clock_49h_behind_is_accepted_no_data_loss()
     {
+        // Change 4 contract: same as ahead — never reject for clock reasons.
         var tenantId = await Seed();
         var ingestor = new AttendanceIngestor(_db, _clock);
         var evt = MakeEvent() with { ClientTimestamp = _clock.UtcNow.AddHours(-49) };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
-        Assert.Equal("rejected",    result.Single().Outcome);
-        Assert.Equal("clock_drift", result.Single().Reason);
+        Assert.Equal("accepted", result.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
     }
 
     private async Task<Guid> Seed()
@@ -649,7 +672,7 @@ public sealed class Case11_ClockDriftRejectionTests : IDisposable
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Case 12: OfflineMarkBeforeSessionEnd_SyncedAfter_AcceptedByTimestamp
-//   The spec notes: marks arriving after /sessions/end is called are rejected
+//   Marks made before /sessions/end are accepted however late they sync.
 //   even if clientTimestamp < endedAt (strict-but-safe). This is documented and
 //   tested in BugFixTests.cs (OfflineMarkAfterSessionEndTests). Here we confirm
 //   the inverse: if no session end is recorded, offline marks are accepted.
@@ -710,7 +733,7 @@ public sealed class Case12_OfflineMarkNoSessionEndTests : IDisposable
 // ═══════════════════════════════════════════════════════════════════════════════
 // Case 13: MarkedAfterSessionEnd_RejectedWithReason
 //   An event whose clientTimestamp is before endedAt, arriving after the session
-//   end is recorded, is rejected with reason = session_ended.
+//   end is recorded, is accepted (it was made during the session).
 // ═══════════════════════════════════════════════════════════════════════════════
 public sealed class Case13_MarkedAfterSessionEndTests : IDisposable
 {
@@ -726,28 +749,26 @@ public sealed class Case13_MarkedAfterSessionEndTests : IDisposable
     }
 
     [Fact]
-    public async Task Event_with_clientTimestamp_before_endedAt_is_rejected()
+    public async Task Event_with_clientTimestamp_before_endedAt_is_accepted()
     {
         var (tenantId, batchId) = await Seed();
         var istDay = new DateOnly(2026, 12, 16);
         var endedAt = _clock.UtcNow;
-
         _db.SessionEnds.Add(new SessionEnd
         {
             TenantId = tenantId, UserId = tenantId,
             BatchId = batchId, IstDay = istDay, EndedAt = endedAt,
         });
         await _db.SaveChangesAsync();
-
         var ingestor = new AttendanceIngestor(_db, _clock);
         var evt = MakeEvent() with
         {
             BatchId = batchId,
-            ClientTimestamp = endedAt.AddMinutes(-10), // before session end
+            ClientTimestamp = endedAt.AddMinutes(-10), // made before the session ended
         };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
-        Assert.Equal("rejected",       result.Single().Outcome);
-        Assert.Equal("session_ended",  result.Single().Reason);
+        Assert.Equal("accepted", result.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
     }
 
     private async Task<(Guid, Guid)> Seed()
@@ -910,16 +931,16 @@ public sealed class Case17_PartialBatchTests : IDisposable
     {
         var tenantId = await Seed();
         var validEvt   = MakeEvent();
-        var driftEvt   = MakeEvent() with { ClientTimestamp = _clock.UtcNow.AddDays(5) }; // clock drift
+        var driftEvt   = MakeEvent() with { ClientTimestamp = _clock.UtcNow.AddDays(5) }; // clock drift — now accepted
         var invalidEvt = MakeEvent() with { Kind = "unknown_kind" };
 
         var ingestor = new AttendanceIngestor(_db, _clock);
         var results = await ingestor.IngestAsync(tenantId, tenantId, [validEvt, driftEvt, invalidEvt], default);
 
         Assert.Equal("accepted",  results[0].Outcome);
-        Assert.Equal("rejected",  results[1].Outcome);
+        Assert.Equal("accepted",  results[1].Outcome); // drift never rejects
         Assert.Equal("rejected",  results[2].Outcome);
-        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
+        Assert.Equal(2, await _db.AttendanceEvents.CountAsync());
     }
 
     [Fact]
@@ -939,9 +960,9 @@ public sealed class Case17_PartialBatchTests : IDisposable
 
         var accepted = results.Count(r => r.Outcome == "accepted");
         var rejected = results.Count(r => r.Outcome == "rejected");
-        Assert.Equal(3, accepted);
-        Assert.Equal(2, rejected);
-        Assert.Equal(3, await _db.AttendanceEvents.CountAsync());
+        Assert.Equal(4, accepted); // drift event is accepted under Change 4
+        Assert.Equal(1, rejected); // only the empty-id event is rejected
+        Assert.Equal(4, await _db.AttendanceEvents.CountAsync());
     }
 
     private async Task<Guid> Seed()

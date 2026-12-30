@@ -33,19 +33,33 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
     private static readonly HashSet<string> AllowedSources =
         new(["app_foreground", "headless_sync", "background_fetch", "web"], StringComparer.OrdinalIgnoreCase);
 
-    // Client timestamps are considered valid within ±48 hours of server time.
-    // Wider than one day to tolerate legitimate timezone edge cases; tight enough
-    // to catch severely misconfigured clocks and replay attacks.
-    private static readonly TimeSpan ClientTimestampTolerance = TimeSpan.FromHours(48);
+    // Warn on clock drift > 5 minutes so ops can identify phones with wrong clocks.
+    // Events are NEVER rejected for clock reasons — offline delay must not cause data loss.
+    private static readonly TimeSpan ClockDriftWarnThreshold  = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan ClockDriftSuspectThreshold = TimeSpan.FromMinutes(5); // same gate for the flag
 
     // IST = UTC+5:30. Attendance days are business days in India Standard Time.
     private static DateTime ToIst(DateTime utc) => utc.AddMinutes(330);
+
+    /// <summary>
+    /// Forces a client-supplied DateTime into a true UTC instant. JSON binding can
+    /// yield Kind=Local with timezone-shifted ticks (converter without RoundtripKind)
+    /// or Kind=Unspecified carrying UTC ticks; both are normalised here so the
+    /// session-end gate and stored value compare true instants.
+    /// </summary>
+    private static DateTime AsUtc(DateTime dt) => dt.Kind switch
+    {
+        DateTimeKind.Utc   => dt,
+        DateTimeKind.Local => dt.ToUniversalTime(),
+        _                  => DateTime.SpecifyKind(dt, DateTimeKind.Utc),
+    };
 
     public async Task<List<IngestedEvent>> IngestAsync(
         Guid tenantId, Guid userId,
         IReadOnlyList<AttendanceEventIn>? events,
         CancellationToken ct,
-        HashSet<Guid>? allowedBatchIds = null)   // null = no restriction (admin/member)
+        HashSet<Guid>? allowedBatchIds = null,
+        DateTime? deviceTimeAtUpload = null)   // from X-Device-Time header; null = header absent
     {
         var batch = events ?? [];
         if (batch.Count == 0) return [];
@@ -60,9 +74,13 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             .Select(e => e.BatchId!.Value)
             .Distinct()
             .ToList();
-        // Map batchId → endedAt so we can reject only events whose clientTimestamp
-        // precedes the session-end time. A second session started on the same IST day
-        // produces events with clientTimestamp > endedAt — those must be accepted.
+        // Map batchId → endedAt so the ingestor can reject only punch_in events
+        // whose clientTimestamp is AFTER the official session end. The official
+        // end is the device end time (ClientEndedAt) recorded when the trainer
+        // tapped End Session; EndedAt (server receipt) is the fallback for rows
+        // written before that column existed. Marks made BEFORE the official end
+        // are always accepted, however late they sync — offline trainers must
+        // never lose attendance data.
         Dictionary<Guid, DateTime> sessionEndTimes = [];
         if (payloadBatchIds.Count > 0)
         {
@@ -70,9 +88,9 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 .Where(s => s.TenantId == tenantId
                     && payloadBatchIds.Contains(s.BatchId)
                     && s.IstDay == istDay)
-                .Select(s => new { s.BatchId, s.EndedAt })
+                .Select(s => new { s.BatchId, s.ClientEndedAt, s.EndedAt })
                 .ToListAsync(ct);
-            sessionEndTimes = ended.ToDictionary(s => s.BatchId, s => s.EndedAt);
+            sessionEndTimes = ended.ToDictionary(s => s.BatchId, s => s.ClientEndedAt ?? s.EndedAt);
         }
 
         // Pre-load existing punch_in events for today so we can detect conflicts
@@ -99,12 +117,16 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
         var outcomes = new string[batch.Count];
         var reasons  = new string?[batch.Count];
         var ackTs = new DateTime[batch.Count];
-        var accepted = new List<(int Index, AttendanceEventIn Event)>(batch.Count);
+        var accepted = new List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious)>(batch.Count);
         var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
         for (var i = 0; i < batch.Count; i++)
         {
             var e = batch[i];
+            // Normalise every client timestamp to a true UTC instant up-front so
+            // drift logging, the session-end gate, storage, and audit comparisons
+            // all operate on real instants regardless of JSON binding quirks.
+            e = e with { ClientTimestamp = AsUtc(e.ClientTimestamp) };
             ackTs[i] = serverTs;
 
             // Normalise kind/source to lowercase so "Punch_In" or "App_Foreground"
@@ -112,16 +134,26 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             var normKind   = e.Kind?.ToLowerInvariant() ?? string.Empty;
             var normSource = e.Source?.ToLowerInvariant() ?? string.Empty;
 
-            // ClientTimestamp range check: reject clocks that are off by more than
-            // the tolerance. Prevents far-future/past records and mitigates replays.
-            var clientDrift = (e.ClientTimestamp - serverTs).Duration();
+            // Compute clock drift from X-Device-Time header (deviceTimeAtUpload), not
+            // from ClientTimestamp. ClientTimestamp may be hours old if the device was
+            // offline — that is not clock error. deviceTimeAtUpload is the device's
+            // current time at the moment it sent this HTTP request, so the difference
+            // from serverTs is pure clock error with no offline duration mixed in.
+            // Events are NEVER rejected for clock reasons; drift is recorded for ops.
+            int driftSecs = 0;
+            bool isSuspicious = false;
+            if (deviceTimeAtUpload.HasValue)
+            {
+                driftSecs   = (int)Math.Abs((deviceTimeAtUpload.Value - serverTs).TotalSeconds);
+                isSuspicious = driftSecs > (int)ClockDriftSuspectThreshold.TotalSeconds;
+            }
 
-            // Warn on >5-minute drift so ops can identify phones with wrong clocks.
-            if (clientDrift > TimeSpan.FromMinutes(5) && clientDrift <= ClientTimestampTolerance)
+            // Log a warning so ops can identify phones with wrong clocks.
+            if (isSuspicious)
             {
                 Console.WriteLine(
-                    $"[Ingestor] clock drift warning: event {e.Id} member {e.MemberId} " +
-                    $"drift={clientDrift.TotalMinutes:F1}m client={e.ClientTimestamp:O} server={serverTs:O}");
+                    $"[Ingestor] clock suspicious: event {e.Id} member {e.MemberId} " +
+                    $"drift={driftSecs}s device={deviceTimeAtUpload:O} server={serverTs:O}");
             }
 
             if (e.Id == Guid.Empty
@@ -132,11 +164,6 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 outcomes[i] = "rejected";
                 reasons[i]  = "invalid_payload";
             }
-            else if (clientDrift > ClientTimestampTolerance)
-            {
-                outcomes[i] = "rejected";
-                reasons[i]  = "clock_drift";
-            }
             // Trainer sending an event for a batch they are not assigned to.
             else if (allowedBatchIds is not null
                 && e.BatchId.HasValue
@@ -145,12 +172,15 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 outcomes[i] = "rejected";
                 reasons[i]  = "batch_not_assigned"; // recoverable after token refresh
             }
-            // Reject only events whose clientTimestamp is before the session-end time.
-            // A second session on the same IST day produces events with clientTimestamp
-            // after endedAt — those are accepted, not rejected as "session_ended".
-            else if (e.BatchId.HasValue
+            // Session-end gate: rejects only punch_in events whose clientTimestamp
+            // is AFTER the session end (a mark claimed to be made after close).
+            // punch_out events are always accepted, and punch_in events made before
+            // the session ended are always accepted however late they sync —
+            // offline trainers must never lose marks.
+            else if (normKind == "punch_in"
+                && e.BatchId.HasValue
                 && sessionEndTimes.TryGetValue(e.BatchId.Value, out var endedAt)
-                && e.ClientTimestamp < endedAt)
+                && e.ClientTimestamp > endedAt)
             {
                 outcomes[i] = "rejected";
                 reasons[i]  = "session_ended";
@@ -173,7 +203,9 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                     // The admin dashboard can query sync_audits for reason=conflict_other_trainer_marked.
                 }
                 // Store normalised strings so DB values are always lowercase.
-                accepted.Add((i, e with { Kind = normKind, Source = normSource }));
+                // Carry drift info so the fast-path INSERT can persist it.
+                accepted.Add((i, e with { Kind = normKind, Source = normSource },
+                              driftSecs, isSuspicious));
             }
         }
 
@@ -185,7 +217,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             if (inserted is not null)
             {
                 // inserted = set of idempotency keys that actually got a new row
-                foreach (var (idx, e) in accepted)
+                foreach (var (idx, e, _, _) in accepted)
                     outcomes[idx] = inserted.Contains(e.IdempotencyKey!) ? "accepted" : "duplicate";
             }
             else
@@ -219,7 +251,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
     // ──────────────────────────────────────────────────────────────────────────
     private async Task<HashSet<string>?> TryNativeUpsertAsync(
         Guid tenantId, Guid userId, DateTime serverTs, DateOnly istDay,
-        List<(int Index, AttendanceEventIn Event)> accepted,
+        List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious)> accepted,
         CancellationToken ct)
     {
         // Only run on Npgsql — SQLite does not support $n parameters or the
@@ -230,31 +262,29 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
         // Columns: id, tenant_id, user_id, member_id, batch_id, center_id,
         //          kind, client_timestamp, server_timestamp, server_day,
         //          latitude, longitude, gps_accuracy_meters, photo_object_key,
-        //          reason, source, idempotency_key, created_at
-        const int ColCount = 18;
+        //          reason, source, idempotency_key, created_at,
+        //          clock_drift_seconds, is_clock_suspicious
+        const int ColCount = 20;
         var sb = new StringBuilder(512);
         sb.Append(
             "INSERT INTO attendance_events " +
             "(id,tenant_id,user_id,member_id,batch_id,center_id," +
             "kind,client_timestamp,server_timestamp,server_day," +
             "latitude,longitude,gps_accuracy_meters,photo_object_key," +
-            "reason,source,idempotency_key,created_at) VALUES ");
+            "reason,source,idempotency_key,created_at," +
+            "clock_drift_seconds,is_clock_suspicious) VALUES ");
 
         var parms = new List<NpgsqlParameter>(accepted.Count * ColCount);
         for (var r = 0; r < accepted.Count; r++)
         {
-            var (_, e) = accepted[r];
+            var (_, e, driftSecs, isSuspicious) = accepted[r];
             var b = r * ColCount;
             if (r > 0) sb.Append(',');
-            // Use named parameters (@p1, @p2, …) instead of positional ($1, $2, …).
-            // Positional parameters require an empty ParameterName on the NpgsqlParameter
-            // object; when the DbCommand is obtained via conn.CreateCommand() (rather than
-            // NpgsqlDataSource), Npgsql does not always honour empty-name params and the
-            // driver sends "0 parameters" to Postgres, causing error 08P01.
             sb.Append($"(@p{b+1},@p{b+2},@p{b+3},@p{b+4},@p{b+5},@p{b+6}," +
                       $"@p{b+7},@p{b+8},@p{b+9},@p{b+10}," +
                       $"@p{b+11},@p{b+12},@p{b+13},@p{b+14}," +
-                      $"@p{b+15},@p{b+16},@p{b+17},@p{b+18})");
+                      $"@p{b+15},@p{b+16},@p{b+17},@p{b+18}," +
+                      $"@p{b+19},@p{b+20})");
 
             parms.AddRange([
                 new NpgsqlParameter($"p{b+1}",  e.Id),
@@ -275,6 +305,8 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 new NpgsqlParameter($"p{b+16}", e.Source),
                 new NpgsqlParameter($"p{b+17}", e.IdempotencyKey!),
                 new NpgsqlParameter($"p{b+18}", serverTs),
+                new NpgsqlParameter($"p{b+19}", driftSecs),
+                new NpgsqlParameter($"p{b+20}", isSuspicious),
             ]);
         }
 
@@ -305,7 +337,6 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             if (weOpenedConn) await conn.CloseAsync();
         }
 
-        // Also emit to EF rollup queue via a lightweight notification.
         await NotifyRollupAsync(tenantId, accepted
             .Where(a => inserted.Contains(a.Event.IdempotencyKey!))
             .Select(a => (a.Event.MemberId ?? userId, DateOnly.FromDateTime(ToIst(serverTs))))
@@ -323,10 +354,10 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
     // ──────────────────────────────────────────────────────────────────────────
     private async Task EfFallbackAsync(
         Guid tenantId, Guid userId, DateTime serverTs, DateOnly istDay,
-        List<(int Index, AttendanceEventIn Event)> accepted,
+        List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious)> accepted,
         string[] outcomes, DateTime[] ackTs, CancellationToken ct)
     {
-        foreach (var (idx, e) in accepted)
+        foreach (var (idx, e, driftSecs, isSuspicious) in accepted)
         {
             var existingTs = await db.AttendanceEvents
                 .Where(x => x.TenantId == tenantId
@@ -357,6 +388,8 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 PhotoObjectKey = e.PhotoObjectKey, Reason = e.Reason, Source = e.Source,
                 IdempotencyKey = e.IdempotencyKey!,
                 CreatedAt = serverTs,
+                ClockDriftSeconds = driftSecs,
+                IsClockSuspicious = isSuspicious,
             });
             outcomes[idx] = "accepted";
 

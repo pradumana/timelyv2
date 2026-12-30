@@ -1,4 +1,4 @@
-import type * as SQLite from 'expo-sqlite';
+import * as SQLite from 'expo-sqlite';
 import { openDb, tx } from './db';
 import type { AttendanceEventIn } from '../api/types';
 import { istDayKey, utcNowIso } from '../lib/time';
@@ -232,7 +232,7 @@ export async function requeueRecoverableQuarantined(): Promise<number> {
     `UPDATE attendance_outbox
         SET state = 'queued', attempts = 0, next_retry_at = 0, updated_at = ?
       WHERE state = 'quarantined'
-        AND (reject_reason IS NULL OR reject_reason IN ('batch_not_assigned', 'session_ended'))`,
+        AND (reject_reason IS NULL OR reject_reason IN ('batch_not_assigned', 'session_ended', 'clock_drift'))`,
     [utcNowIso()],
   );
   return result.changes ?? 0;
@@ -575,12 +575,15 @@ export function computeAttendanceCounts(
  */
 export async function recordSessionStart(batchId: string, istDay: string): Promise<void> {
   const db = await openDb();
+  const startedAt = new Date().toISOString();
   await db.runAsync(
     `INSERT INTO session_starts (batch_id, local_day, started_at_iso)
        VALUES (?, ?, ?)
        ON CONFLICT (batch_id, local_day) DO NOTHING`,
-    [batchId, istDay, new Date().toISOString()],
+    [batchId, istDay, startedAt],
   );
+  // Queue for server sync — enqueueSessionStart is idempotent.
+  await enqueueSessionStart(batchId, istDay, startedAt);
 }
 
 /**
@@ -788,4 +791,216 @@ export async function readAttendanceCache(
     });
   }
   return result;
+}
+
+// ─── Session-start outbox ─────────────────────────────────────────────────────
+// Queues POST /v1/attendance/sessions/start offline.
+// One row per batch per IST day (PRIMARY KEY). First write wins; retries are free.
+
+export interface SessionStartOutboxRow {
+  batch_id: string;
+  ist_day: string;
+  client_started_at: string;
+  attempts: number;
+  next_retry_at: number;
+  state: string;
+}
+
+export async function enqueueSessionStart(
+  batchId: string,
+  istDay: string,
+  clientStartedAt: string,
+): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `INSERT INTO session_start_outbox (batch_id, ist_day, client_started_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (batch_id, ist_day) DO NOTHING`,
+    [batchId, istDay, clientStartedAt],
+  );
+}
+
+export async function dueSessionStartRows(): Promise<SessionStartOutboxRow[]> {
+  const db = await openDb();
+  return db.getAllAsync<SessionStartOutboxRow>(
+    `SELECT * FROM session_start_outbox
+      WHERE state IN ('queued','failed') AND next_retry_at <= ?
+      ORDER BY ist_day ASC`,
+    [Date.now()],
+  );
+}
+
+export async function markSessionStartUploading(batchId: string, istDay: string): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_start_outbox SET state = 'uploading' WHERE batch_id = ? AND ist_day = ?`,
+    [batchId, istDay],
+  );
+}
+
+export async function markSessionStartSynced(batchId: string, istDay: string): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_start_outbox SET state = 'synced' WHERE batch_id = ? AND ist_day = ?`,
+    [batchId, istDay],
+  );
+}
+
+export async function markSessionStartFailed(row: SessionStartOutboxRow): Promise<void> {
+  const db = await openDb();
+  const attempts = row.attempts + 1;
+  const state    = attempts >= 10 ? 'quarantined' : 'failed';
+  const nextRetry = state === 'failed'
+    ? Date.now() + Math.min(2 ** attempts * 5_000, 15 * 60_000)
+    : 0;
+  await db.runAsync(
+    `UPDATE session_start_outbox
+        SET attempts = ?, state = ?, next_retry_at = ?
+      WHERE batch_id = ? AND ist_day = ?`,
+    [attempts, state, nextRetry, row.batch_id, row.ist_day],
+  );
+}
+
+/**
+ * Transient failure path (network error, timeout, HTTP 5xx): the row stays
+ * retryable but the attempt counter is NOT incremented, so connectivity
+ * problems can never quarantine a queued session start.
+ */
+export async function markSessionStartTransientRetry(row: SessionStartOutboxRow): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_start_outbox
+        SET state = 'failed', attempts = attempts, next_retry_at = ?
+      WHERE batch_id = ? AND ist_day = ?`,
+    [Date.now() + 60_000, row.batch_id, row.ist_day],
+  );
+}
+
+export async function resetStuckSessionStartUploading(_olderThanMs: number): Promise<void> {
+  // Crash recovery: rows left 'uploading' by a killed process return to the queue.
+  // session_start_outbox carries no updated_at column, so every drain resets any
+  // 'uploading' row — safe because session outbox drains are single-writer (the
+  // same `draining` mutex guards drainSessionStartOutbox within drainOutbox).
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_start_outbox SET state = 'queued', next_retry_at = 0
+      WHERE state = 'uploading'`,
+    [],
+  );
+}
+
+// ─── Session-end outbox ───────────────────────────────────────────────────────
+// Queues POST /v1/attendance/sessions/end offline.
+// Replaces the fire-and-forget api.endSession() call in commitEndSession().
+
+export interface SessionEndOutboxRow {
+  batch_id: string;
+  ist_day: string;
+  ended_at_iso: string;
+  attempts: number;
+  next_retry_at: number;
+  state: string;
+}
+
+export async function enqueueSessionEnd(
+  batchId: string,
+  istDay: string,
+  endedAtIso: string,
+): Promise<void> {
+  const db = await openDb();
+  // ON CONFLICT DO UPDATE so a second End Session tap (e.g. after app restart)
+  // refreshes the ended_at time and resets the row to queued.
+  await db.runAsync(
+    `INSERT INTO session_end_outbox (batch_id, ist_day, ended_at_iso)
+       VALUES (?, ?, ?)
+       ON CONFLICT (batch_id, ist_day) DO UPDATE SET
+         ended_at_iso  = excluded.ended_at_iso,
+         state         = 'queued',
+         attempts      = 0,
+         next_retry_at = 0`,
+    [batchId, istDay, endedAtIso],
+  );
+}
+
+export async function dueSessionEndRows(): Promise<SessionEndOutboxRow[]> {
+  const db = await openDb();
+  return db.getAllAsync<SessionEndOutboxRow>(
+    `SELECT * FROM session_end_outbox
+      WHERE state IN ('queued','failed') AND next_retry_at <= ?
+      ORDER BY ist_day ASC`,
+    [Date.now()],
+  );
+}
+
+export async function markSessionEndUploading(batchId: string, istDay: string): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_end_outbox SET state = 'uploading' WHERE batch_id = ? AND ist_day = ?`,
+    [batchId, istDay],
+  );
+}
+
+export async function markSessionEndSynced(batchId: string, istDay: string): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_end_outbox SET state = 'synced' WHERE batch_id = ? AND ist_day = ?`,
+    [batchId, istDay],
+  );
+}
+
+export async function markSessionEndFailed(row: SessionEndOutboxRow): Promise<void> {
+  const db = await openDb();
+  const attempts = row.attempts + 1;
+  const state    = attempts >= 10 ? 'quarantined' : 'failed';
+  const nextRetry = state === 'failed'
+    ? Date.now() + Math.min(2 ** attempts * 5_000, 15 * 60_000)
+    : 0;
+  await db.runAsync(
+    `UPDATE session_end_outbox
+        SET attempts = ?, state = ?, next_retry_at = ?
+      WHERE batch_id = ? AND ist_day = ?`,
+    [attempts, state, nextRetry, row.batch_id, row.ist_day],
+  );
+}
+
+/**
+ * Transient failure path (network error, timeout, HTTP 5xx): the row stays
+ * retryable but the attempt counter is NOT incremented, so connectivity
+ * problems can never quarantine a queued End Session. Short retry cadence.
+ */
+export async function markSessionEndTransientRetry(row: SessionEndOutboxRow): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_end_outbox
+        SET state = 'failed', attempts = attempts, next_retry_at = ?
+      WHERE batch_id = ? AND ist_day = ?`,
+    [Date.now() + 60_000, row.batch_id, row.ist_day],
+  );
+}
+
+/** Crash recovery: session_end_outbox rows left 'uploading' return to the queue. */
+export async function resetStuckSessionEndUploading(): Promise<void> {
+  const db = await openDb();
+  await db.runAsync(
+    `UPDATE session_end_outbox SET state = 'queued', next_retry_at = 0
+      WHERE state = 'uploading'`,
+    [],
+  );
+}
+
+/** True when the error is connectivity/timeout/server-side (retryable without penalty). */
+export function isTransientSyncError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return true; // no status at all → network
+  const e = err as { response?: { status?: number }; status?: number };
+  const status = e.response?.status ?? e.status;
+  if (status == null) return true;  // network / timeout / DNS
+  return status >= 500 || status === 408 || status === 429;
+}
+
+/** True when the error is an auth failure (401/403) — never counts toward quarantine. */
+export function isAuthSyncError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { response?: { status?: number }; status?: number };
+  const status = e.response?.status ?? e.status;
+  return status === 401 || status === 403;
 }

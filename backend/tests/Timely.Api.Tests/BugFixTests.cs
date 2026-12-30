@@ -141,13 +141,11 @@ public sealed class Bug3_SessionEndGateTests : IDisposable
     }
 
     [Fact]
-    public async Task Events_for_ended_session_are_rejected()
+    public async Task Events_made_before_session_end_are_accepted_even_when_synced_late()
     {
         var (tenantId, batchId) = await Seed();
         var istDay = DateOnly.FromDateTime(new DateTime(2026, 12, 16, 10 + 5, 30, 0));
-
-        // Session ended at clock time. The event's clientTimestamp is 1 minute
-        // BEFORE the session ended, so it belongs to the old session and must be rejected.
+        // Mark made 1 minute BEFORE the session ended — accepted however late it syncs.
         var sessionEndTime = _clock.UtcNow;
         _db.SessionEnds.Add(new SessionEnd
         {
@@ -155,13 +153,30 @@ public sealed class Bug3_SessionEndGateTests : IDisposable
             BatchId = batchId, IstDay = istDay, EndedAt = sessionEndTime,
         });
         await _db.SaveChangesAsync();
-
         var ingestor = new AttendanceIngestor(_db, _clock);
-        // clientTimestamp before endedAt → belongs to the closed session → rejected
         var evt = MakeEvent() with { BatchId = batchId, ClientTimestamp = sessionEndTime.AddMinutes(-1) };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
-
+        Assert.Equal("accepted", result.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
+    }
+    [Fact]
+    public async Task Punch_in_claimed_made_after_session_end_is_rejected()
+    {
+        var (tenantId, batchId) = await Seed();
+        var istDay = DateOnly.FromDateTime(new DateTime(2026, 12, 16, 10 + 5, 30, 0));
+        var sessionEndTime = _clock.UtcNow;
+        _db.SessionEnds.Add(new SessionEnd
+        {
+            TenantId = tenantId, UserId = tenantId,
+            BatchId = batchId, IstDay = istDay, EndedAt = sessionEndTime,
+        });
+        await _db.SaveChangesAsync();
+        var ingestor = new AttendanceIngestor(_db, _clock);
+        // clientTimestamp AFTER endedAt — mark claimed after close — rejected.
+        var evt = MakeEvent() with { BatchId = batchId, ClientTimestamp = sessionEndTime.AddMinutes(5) };
+        var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
         Assert.Equal("rejected", result.Single().Outcome);
+        Assert.Equal("session_ended", result.Single().Reason);
         Assert.Equal(0, await _db.AttendanceEvents.CountAsync());
     }
 
@@ -212,14 +227,15 @@ public sealed class Bug3_SessionEndGateTests : IDisposable
         await _db.SaveChangesAsync();
 
         var ingestor = new AttendanceIngestor(_db, _clock);
-        // evtForA: clientTimestamp before endedAt → belongs to closed session → rejected
+        // evtForA: clientTimestamp BEFORE endedAt — mark made during the session,
+        // so it is accepted however late it syncs (Change 4 follow-up contract).
         var evtForA = MakeEvent() with { BatchId = batchA, ClientTimestamp = sessionEndTime.AddMinutes(-1) };
         // evtForB: different batch, not ended → accepted
         var evtForB = MakeEvent() with { BatchId = batchB, IdempotencyKey = "k-b-" + Guid.NewGuid().ToString("N") };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evtForA, evtForB], default);
-
-        Assert.Equal("rejected", result[0].Outcome);
+        Assert.Equal("accepted", result[0].Outcome);
         Assert.Equal("accepted", result[1].Outcome);
+        Assert.Equal(2, await _db.AttendanceEvents.CountAsync());
     }
 
     [Fact]
@@ -417,15 +433,10 @@ public sealed class OfflineMarkAfterSessionEndTests : IDisposable
     }
 
     [Fact]
-    public async Task Offline_mark_synced_after_session_end_is_rejected()
+    public async Task Offline_mark_synced_after_session_end_is_accepted()
     {
-        // This documents the strict-but-safe behaviour: an offline punch_in
-        // that arrives after /sessions/end is called is rejected, even if the
-        // clientTimestamp is before the session ended. This prevents attendance
-        // fraud but may penalise rare legitimate offline scenarios.
-        // The spec says "accept only if it can be validated as made in time;
-        // otherwise flag it" — we flag (reject) since we cannot reliably verify
-        // the client clock.
+        // An offline punch_in made BEFORE the session ended must be accepted when
+        // it finally syncs — sync delay must never lose a legitimate mark.
         var (tenantId, batchId) = await Seed();
         var istDay = new DateOnly(2026, 12, 16);
         _db.SessionEnds.Add(new SessionEnd
@@ -434,17 +445,15 @@ public sealed class OfflineMarkAfterSessionEndTests : IDisposable
             BatchId = batchId, IstDay = istDay, EndedAt = _clock.UtcNow,
         });
         await _db.SaveChangesAsync();
-
         var ingestor = new AttendanceIngestor(_db, _clock);
-        // Client claims the mark was made 1 hour ago (before the session ended),
-        // but the server receives it now, after the session end is recorded.
         var offlineMark = MakeEvent() with
         {
             BatchId = batchId,
-            ClientTimestamp = _clock.UtcNow.AddHours(-1), // claimed early
+            ClientTimestamp = _clock.UtcNow.AddHours(-1), // made before the end
         };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [offlineMark], default);
-        Assert.Equal("rejected", result.Single().Outcome);
+        Assert.Equal("accepted", result.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
     }
 
     private async Task<(Guid tenantId, Guid batchId)> Seed()
@@ -626,15 +635,18 @@ public sealed class GraceWindowRestartTests : IDisposable
     }
 
     [Fact]
-    public async Task Severely_skewed_clock_beyond_48h_is_rejected()
+    public async Task Severely_skewed_clock_beyond_48h_is_accepted_not_rejected()
     {
+        // Change 4 contract: the 48-hour clock_drift rejection is removed.
+        // A wildly wrong device clock must never cause attendance data loss;
+        // the mark is accepted and drift is surfaced via X-Device-Time columns.
         var clock    = new FixedClock(new DateTime(2026, 12, 16, 10, 0, 0, DateTimeKind.Utc));
         var tenantId = await Seed(clock);
         var ingestor = new AttendanceIngestor(_db, clock);
         var evt = MakeEvent(clock) with { ClientTimestamp = clock.UtcNow.AddDays(3) };
         var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
-        Assert.Equal("rejected", result.Single().Outcome);
-        Assert.Equal(0, await _db.AttendanceEvents.CountAsync());
+        Assert.Equal("accepted", result.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
     }
 
     private async Task<Guid> Seed(FixedClock clock)
@@ -648,6 +660,125 @@ public sealed class GraceWindowRestartTests : IDisposable
     private static AttendanceEventIn MakeEvent(FixedClock clock) => new(
         Id: Guid.NewGuid(), IdempotencyKey: "k-" + Guid.NewGuid().ToString("N"),
         Kind: "punch_in", ClientTimestamp: clock.UtcNow,
+        MemberId: null, BatchId: null, CenterId: null,
+        Latitude: null, Longitude: null, GpsAccuracyMeters: null,
+        PhotoObjectKey: null, Reason: null, Source: "app_foreground", Attempt: 1);
+
+    public void Dispose() { _db.Dispose(); _conn.Dispose(); }
+    private sealed class FixedClock(DateTime now) : IClock { public DateTime UtcNow => now; }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Official session end = ClientEndedAt (device tap time) with EndedAt fallback.
+// Scenario under test: trainer ends at 12:30 device time; the queued end syncs at
+// 18:00 server time. A 15:00 check-in is AFTER the official end → rejected. A
+// 12:00 check-in is BEFORE the official end → accepted however late it syncs.
+// ═══════════════════════════════════════════════════════════════════════════════
+public sealed class SessionOfficialEndTests : IDisposable
+{
+    private readonly SqliteConnection _conn = new("DataSource=:memory:");
+    private readonly AppDbContext _db;
+    private readonly FixedClock _clock = new(new DateTime(2026, 12, 16, 12, 30, 0, DateTimeKind.Utc)); // 18:00 IST sync receipt
+
+    public SessionOfficialEndTests()
+    {
+        _conn.Open();
+        _db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(_conn).Options);
+        _db.Database.EnsureCreated();
+    }
+
+    [Fact]
+    public async Task Check_in_after_device_end_is_rejected_and_before_device_end_is_accepted()
+    {
+        var (tenantId, batchId) = await Seed();
+        var istDay = new DateOnly(2026, 12, 16);
+
+        // Official end: device tapped End Session at 12:30Z; server received it at 18:00Z.
+        _db.SessionEnds.Add(new SessionEnd
+        {
+            TenantId = tenantId, UserId = tenantId,
+            BatchId = batchId, IstDay = istDay,
+            ClientEndedAt = new DateTime(2026, 12, 16, 12, 30, 0, DateTimeKind.Utc),
+            EndedAt        = new DateTime(2026, 12, 16, 18,  0, 0, DateTimeKind.Utc),
+            ServerReceivedAt = new DateTime(2026, 12, 16, 18, 0, 0, DateTimeKind.Utc),
+        });
+        await _db.SaveChangesAsync();
+
+        var ingestor = new AttendanceIngestor(_db, _clock);
+
+        // 15:00Z check-in — after the device end (12:30Z) → rejected.
+        var lateEvt = MakeEvent("late") with
+        {
+            BatchId = batchId,
+            ClientTimestamp = new DateTime(2026, 12, 16, 15, 0, 0, DateTimeKind.Utc),
+        };
+        var rLate = await ingestor.IngestAsync(tenantId, tenantId, [lateEvt], default);
+
+        // 12:00Z check-in — before the device end → accepted even though it syncs at 18:00.
+        var earlyEvt = MakeEvent("early") with
+        {
+            BatchId = batchId,
+            ClientTimestamp = new DateTime(2026, 12, 16, 12, 0, 0, DateTimeKind.Utc),
+        };
+        var rEarly = await ingestor.IngestAsync(tenantId, tenantId, [earlyEvt], default);
+
+        Assert.Equal("rejected", rLate.Single().Outcome);
+        Assert.Equal("session_ended", rLate.Single().Reason);
+        Assert.Equal("accepted", rEarly.Single().Outcome);
+        Assert.Equal(1, await _db.AttendanceEvents.CountAsync());
+    }
+
+    [Fact]
+    public async Task Rows_without_ClientEndedAt_fall_back_to_EndedAt()
+    {
+        // Pre-column rows: ClientEndedAt null → EndedAt (server receipt) is official.
+        var (tenantId, batchId) = await Seed();
+        var istDay = new DateOnly(2026, 12, 16);
+        _db.SessionEnds.Add(new SessionEnd
+        {
+            TenantId = tenantId, UserId = tenantId,
+            BatchId = batchId, IstDay = istDay,
+            ClientEndedAt = null,
+            EndedAt        = new DateTime(2026, 12, 16, 12, 30, 0, DateTimeKind.Utc),
+            ServerReceivedAt = new DateTime(2026, 12, 16, 12, 30, 0, DateTimeKind.Utc),
+        });
+        await _db.SaveChangesAsync();
+
+        var ingestor = new AttendanceIngestor(_db, _clock);
+        var lateEvt = MakeEvent("latefb") with
+        {
+            BatchId = batchId,
+            ClientTimestamp = new DateTime(2026, 12, 16, 15, 0, 0, DateTimeKind.Utc),
+        };
+        var earlyEvt = MakeEvent("earlyfb") with
+        {
+            BatchId = batchId,
+            IdempotencyKey = "k-earlyfb-" + Guid.NewGuid().ToString("N"),
+            ClientTimestamp = new DateTime(2026, 12, 16, 12, 0, 0, DateTimeKind.Utc),
+        };
+        var r1 = await ingestor.IngestAsync(tenantId, tenantId, [lateEvt], default);
+        var r2 = await ingestor.IngestAsync(tenantId, tenantId, [earlyEvt], default);
+
+        Assert.Equal("rejected", r1.Single().Outcome);   // 15:00 > fallback 12:30
+        Assert.Equal("accepted", r2.Single().Outcome);   // 12:00 < fallback 12:30
+    }
+
+    private async Task<(Guid tenantId, Guid batchId)> Seed()
+    {
+        var t = new Tenant { Name = Guid.NewGuid().ToString() };
+        _db.Tenants.Add(t); await _db.SaveChangesAsync();
+        var c = new Center { TenantId = t.Id, Code = "C-" + Guid.NewGuid().ToString("N")[..6], Name = "Ctr", UpdatedAt = _clock.UtcNow };
+        _db.Centers.Add(c); await _db.SaveChangesAsync();
+        var b = new Batch { TenantId = t.Id, CenterId = c.Id, Code = "B-" + Guid.NewGuid().ToString("N")[..6], Name = "Batch", StartsOn = new DateOnly(2026, 1, 1), UpdatedAt = _clock.UtcNow };
+        _db.Batches.Add(b); await _db.SaveChangesAsync();
+        var u = new User { TenantId = t.Id, EmployeeCode = "E-" + Guid.NewGuid().ToString("N")[..6], FullName = "T", Role = "trainer", PasswordHash = "v1.1.A.A", CreatedAt = _clock.UtcNow, UpdatedAt = _clock.UtcNow };
+        _db.Users.Add(u); await _db.SaveChangesAsync();
+        return (t.Id, b.Id);
+    }
+
+    private AttendanceEventIn MakeEvent(string suffix) => new(
+        Id: Guid.NewGuid(), IdempotencyKey: "k-" + suffix + "-" + Guid.NewGuid().ToString("N"),
+        Kind: "punch_in", ClientTimestamp: _clock.UtcNow,
         MemberId: null, BatchId: null, CenterId: null,
         Latitude: null, Longitude: null, GpsAccuracyMeters: null,
         PhotoObjectKey: null, Reason: null, Source: "app_foreground", Attempt: 1);

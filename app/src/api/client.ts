@@ -24,6 +24,9 @@ let refreshing: Promise<void> | null = null;
 http.interceptors.request.use((config) => {
   const token = session.accessToken;
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  // X-Device-Time: device's current clock at send time, used by the server
+  // for pure clock-error detection (no offline delay mixed in).
+  config.headers['X-Device-Time'] = new Date().toISOString();
   return config;
 });
 
@@ -104,17 +107,37 @@ export const api = {
   async registerDeviceToken(token: string, platform: 'ios' | 'android'): Promise<void> {
     await http.post('/v1/push/device-tokens', { token, platform });
   },
-  async endSession(batchId: string, istDay: string): Promise<void> {
-    // Fire-and-forget: the local SQLite record is the source of truth for the
-    // session-ended state on this device. The server call is best-effort — if
-    // it fails (offline), the UI is already locked and the event will be
-    // retried via the outbox's natural drain cycle (not applicable here since
-    // session ends are not outbox events, but the client blocks future punches).
-    // We deliberately do NOT await this in the UI hot path.
+  async startSession(batchId: string, istDay: string, clientStartedAt: string): Promise<{
+    clientStartedAt: string; serverReceivedAt: string; isSuspicious: boolean;
+    scheduledStartUtc: string | null; scheduledEndUtc: string | null;
+  }> {
+    const { data } = await http.post('/v1/attendance/sessions/start', {
+      batchId,
+      istDay,
+      clientStartedAt,
+    });
+    return data;
+  },
+  async endSession(batchId: string, istDay: string, clientEndedAt?: string): Promise<void> {
+    // Called by the durable session_end_outbox drain, not directly from the UI.
+    // clientEndedAt is the device clock at the moment the trainer tapped
+    // End Session — stored server-side for audit/display parity.
     await http.post('/v1/attendance/sessions/end', {
       batchId,
       istDay: new Date(`${istDay}T00:00:00Z`).toISOString().slice(0, 10),
+      clientEndedAt: clientEndedAt ?? new Date().toISOString(),
     });
+  },
+  async sessionState(batchId: string, istDay: string): Promise<{
+    started: boolean; clientStartedAt?: string | null;
+    serverReceivedAt?: string | null; isSuspicious: boolean;
+    scheduledStartUtc?: string | null; scheduledEndUtc?: string | null;
+    ended: boolean; endedAt?: string | null; clientEndedAt?: string | null;
+  }> {
+    const { data } = await http.get('/v1/attendance/sessions/state', {
+      params: { batchId, istDay },
+    });
+    return data;
   },
   async sessionEnded(batchId: string, istDay: string): Promise<{ ended: boolean; endedAt?: string | null }> {
     const { data } = await http.get<{ ended: boolean; endedAt?: string | null }>(

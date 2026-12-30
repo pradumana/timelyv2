@@ -45,11 +45,19 @@ public static class AttendanceEndpoints
 
         // Idempotent, per-event-acked ingestion. Clients may replay whole chunks safely.
         group.MapPost("/events:batch", async (BatchRequest batch, ClaimsPrincipal principal,
-            AttendanceIngestor ingestor, CancellationToken ct) =>
+            HttpContext ctx, AttendanceIngestor ingestor, CancellationToken ct) =>
         {
             var (tenantId, userId) = PrincipalIds(principal);
             var allowed = AuthorisedBatchIds(principal);
-            var acks = await ingestor.IngestAsync(tenantId, userId, batch.Events, ct, allowed);
+            // X-Device-Time header: device's current clock at send time.
+            // Used for pure clock-error detection (no offline delay mixed in).
+            DateTime? deviceTime = null;
+            if (ctx.Request.Headers.TryGetValue("X-Device-Time", out var dth)
+                && DateTime.TryParse(dth.FirstOrDefault(), null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var dt))
+                deviceTime = dt;
+
+            var acks = await ingestor.IngestAsync(tenantId, userId, batch.Events, ct, allowed, deviceTime);
             return Results.Ok(new BatchResponse(
                 acks.Select(a => new EventAck(a.Id, a.IdempotencyKey, a.Outcome, a.ServerTimestamp, a.Reason)).ToList()));
         });
