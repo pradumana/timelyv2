@@ -81,15 +81,20 @@ function buildStudentRows(
   return members.items.map(m => {
     const dayMap = byMember.get(m.id) ?? new Map<string, AttendanceSummary>();
     let present = 0, partial = 0, absent = 0;
+    // Attendance % comes from the server-computed daily percentages — the same
+    // numbers the app and the attendance report show. Days with no record
+    // (absent) contribute 0.
+    let pctSum = 0;
     for (const d of dates) {
       const rec = dayMap.get(d);
       if (!rec) { absent++; continue; }
       if (rec.status === 'present') present++;
       else if (rec.status === 'partial') partial++;
       else absent++;
+      pctSum += rec.percentage ?? 0;
     }
     const total = dates.length;
-    const pct   = total > 0 ? Math.round(((present + partial * 0.5) / total) * 100) : 0;
+    const pct   = total > 0 ? Math.round(pctSum / total) : 0;
     return {
       memberId: m.id,
       code: m.code,
@@ -383,7 +388,7 @@ function StatusTracker({ rows, dates }: { rows: StudentRow[]; dates: string[] })
                   <td
                     key={d}
                     className={`${styles.td} ${styles.cell} ${statusClass(rec?.status)}`}
-                    title={rec ? `${fmtTime(rec.firstIn)} – ${fmtTime(rec.lastOut)}` : 'Absent / no record'}
+                    title={rec ? `${fmtTime(rec.firstIn)} – ${fmtTime(rec.lastOut)} · ${rec.percentage ?? 0}%${rec.missingCheckout ? ' · no check-out' : ''}` : 'Absent / no record'}
                   >
                     {statusSymbol(rec?.status)}
                   </td>
@@ -512,15 +517,18 @@ function AttendanceSummary({ rows, dates }: { rows: StudentRow[]; dates: string[
   if (rows.length === 0) return <div className={styles.empty}>No students found in this batch.</div>;
 
   const summaryRows = dates.map(d => {
-    let p = 0, h = 0, a = 0;
+    let p = 0, h = 0, a = 0, pctSum = 0;
     for (const s of rows) {
-      const st = s.byDay.get(d)?.status;
-      if (st === 'present') p++;
-      else if (st === 'partial') h++;
+      const rec = s.byDay.get(d);
+      if (!rec) { a++; continue; }
+      if (rec.status === 'present') p++;
+      else if (rec.status === 'partial') h++;
       else a++;
+      pctSum += rec.percentage ?? 0;
     }
     const total = rows.length;
-    const pct   = total > 0 ? Math.round(((p + h * 0.5) / total) * 100) : 0;
+    // Per-day attendance % = average of the server-computed member percentages.
+    const pct   = total > 0 ? Math.round(pctSum / total) : 0;
     return { d, p, h, a, total, pct };
   });
 

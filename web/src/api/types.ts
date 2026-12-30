@@ -28,9 +28,33 @@ export interface CreateMemberRequest { code: string; firstName: string; lastName
 
 export interface AttendanceSummary {
   memberId: string; memberCode: string; firstName: string; lastName?: string | null;
-  day: string; status: string; firstIn?: string | null; lastOut?: string | null
+  day: string; status: string; firstIn?: string | null; lastOut?: string | null;
+  /** Server-computed attendance percentage for the day (0–100). Absent days report 0. */
+  percentage?: number;
+  lateMinutes?: number;
+  earlyLeaveMinutes?: number;
+  countedMinutes?: number;
+  missingCheckout?: boolean;
+  scheduledStartUtc?: string | null;
+  scheduledEndUtc?: string | null;
 }
 export interface AttendanceReport { rows: AttendanceSummary[]; page: number; pageSize: number; total: number }
+
+export interface CorrectTimesRequest {
+  memberId: string; day: string;
+  firstIn?: string | null; lastOut?: string | null; reason?: string | null;
+}
+export interface CorrectTimesResponse {
+  memberId: string; day: string; status: string;
+  percentage: number; lateMinutes: number; earlyLeaveMinutes: number;
+  countedMinutes: number; missingCheckout: boolean;
+}
+export interface CorrectionHistoryRow {
+  memberId: string; day: string; actorUserId: string;
+  oldFirstIn?: string | null; newFirstIn?: string | null;
+  oldLastOut?: string | null; newLastOut?: string | null;
+  oldPercentage: number; newPercentage: number; reason?: string | null; createdAt: string;
+}
 
 // Raw shape returned by the backend
 export interface SyncStatsRaw { period: string; stats: { outcome: string; count: number }[] }

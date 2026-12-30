@@ -34,7 +34,21 @@ public sealed record DayRow(
     /// <summary>active | dropout | transferred | completed — mirrors Member.Status</summary>
     string? MemberStatus,
     /// <summary>Device clock timestamp of the earliest punch_in — shown as-is to the trainer.</summary>
-    DateTime? ClientFirstIn = null);
+    DateTime? ClientFirstIn = null,
+    /// <summary>Server-computed attendance percentage for the day (0–100). Absent days report 0.</summary>
+    double Percentage = 0,
+    /// <summary>Whole minutes late after the 15-minute grace window.</summary>
+    int LateMinutes = 0,
+    /// <summary>Whole minutes the student left before the scheduled class end.</summary>
+    int EarlyLeaveMinutes = 0,
+    /// <summary>Scheduled − late − early leave, clamped to 0..scheduled.</summary>
+    int CountedMinutes = 0,
+    /// <summary>True when the student has an In mark but no Out mark — full time till end, flagged for admin.</summary>
+    bool MissingCheckout = false,
+    /// <summary>Scheduled class start used for the day's computation (UTC), null when no timetable.</summary>
+    DateTime? ScheduledStartUtc = null,
+    /// <summary>Scheduled class end used for the day's computation (UTC), null when no timetable.</summary>
+    DateTime? ScheduledEndUtc = null);
 public sealed record ReconcileRow(Guid MemberId, int PunchIns, int PunchOuts, DateTime FirstIn, DateTime LastOut);
 
 public static class AttendanceEndpoints
@@ -45,11 +59,19 @@ public static class AttendanceEndpoints
 
         // Idempotent, per-event-acked ingestion. Clients may replay whole chunks safely.
         group.MapPost("/events:batch", async (BatchRequest batch, ClaimsPrincipal principal,
-            AttendanceIngestor ingestor, CancellationToken ct) =>
+            HttpContext ctx, AttendanceIngestor ingestor, CancellationToken ct) =>
         {
             var (tenantId, userId) = PrincipalIds(principal);
             var allowed = AuthorisedBatchIds(principal);
-            var acks = await ingestor.IngestAsync(tenantId, userId, batch.Events, ct, allowed);
+            // X-Device-Time header: device's current clock at send time.
+            // Used for pure clock-error detection (no offline delay mixed in).
+            DateTime? deviceTime = null;
+            if (ctx.Request.Headers.TryGetValue("X-Device-Time", out var dth)
+                && DateTime.TryParse(dth.FirstOrDefault(), null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var dt))
+                deviceTime = dt;
+
+            var acks = await ingestor.IngestAsync(tenantId, userId, batch.Events, ct, allowed, deviceTime);
             return Results.Ok(new BatchResponse(
                 acks.Select(a => new EventAck(a.Id, a.IdempotencyKey, a.Outcome, a.ServerTimestamp, a.Reason)).ToList()));
         });
@@ -91,7 +113,9 @@ public static class AttendanceEndpoints
                     && memberIds.Contains(d.MemberId)
                     && d.Day >= start && d.Day <= end)
                 .OrderByDescending(d => d.Day)
-                .Select(d => new DayRow(d.MemberId, d.Day, d.FirstIn, d.LastOut, d.Status, null, null))
+                .Select(d => new DayRow(d.MemberId, d.Day, d.FirstIn, d.LastOut, d.Status, null,
+                    d.FirstIn, d.Percentage, d.LateMinutes, d.EarlyLeaveMinutes,
+                    d.CountedMinutes, d.MissingCheckout, d.ScheduledStartUtc, d.ScheduledEndUtc))
                 .ToListAsync(ct);
 
             // Fetch clientTimestamp for the earliest punch_in per member-day so the

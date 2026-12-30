@@ -94,10 +94,7 @@ export default function LoginPage() {
           </button>
         </form>
 
-        <div className={styles.hint}>
-          <p><strong>Admin:</strong> ADMIN01 / Admin#12345</p>
-          <p><strong>Trainer:</strong> TRAINER01 / Praduman@94</p>
-        </div>
+
       </div>
     </div>
   );

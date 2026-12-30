@@ -89,6 +89,10 @@ export const api = {
   attendance: {
     report: (params: { batchId?: string; from?: string; to?: string; page?: number; pageSize?: number }) =>
       http.get('/v1/admin/attendance', { params }).then(r => r.data),
+    correctTimes: (body: import('./types').CorrectTimesRequest) =>
+      http.post<import('./types').CorrectTimesResponse>('/v1/admin/attendance/correct-times', body).then(r => r.data),
+    corrections: (params: { memberId?: string; day?: string }) =>
+      http.get<import('./types').CorrectionHistoryRow[]>('/v1/admin/attendance/corrections', { params }).then(r => r.data),
   },
   tracker: {
     /**

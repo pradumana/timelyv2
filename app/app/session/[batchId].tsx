@@ -26,7 +26,7 @@ import type { BatchDto, MemberDto } from '../../src/api/types';
 import { api } from '../../src/api/client';
 import {
   captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, GRACE_MINUTES,
-  loadDays, checkScheduleWindow,
+  loadDays, checkScheduleWindow, estimateLateAndPct,
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference, getCachedReference } from '../../src/sync/reference';
 import {
@@ -552,16 +552,18 @@ export default function SessionScreen() {
         // Pull server session state so Phone B sees Phone A's session
         const today = istDayKey(utcNowIso());
         try {
-          const ss = await api.sessionEnded(batchId, today);
+          // /sessions/state is authoritative for BOTH start and end — the same
+          // values Phone A recorded (device start time, server end time).
+          const st = await api.sessionState(batchId, today);
           const days = await api.days(batchId, today, today);
           const earliestIn = days
             .filter((d) => d.firstIn)
             .map((d) => d.clientFirstIn ?? d.firstIn!)
             .sort()[0];
-          if (earliestIn) {
-            await upsertServerSessionState(
-              batchId, today, earliestIn, ss.ended ? (ss.endedAt ?? null) : null,
-            );
+          const startedAt = st.started ? (st.clientStartedAt ?? earliestIn ?? null) : null;
+          const endedAt    = st.ended ? (st.endedAt ?? null) : null;
+          if (startedAt) {
+            await upsertServerSessionState(batchId, today, startedAt, endedAt);
           }
         } catch { /* session state is best-effort */ }
 
@@ -631,11 +633,9 @@ export default function SessionScreen() {
   const sessionEnded = sessionEnd !== null;
 
   function lateEstimate(punchInIso: string): { lateMin: number; pct: number } | null {
-    if (!sessionStart) return null;
-    const diffMin = (new Date(punchInIso).getTime() - new Date(sessionStart).getTime()) / 60_000;
-    if (diffMin <= GRACE_MINUTES) return null;
-    const lateMin = Math.round(diffMin - GRACE_MINUTES);
-    return { lateMin, pct: Math.max(0, Math.round(((SESSION_DURATION_MIN - lateMin) / SESSION_DURATION_MIN) * 100)) };
+    // Mirrors the server rule: scheduled class start first, session start only
+    // as the no-timetable fallback. The badge shows what the admin report will.
+    return estimateLateAndPct(batch, sessionStart, punchInIso, SESSION_DURATION_MIN);
   }
 
   async function startSession() {
@@ -927,7 +927,13 @@ export default function SessionScreen() {
       setEndSelectMode(false);
       setEndCheckoutSelection(new Set());
       await recordSessionEnd(b.id, today, endTime);
-      void api.endSession(b.id, today).catch(() => undefined);
+      // Enqueue End Session for durable offline delivery — replaces fire-and-forget.
+      const { enqueueSessionEnd } = await import('../../src/db/outbox');
+      await enqueueSessionEnd(b.id, today, endTime);
+      // Best-effort immediate drain; session_end_outbox retries if offline.
+      void import('../../src/sync/engine').then(({ drainOutbox }) =>
+        drainOutbox().catch(() => undefined),
+      );
       await refreshStates(members);
       bumpEpoch();
       refreshPending();

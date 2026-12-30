@@ -20,6 +20,48 @@ const GPS_MAX_AGE_MS     = 5 * 60_000;
 export const GRACE_MINUTES = 15;
 
 /**
+ * Server-rule preview for the session screen.
+ *
+ * The server is authoritative: start = the SCHEDULED class start, arrival
+ * within start+15:00 counts as the start, and from 15:00 onward late = whole
+ * minutes since start. When the batch has a timetable we preview exactly that
+ * rule so the trainer sees the same numbers the admin report will show. With
+ * no timetable the session start still drives the estimate (fallback path).
+ */
+export function estimateLateAndPct(
+  batch: BatchDto | null,
+  sessionStartIso: string | null,
+  punchInIso: string,
+  fallbackDurationMin = 420,
+): { lateMin: number; pct: number } | null {
+  const arrival = new Date(punchInIso).getTime();
+
+  // Scheduled window present → mirror the server rule.
+  if (batch?.scheduledStartTime && batch.scheduledEndTime) {
+    const istDay = istDayKey(punchInIso);
+    const startMs = new Date(`${istDay}T${batch.scheduledStartTime}:00+05:30`).getTime();
+    const endMs   = new Date(`${istDay}T${batch.scheduledEndTime}:00+05:30`).getTime();
+    const durationMin = Math.round((endMs - startMs) / 60_000);
+    if (durationMin > 0) {
+      const deltaMin = (arrival - startMs) / 60_000;
+      if (deltaMin <= GRACE_MINUTES) return { lateMin: 0, pct: 100 };
+      const lateMin = Math.floor(deltaMin);
+      const pct = Math.max(0, Math.min(100, Math.round(((durationMin - lateMin) / durationMin) * 100)));
+      return { lateMin, pct };
+    }
+  }
+
+  // No timetable → session-start fallback (previous behaviour).
+  if (!sessionStartIso) return null;
+  const startMs = new Date(sessionStartIso).getTime();
+  const deltaMin = (arrival - startMs) / 60_000;
+  if (deltaMin <= GRACE_MINUTES) return { lateMin: 0, pct: 100 };
+  const lateMin = Math.round(deltaMin - GRACE_MINUTES);
+  const pct = Math.max(0, Math.round(((fallbackDurationMin - lateMin) / fallbackDurationMin) * 100));
+  return { lateMin, pct };
+}
+
+/**
  * Attendance reason for a punch_in.
  * on_time  — within the 15-min grace window
  * late_Xmin — after grace window; X = minutes late

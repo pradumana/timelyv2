@@ -79,4 +79,18 @@ export interface DayRow {
   memberStatus: MemberStatus;
   /** Device clock timestamp of the earliest punch_in — same value the trainer saw. */
   clientFirstIn?: string | null;
+  /** Server-computed attendance percentage for the day (0–100). Absent days report 0. */
+  percentage?: number;
+  /** Whole minutes late after the 15-minute grace window. */
+  lateMinutes?: number;
+  /** Whole minutes the student left before the scheduled class end. */
+  earlyLeaveMinutes?: number;
+  /** Scheduled − late − early leave, clamped to 0..scheduled. */
+  countedMinutes?: number;
+  /** True when the student has an In mark but no Out mark — full till end, flagged for admin. */
+  missingCheckout?: boolean;
+  /** Scheduled class start used for the day's computation (UTC), null when no timetable. */
+  scheduledStartUtc?: string | null;
+  /** Scheduled class end used for the day's computation (UTC), null when no timetable. */
+  scheduledEndUtc?: string | null;
 }

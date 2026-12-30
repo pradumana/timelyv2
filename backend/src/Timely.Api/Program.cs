@@ -166,9 +166,14 @@ app.MapDeviceTokenEndpoints();
 app.MapAdminEndpoints();
 app.MapHealthChecks("/health");
 
-// Auto-seed: always runs on startup but Seed.RunAsync is idempotent —
-// it checks for existing data before inserting anything, so this is safe
-// on every restart. Removes the need to set Seed:Enabled in production.
+// Auto-seed: runs on startup when Seed:Enabled is not explicitly "false".
+// Seed.RunAsync is idempotent — it checks for existing data before inserting
+// anything, so this is safe on every restart when enabled. When disabled
+// (Render production sets Seed__Enabled=false), seeding is skipped entirely,
+// which also means a missing Seed__TrainerPassword can never crash boot.
+if (!string.Equals(
+        builder.Configuration["Seed:Enabled"],
+        "false", StringComparison.OrdinalIgnoreCase))
 {
     using var scope = app.Services.CreateScope();
     var db     = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -177,3 +182,6 @@ app.MapHealthChecks("/health");
 }
 
 app.Run();
+
+// Required by WebApplicationFactory<Program> in integration tests.
+public partial class Program { }

@@ -116,9 +116,22 @@ public sealed class AttendanceEvent
     public required string Source { get; set; }
     public required string IdempotencyKey { get; set; }
     public DateTime CreatedAt { get; set; }
+    /// <summary>
+    /// abs(X-Device-Time header − server UTC) in whole seconds at upload time.
+    /// Pure clock error — offline delay is not included.
+    /// </summary>
+    public int  ClockDriftSeconds { get; set; }
+    /// <summary>True when ClockDriftSeconds > 300.</summary>
+    public bool IsClockSuspicious { get; set; }
 }
 
-/// <summary>Materialized daily state maintained by the rollup worker.</summary>
+/// <summary>
+/// Materialized daily state maintained by the rollup worker.
+///
+/// FirstIn / LastOut keep the REAL tap times (device clock / client timestamps)
+/// — the times the trainer saw. The counted time and percentage are stored
+/// separately and are the only values used for attendance-% reporting.
+/// </summary>
 public sealed class AttendanceDay
 {
     public Guid TenantId { get; set; }
@@ -129,6 +142,44 @@ public sealed class AttendanceDay
     /// <summary>present | absent | partial | corrected</summary>
     public required string Status { get; set; }
     public DateTime UpdatedAt { get; set; }
+
+    // ── Attendance rule (computed server-side, shown identically in app + admin) ──
+    /// <summary>Scheduled class start used for this day's computation (UTC). Null = no timetable.</summary>
+    public DateTime? ScheduledStartUtc { get; set; }
+    /// <summary>Scheduled class end used for this day's computation (UTC). Null = no timetable.</summary>
+    public DateTime? ScheduledEndUtc { get; set; }
+    /// <summary>Whole minutes late after the 15-minute grace window (0 = on time).</summary>
+    public int LateMinutes { get; set; }
+    /// <summary>Whole minutes the student left before the scheduled end.</summary>
+    public int EarlyLeaveMinutes { get; set; }
+    /// <summary>Scheduled minutes minus late minus early-leave, clamped to 0..scheduled.</summary>
+    public int CountedMinutes { get; set; }
+    /// <summary>0–100, rounded to 2 decimals. Absent days store 0.</summary>
+    public double Percentage { get; set; }
+    /// <summary>True when the student has an In mark but no Out mark — full time till end, flagged for admin.</summary>
+    public bool MissingCheckout { get; set; }
+}
+
+/// <summary>
+/// Append-only edit history for admin attendance corrections.
+/// One row per correction; nothing is ever updated or deleted here.
+/// </summary>
+public sealed class AttendanceCorrection
+{
+    public long Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid MemberId { get; set; }
+    public DateOnly Day { get; set; }
+    /// <summary>Admin user who made the change (from token).</summary>
+    public Guid ActorUserId { get; set; }
+    public DateTime? OldFirstIn { get; set; }
+    public DateTime? NewFirstIn { get; set; }
+    public DateTime? OldLastOut { get; set; }
+    public DateTime? NewLastOut { get; set; }
+    public double OldPercentage { get; set; }
+    public double NewPercentage { get; set; }
+    public string? Reason { get; set; }
+    public DateTime CreatedAt { get; set; }
 }
 
 /// <summary>Append-only sync audit trail. Never deleted, only queried.</summary>
@@ -184,5 +235,45 @@ public sealed class SessionEnd
     public Guid UserId { get; set; }     // trainer who ended the session
     public Guid BatchId { get; set; }
     public DateOnly IstDay { get; set; }
-    public DateTime EndedAt { get; set; } // server UTC timestamp
+    /// <summary>Server UTC when the end request was processed. Canonical end time.</summary>
+    public DateTime EndedAt { get; set; }
+    /// <summary>Device clock when the trainer tapped End Session. Audit/display only.</summary>
+    public DateTime? ClientEndedAt { get; set; }
+    /// <summary>Server UTC when the row was first written (matches EndedAt on first write).</summary>
+    public DateTime ServerReceivedAt { get; set; }
+    /// <summary>abs(X-Device-Time − server UTC) at upload. Pure clock error, audit only.</summary>
+    public int ClockDriftSeconds { get; set; }
+    /// <summary>True when ClockDriftSeconds > 300.</summary>
+    public bool IsSuspicious { get; set; }
+}
+
+/// <summary>
+/// Records when a trainer started a session for a batch on a given IST day.
+/// One row per (tenant, batch, ist_day) — first write wins (idempotent POST).
+///
+/// ClientStartedAt  — device clock when the trainer tapped "Start Session". Canonical
+///                    for grace-window math and attendance-percentage calculation.
+/// ServerReceivedAt — server UTC when the POST was processed. Audit only.
+/// ClockDriftSeconds — abs(X-Device-Time header − server UTC) at upload time.
+///                    Pure clock error; offline delay is not included because
+///                    the header carries the device's time at send time.
+/// IsSuspicious     — true when ClockDriftSeconds > 300.
+/// ScheduledStartUtc / ScheduledEndUtc — batch.ScheduledStartTime / ScheduledEndTime
+///                    converted to UTC for this session's IST day, captured at
+///                    session-create time. Never overwritten; insulates % calculation
+///                    from later timetable edits.
+/// </summary>
+public sealed class SessionStart
+{
+    public Guid     Id                 { get; set; } = Guid.NewGuid();
+    public Guid     TenantId           { get; set; }
+    public Guid     UserId             { get; set; }
+    public Guid     BatchId            { get; set; }
+    public DateOnly IstDay             { get; set; }
+    public DateTime ClientStartedAt    { get; set; }
+    public DateTime ServerReceivedAt   { get; set; }
+    public int      ClockDriftSeconds  { get; set; }
+    public bool     IsSuspicious       { get; set; }
+    public DateTime? ScheduledStartUtc { get; set; }
+    public DateTime? ScheduledEndUtc   { get; set; }
 }

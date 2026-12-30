@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>false</InvariantGlobalization>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Tests exercise internal rule/compute helpers directly. -->
+    <InternalsVisibleTo>Timely.Api.Tests</InternalsVisibleTo>
     <!-- Roll forward to the highest installed .NET patch/minor/major so the
          binary works on whatever runtime is present (dev or CI). -->
     <RollForward>LatestMajor</RollForward>

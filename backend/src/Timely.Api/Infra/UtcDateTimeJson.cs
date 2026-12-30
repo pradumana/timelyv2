@@ -12,7 +12,8 @@ public sealed class UtcDateTimeConverter : JsonConverter<DateTime>
 {
     public override DateTime Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         => reader.TokenType == JsonTokenType.String
-            ? DateTime.Parse(reader.GetString()!, System.Globalization.CultureInfo.InvariantCulture)
+            ? DateTime.Parse(reader.GetString()!, System.Globalization.CultureInfo.InvariantCulture,
+                  System.Globalization.DateTimeStyles.RoundtripKind)
             : default;
 
     public override void Write(Utf8JsonWriter writer, DateTime value, JsonSerializerOptions options)
@@ -28,7 +29,8 @@ public sealed class UtcNullableDateTimeConverter : JsonConverter<DateTime?>
 {
     public override DateTime? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         => reader.TokenType == JsonTokenType.String
-            ? DateTime.Parse(reader.GetString()!, System.Globalization.CultureInfo.InvariantCulture)
+            ? DateTime.Parse(reader.GetString()!, System.Globalization.CultureInfo.InvariantCulture,
+                  System.Globalization.DateTimeStyles.RoundtripKind)
             : null;
 
     public override void Write(Utf8JsonWriter writer, DateTime? value, JsonSerializerOptions options)

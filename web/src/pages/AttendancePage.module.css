@@ -17,3 +17,16 @@
 .pagination button { padding: .375rem .875rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); cursor: pointer; font-size: .875rem; }
 .pagination button:disabled { opacity: .4; cursor: not-allowed; }
 .pagination button:not(:disabled):hover { background: var(--neutral-soft); }
+
+.flagChip { display: inline-block; margin-left: .375rem; padding: .0625rem .375rem; border-radius: 999px; background: #ede9fe; color: #6d28d9; font-size: .6875rem; font-weight: 600; white-space: nowrap; }
+
+.modalBackdrop { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: flex; align-items: center; justify-content: center; padding: 1rem; z-index: 50; }
+.modalCard { width: min(560px, 100%); max-height: 85vh; overflow-y: auto; background: var(--card); border-radius: 12px; padding: 1.25rem 1.5rem; box-shadow: 0 12px 32px rgba(0,0,0,.18); }
+.modalTitle { font-size: 1.0625rem; font-weight: 700; }
+.modalSub { color: var(--text-muted); font-size: .8125rem; margin: .25rem 0 1rem; }
+.modalFields { display: flex; gap: .875rem; }
+.modalActions { display: flex; justify-content: flex-end; gap: .625rem; margin-top: 1rem; }
+.historyBlock { margin-top: 1.25rem; border-top: 1px solid var(--border); padding-top: .875rem; }
+.historyTitle { font-size: .8125rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; }
+.historyEmpty { color: var(--text-faint); font-size: .8125rem; }
+.historyList { margin: .5rem 0 0; padding-left: 1.1rem; font-size: .8125rem; color: var(--text-muted); display: grid; gap: .375rem; }

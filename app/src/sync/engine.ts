@@ -4,6 +4,11 @@ import type { AttendanceEventIn } from '../api/types';
 import {
   applyAcks, dueBatch, markAttemptFailed, markAuthFailed, markUploading,
   purgeSynced, resetStuckUploading, upsertAttendanceCache,
+  dueSessionEndRows, markSessionEndUploading, markSessionEndSynced, markSessionEndFailed,
+  markSessionEndTransientRetry,
+  dueSessionStartRows, markSessionStartUploading, markSessionStartSynced, markSessionStartFailed,
+  markSessionStartTransientRetry, resetStuckSessionStartUploading, resetStuckSessionEndUploading,
+  isTransientSyncError, isAuthSyncError,
 } from '../db/outbox';
 import { drainPhotoQueue, type PhotoDrainReport } from '../db/photoQueue';
 import { istDayKey, utcNowIso } from '../lib/time';
@@ -48,8 +53,10 @@ export interface DrainReport {
   failed: number;
   quarantined: number;
   authError: boolean;
-  rejectedBatchIds: string[];   // batch IDs whose events were rejected — triggers JWT rotation
+  rejectedBatchIds: string[];
   photos: PhotoDrainReport;
+  sessionEndsUploaded: number;
+  sessionStartsUploaded: number;
 }
 
 let draining = false;
@@ -75,13 +82,15 @@ function isAuthError(err: unknown): boolean {
  * next drain attempt uses fresh claims — without asking the user to log out.
  */
 export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_foreground'): Promise<DrainReport> {
-  if (draining) return { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [], photos: { uploaded: 0, skipped: 0, failed: 0 } };
+  if (draining) return { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [], photos: { uploaded: 0, skipped: 0, failed: 0 }, sessionEndsUploaded: 0, sessionStartsUploaded: 0 };
   draining = true;
 
-  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [], photos: { uploaded: 0, skipped: 0, failed: 0 } };
+  const report: DrainReport = { uploaded: 0, failed: 0, quarantined: 0, authError: false, rejectedBatchIds: [], photos: { uploaded: 0, skipped: 0, failed: 0 }, sessionEndsUploaded: 0, sessionStartsUploaded: 0 };
 
   try {
     await resetStuckUploading(2 * 60_000);
+    await resetStuckSessionStartUploading(2 * 60_000);
+    await resetStuckSessionEndUploading();
 
     for (let guard = 0; guard < MAX_CHUNKS_PER_DRAIN; guard++) {
       const rows = await dueBatch(CHUNK_SIZE);
@@ -158,15 +167,29 @@ export async function drainOutbox(source: AttendanceEventIn['source'] = 'app_for
 
     await purgeSynced();
 
+    // Drain session-end outbox BEFORE photo queue — the session-end gate on
+    // the server must be in place before photos are attached, and before
+    // next session's events are uploaded from another device.
+    try {
+      report.sessionEndsUploaded = await drainSessionEndOutbox();
+    } catch (err) {
+      console.error('[SessionEndOutbox] drain error', err);
+    }
+
     // Drain the photo queue after the event drain so every uploaded event
     // has a row in attendance_events by the time we try to attach a photo.
-    // This eliminates the 404 race: drainPhotoQueue skips any photo whose
-    // outbox row is not yet 'synced', so it will be retried next cycle.
     try {
       report.photos = await drainPhotoQueue();
     } catch (photoErr) {
       console.error('[PhotoQueue] drain error', photoErr);
-      // Photo drain failure must never abort the event drain report.
+    }
+
+    // Drain session-start outbox last — starts are informational for % calculation
+    // and don't gate any other server-side logic.
+    try {
+      report.sessionStartsUploaded = await drainSessionStartOutbox();
+    } catch (err) {
+      console.error('[SessionStartOutbox] drain error', err);
     }
 
     // Refresh the attendance cache from the server for today so the Today view
@@ -224,4 +247,68 @@ export async function refreshTodayCache(): Promise<void> {
       })));
     } catch { /* per-batch failure — skip */ }
   }
+}
+
+// ─── Session outbox drain helpers ─────────────────────────────────────────────
+
+/**
+ * Drain the session-end outbox.
+ * Sends POST /v1/attendance/sessions/end for each queued row.
+ * Idempotent on the server — safe to retry.
+ * Returns the number of rows successfully uploaded.
+ */
+async function drainSessionEndOutbox(): Promise<number> {
+  const rows = await dueSessionEndRows();
+  let uploaded = 0;
+  for (const row of rows) {
+    await markSessionEndUploading(row.batch_id, row.ist_day);
+    try {
+      // row.ended_at_iso is the device clock when the trainer tapped End Session.
+      await api.endSession(row.batch_id, row.ist_day, row.ended_at_iso);
+      await markSessionEndSynced(row.batch_id, row.ist_day);
+      uploaded++;
+    } catch (err) {
+      logSyncError(`session-end upload (${row.batch_id} ${row.ist_day})`, err);
+      if (isAuthSyncError(err)) {
+        // 401/403 must never push a queued End Session toward quarantine.
+        // Attempt a silent token refresh now; whichever way it goes the row
+        // stays retryable on the short cadence with attempts unchanged.
+        try { await session.rotateRefreshToken(); } catch { /* login-wait path */ }
+        await markSessionEndTransientRetry(row);
+      }
+      else if (isTransientSyncError(err)) await markSessionEndTransientRetry(row);
+      else                                 await markSessionEndFailed(row);
+    }
+  }
+  return uploaded;
+}
+
+/**
+ * Drain the session-start outbox.
+ * Sends POST /v1/attendance/sessions/start for each queued row.
+ * Idempotent on the server — safe to retry.
+ * Network/5xx failures never count toward quarantine (same rule as ends).
+ * Returns the number of rows successfully uploaded.
+ */
+async function drainSessionStartOutbox(): Promise<number> {
+  const rows = await dueSessionStartRows();
+  let uploaded = 0;
+  for (const row of rows) {
+    await markSessionStartUploading(row.batch_id, row.ist_day);
+    try {
+      await api.startSession(row.batch_id, row.ist_day, row.client_started_at);
+      await markSessionStartSynced(row.batch_id, row.ist_day);
+      uploaded++;
+    } catch (err) {
+      logSyncError(`session-start upload (${row.batch_id} ${row.ist_day})`, err);
+      if (isAuthSyncError(err)) {
+        // Same rule as ends: auth failures refresh-and-wait, never quarantine.
+        try { await session.rotateRefreshToken(); } catch { /* login-wait path */ }
+        await markSessionStartTransientRetry(row);
+      }
+      else if (isTransientSyncError(err)) await markSessionStartTransientRetry(row);
+      else                                 await markSessionStartFailed(row);
+    }
+  }
+  return uploaded;
 }
