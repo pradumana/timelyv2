@@ -20,7 +20,7 @@ export interface BatchRow {
   scheduledStartTime?: string | null;
   scheduledEndTime?: string | null;
 }
-export interface CreateBatchRequest { code: string; name: string; centerId: string; startsOn: string; endsOn?: string }
+export interface CreateBatchRequest { code: string; name: string; centerId: string; startsOn: string; endsOn?: string; scheduledStartTime?: string; scheduledEndTime?: string }
 
 export interface MemberRow { id: string; code: string; firstName: string; lastName?: string | null; status?: string | null; batchId: string; updatedAt: string }
 export interface MemberPage { items: MemberRow[]; page: number; pageSize: number; total: number }
@@ -92,10 +92,32 @@ export interface BatchTrackerReport {
 }
 
 // ── Excel upload ──────────────────────────────────────────────────────────────
-export interface UploadRowResult {
+export type UploadEntity = 'trainers' | 'batches' | 'students';
+export type UploadStatus = 'new' | 'updated' | 'skipped' | 'error';
+
+export interface UploadResultRow {
   rowNumber: number;
-  afid: string;
-  name: string;
-  status: 'added' | 'skipped' | 'warning' | 'error';
+  key: string;
+  label: string;
+  status: UploadStatus;
   note?: string | null;
+  /** Present only on trainer commits, only for created rows, only once. */
+  tempPassword?: string | null;
 }
+export interface UploadResponse { results: UploadResultRow[] }
+
+export interface UploadTrainerRow { rowNumber: number; employeeCode: string; fullName: string; batchCodes?: string[] | null }
+export interface UploadBatchRow {
+  rowNumber: number; batchCode: string; batchName: string; centerCode: string;
+  startsOn?: string | null; endsOn?: string | null;
+  scheduledStartTime?: string | null; scheduledEndTime?: string | null;
+  trainerCodes?: string[] | null;
+}
+export interface UploadStudentRow { rowNumber: number; name: string; afid: string; batchCode: string }
+export type UploadRequestBody =
+  | { rows: UploadTrainerRow[] }
+  | { rows: UploadBatchRow[] }
+  | { rows: UploadStudentRow[] };
+
+export interface ResetPasswordResponse { employeeCode: string; fullName: string; tempPassword: string }
+
