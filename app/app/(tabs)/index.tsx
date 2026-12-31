@@ -11,7 +11,9 @@ import {
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { useSession } from '../../src/auth/useSession';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
-import { GRACE_MINUTES } from '../../src/features/attendance/punch';
+import {
+  fmtClockCountdown, fmtDuration, scheduleLabel, sessionClock,
+} from '../../src/lib/sessionClock';
 import { colors, radius, shadow, spacing, weight } from '../../src/components/theme';
 import AnimatedPressable from '../../src/components/AnimatedPressable';
 import SkeletonLoader from '../../src/components/SkeletonLoader';
@@ -27,15 +29,16 @@ interface BatchCard {
   graceOpen: boolean;
   graceSecsLeft: number | null;
   elapsedSecs: number | null;
+  remainingSecs: number | null;
+  overrunning: boolean;
+  noTimetable: boolean;
+  schedLine: string | null;
+  schedStartsAt: string | null;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-function fmtElapsed(secs: number): string {
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  if (h > 0) return `${h}h ${m}m elapsed`;
-  if (m > 0) return `${m}m elapsed`;
-  return `${secs}s elapsed`;
+function fmtRemaining(secs: number): string {
+  return fmtClockCountdown(secs);
 }
 
 // ─── Cached formatters ────────────────────────────────────────────────────────
@@ -98,9 +101,10 @@ const BatchCardRow = memo(function BatchCardRow({
 
   const sessionEnded = card.sessionEnd !== null;
 
-  // Single state badge — one of: Not started / Grace / Live / Ended
+  // Single state badge — one of: Not started / Grace / Live / Overrunning / Ended
   function stateBadge() {
     if (sessionEnded) return { label: 'Ended', bg: colors.neutralSoft, fg: colors.textMuted };
+    if (card.overrunning) return { label: 'Overrunning', bg: colors.dangerSoft, fg: colors.danger };
     if (card.graceSecsLeft !== null) {
       const m = Math.floor(card.graceSecsLeft / 60);
       const s = card.graceSecsLeft % 60;
@@ -124,6 +128,9 @@ const BatchCardRow = memo(function BatchCardRow({
         <View style={{ flex: 1 }}>
           <Text style={s.cardTitle} numberOfLines={2}>{card.batch.name}</Text>
           <Text style={s.cardCode}>{card.batch.code}</Text>
+          {card.schedLine && (
+            <Text style={s.cardSchedule} numberOfLines={1}>Scheduled {card.schedLine} IST</Text>
+          )}
         </View>
         <View style={[s.stateBadge, { backgroundColor: badge.bg }]}>
           {badge.label === 'Live' && <View style={[s.liveDot, { backgroundColor: badge.fg }]} />}
@@ -164,10 +171,20 @@ const BatchCardRow = memo(function BatchCardRow({
       <View style={s.cardFoot}>
         <Text style={s.sessionTxt} numberOfLines={1}>
           {card.sessionStart
-            ? `${fmtSessionStart(card.sessionStart)}${card.elapsedSecs ? `  ·  ${fmtElapsed(card.elapsedSecs)}` : ''}`
-            : noStudents
-              ? 'No students enrolled'
-              : 'Not started — tap to begin'}
+            ? sessionEnded
+              ? `Started ${fmtSessionStart(card.sessionStart)} · ${card.elapsedSecs != null ? fmtDuration(card.elapsedSecs) : ''} total`
+              : card.remainingSecs != null
+                ? card.overrunning
+                  ? `Started ${fmtSessionStart(card.sessionStart)} · 00:00 remaining`
+                  : `Started ${fmtSessionStart(card.sessionStart)} · ${fmtRemaining(card.remainingSecs)} remaining`
+                : card.noTimetable
+                  ? `Started ${fmtSessionStart(card.sessionStart)} · ${card.elapsedSecs != null ? fmtDuration(card.elapsedSecs) : ''} elapsed · no end time set`
+                  : `Started ${fmtSessionStart(card.sessionStart)}`
+            : card.schedStartsAt
+              ? `Starts at ${card.schedStartsAt} — tap to begin`
+              : noStudents
+                ? 'No students enrolled'
+                : 'Not started — tap to begin'}
         </Text>
         {sessionEnded
           ? <Text style={s.endedHint}>View Attendance →</Text>
@@ -225,21 +242,33 @@ export default function DashboardScreen() {
       const active   = allMembers.filter((m) => m.batchId === batch.id && (!m.status || m.status === 'active'));
       const dropouts = allMembers.filter((m) => m.batchId === batch.id && m.status === 'dropout');
       const ss = sessionStates.get(batch.id);
-      const sessionStart = ss?.startedAt ?? null;
-      const sessionEnd   = ss?.endedAt   ?? null;
+      const clock = sessionClock({
+        scheduledStart: batch.scheduledStartTime ?? null,
+        scheduledEnd: batch.scheduledEndTime ?? null,
+        scheduledStartUtc: ss?.scheduledStartUtc ?? null,
+        scheduledEndUtc: ss?.scheduledEndUtc ?? null,
+        sessionStart: ss?.startedAt ?? null,
+        sessionEnd: ss?.endedAt ?? null,
+        istDay: today,
+      });
       const { present: presentCount, dropoutPresent: dropoutPresentCount } =
         computeAttendanceCounts([...active, ...dropouts], punchStates);
-      const elapsed       = sessionStart ? Date.now() - new Date(sessionStart).getTime() : null;
-      const graceOpen     = elapsed !== null && elapsed < GRACE_MINUTES * 60_000 && sessionEnd === null;
-      const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed!) / 1_000) : null;
       result.push({
         batch, totalActive: active.length, presentCount, dropoutPresentCount,
-        sessionStart, sessionEnd, graceOpen, graceSecsLeft,
-        elapsedSecs: elapsed !== null ? Math.floor(elapsed / 1_000) : null,
+        sessionStart: ss?.startedAt ?? null,
+        sessionEnd: ss?.endedAt ?? null,
+        graceOpen: clock.phase === 'grace',
+        graceSecsLeft: clock.graceSecsLeft,
+        elapsedSecs: clock.elapsedSecs,
+        remainingSecs: clock.remainingSecs,
+        overrunning: clock.phase === 'overrunning',
+        noTimetable: clock.noTimetable,
+        schedLine: scheduleLabel(batch),
+        schedStartsAt: batch.scheduledStartTime ?? null,
       });
     }
     return result;
-  }, [visible, allMembers, sessionStates, punchStates]);
+  }, [visible, allMembers, sessionStates, punchStates, today]);
 
   // ── Background: reload attendance mirror from SQLite after marks/drains ────
   const reloadMirror = useCallback(async () => {
@@ -257,12 +286,12 @@ export default function DashboardScreen() {
   // After every drain
   useEffect(() => { void reloadMirror(); }, [syncEpoch, reloadMirror]);
 
-  // ── Live countdown — only tick when a live session exists ──────────────────
-  const [nowMs, setNowMs] = useState(Date.now());
+  // ── Live countdown — only tick while a live session exists ────────────────
+  const [tick, setTick] = useState(0);
   const hasLiveSession = cards.some((c) => c.sessionStart !== null && c.sessionEnd === null);
   useEffect(() => {
     if (!hasLiveSession) return;
-    const id = setInterval(() => setNowMs(Date.now()), 1_000);
+    const id = setInterval(() => setTick(t => t + 1), 1_000);
     return () => clearInterval(id);
   }, [hasLiveSession]);
 
@@ -288,18 +317,27 @@ export default function DashboardScreen() {
 
   // ── Live cards (countdown without any DB call) ─────────────────────────────
   const liveCards = useMemo(() => cards.map((c) => {
-    if (!c.sessionStart) return c;
-    if (c.sessionEnd !== null) {
-      const finalElapsed = Math.floor(
-        (new Date(c.sessionEnd).getTime() - new Date(c.sessionStart).getTime()) / 1_000,
-      );
-      return { ...c, graceOpen: false, graceSecsLeft: null, elapsedSecs: finalElapsed };
-    }
-    const elapsed       = nowMs - new Date(c.sessionStart).getTime();
-    const graceOpen     = elapsed < GRACE_MINUTES * 60_000;
-    const graceSecsLeft = graceOpen ? Math.ceil((GRACE_MINUTES * 60_000 - elapsed) / 1_000) : null;
-    return { ...c, graceOpen, graceSecsLeft, elapsedSecs: Math.floor(elapsed / 1_000) };
-  }), [cards, nowMs]);
+    const batch = c.batch;
+    const ss = sessionStates.get(batch.id);
+    const clock = sessionClock({
+      scheduledStart: batch.scheduledStartTime ?? null,
+      scheduledEnd: batch.scheduledEndTime ?? null,
+      scheduledStartUtc: ss?.scheduledStartUtc ?? null,
+      scheduledEndUtc: ss?.scheduledEndUtc ?? null,
+      sessionStart: c.sessionStart,
+      sessionEnd: c.sessionEnd,
+      istDay: today,
+    });
+    return {
+      ...c,
+      graceOpen: clock.phase === 'grace',
+      graceSecsLeft: clock.graceSecsLeft,
+      elapsedSecs: clock.elapsedSecs,
+      remainingSecs: clock.remainingSecs,
+      overrunning: clock.phase === 'overrunning',
+      noTimetable: clock.noTimetable,
+    };
+  }), [cards, sessionStates, today, tick]);
 
   const openBatch  = useCallback((id: string) => router.push(`/session/${id}` as never), [router]);
   const renderCard = useCallback(({ item }: { item: BatchCard }) => <BatchCardRow card={item} onPress={openBatch} />, [openBatch]);
@@ -362,6 +400,7 @@ const s = StyleSheet.create({
   cardHead:     { flexDirection: 'row', alignItems: 'flex-start', paddingHorizontal: spacing.h, paddingTop: spacing.v, marginBottom: 10 },
   cardTitle:    { fontSize: 15, fontWeight: weight.heading, color: colors.text, flexShrink: 1 },
   cardCode:     { fontSize: 12, color: colors.textMuted, marginTop: 2 },
+  cardSchedule: { fontSize: 11, color: colors.textFaint, marginTop: 2 },
 
   // Single state badge (replaces grace/ended/closed pills)
   stateBadge:    { flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 8, flexShrink: 0 },

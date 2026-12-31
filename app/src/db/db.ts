@@ -95,6 +95,10 @@ const MIGRATIONS: string[] = [
   // Soft-delete flag for members removed on the server.
   // Hidden from the UI but history is kept. Pending outbox rows are never voided.
   `ALTER TABLE members ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`,
+  // Session schedule snapshot — captured at session start so mid-session
+  // timetable edits never move a running countdown.
+  `ALTER TABLE session_starts ADD COLUMN scheduled_start_utc TEXT`,
+  `ALTER TABLE session_starts ADD COLUMN scheduled_end_utc TEXT`,
   // Attendance cache: server-authoritative day rows merged into local SQLite
   // so the Today view survives outbox purge without losing synced marks.
   `CREATE TABLE IF NOT EXISTS attendance_cache (

@@ -25,7 +25,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import type { BatchDto, MemberDto } from '../../src/api/types';
 import { api } from '../../src/api/client';
 import {
-  captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, GRACE_MINUTES,
+  captureBulkPunchIn, captureBulkPunchOut, capturePunch, captureMultiPunchIn, sessionScheduleSnapshot,
   loadDays, checkScheduleWindow, estimateLateAndPct,
 } from '../../src/features/attendance/punch';
 import { loadCached, refreshReference, getCachedReference } from '../../src/sync/reference';
@@ -37,6 +37,10 @@ import {
 } from '../../src/db/outbox';
 import { useSyncStatus } from '../../src/sync/SyncContext';
 import { istDayKey, utcNowIso } from '../../src/lib/time';
+import {
+  fmtClockCountdown, fmtDuration, scheduleLabel, sessionClock,
+} from '../../src/lib/sessionClock';
+import { clockOffsetMinutes } from '../../src/lib/serverClock';
 import { captureAndUploadPhoto, queueClassPhoto } from '../../src/features/photos/photoCapture';
 import * as Camera from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
@@ -167,15 +171,6 @@ const IST_TIME_FMT = new Intl.DateTimeFormat('en-IN', {
 function fmtTime(iso: string | null): string {
   if (!iso) return '—';
   return IST_TIME_FMT.format(new Date(iso));
-}
-
-function fmtElapsed(secs: number): string {
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  if (h > 0) return `${h}h ${m}m elapsed`;
-  if (m > 0) return `${m}m ${s}s elapsed`;
-  return `${s}s elapsed`;
 }
 
 const SESSION_DURATION_MIN = 420;
@@ -468,9 +463,8 @@ export default function SessionScreen() {
   const sessionSt    = batchId ? sessionStates.get(batchId) : undefined;
   const [sessionStart,  setSessionStart]  = useState<string | null>(sessionSt?.startedAt ?? null);
   const [sessionEnd,    setSessionEnd]    = useState<string | null>(sessionSt?.endedAt   ?? null);
+  const [, setSessionTick] = useState(0);
   const sessionEndRef = useRef<string | null>(sessionSt?.endedAt ?? null);
-  const [graceSecsLeft, setGraceSecsLeft]   = useState<number | null>(null);
-  const [sessionElapsedSecs, setSessionElapsedSecs] = useState<number | null>(null);
   const [busy,          setBusy]          = useState(false);
   const [notice,        setNotice]        = useState<{ text: string; type: 'info'|'warn'|'ok' } | null>(null);
   const [query,         setQuery]         = useState('');
@@ -563,7 +557,10 @@ export default function SessionScreen() {
           const startedAt = st.started ? (st.clientStartedAt ?? earliestIn ?? null) : null;
           const endedAt    = st.ended ? (st.endedAt ?? null) : null;
           if (startedAt) {
-            await upsertServerSessionState(batchId, today, startedAt, endedAt);
+            await upsertServerSessionState(batchId, today, startedAt, endedAt, {
+              scheduledStartUtc: st.scheduledStartUtc ?? null,
+              scheduledEndUtc: st.scheduledEndUtc ?? null,
+            });
           }
         } catch { /* session state is best-effort */ }
 
@@ -580,25 +577,14 @@ export default function SessionScreen() {
   useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!sessionStart || sessionEnd) {
-      setGraceSecsLeft(null);
-      if (sessionEnd && sessionStart) {
-        // Session ended — show final elapsed duration, frozen
-        const finalSecs = Math.round((new Date(sessionEnd).getTime() - new Date(sessionStart).getTime()) / 1_000);
-        setSessionElapsedSecs(finalSecs);
-      } else {
-        setSessionElapsedSecs(null);
-      }
-      return;
-    }
-    function tick() {
-      const elapsed = Date.now() - new Date(sessionStart!).getTime();
-      const graceLeft = GRACE_MINUTES * 60_000 - elapsed;
-      setGraceSecsLeft(graceLeft > 0 ? Math.ceil(graceLeft / 1_000) : null);
-      setSessionElapsedSecs(Math.floor(elapsed / 1_000));
-    }
-    tick();
-    const id = setInterval(tick, 1_000);
+    // One shared clock drives the banner: elapsed during the 15-minute grace
+    // window, then remaining = scheduled end − now (clamped at zero). A live
+    // session without an end mark keeps the ticker alive even past the end so
+    // the "Overrunning" state updates in real time.
+    const live = sessionStart !== null && sessionEnd === null;
+    if (!live) return;
+    setSessionTick(t => t + 1);
+    const id = setInterval(() => setSessionTick(t => t + 1), 1_000);
     return () => clearInterval(id);
   }, [sessionStart, sessionEnd]);
 
@@ -628,9 +614,23 @@ export default function SessionScreen() {
   );
 
   const sessionOpen  = sessionStart !== null;
-  const graceOpen    = graceSecsLeft !== null && !sessionEnd; // never show grace if session ended
-  const graceClosed  = sessionOpen && !graceOpen;
   const sessionEnded = sessionEnd !== null;
+
+  // Session timetable snapshot from the mirror — frozen at session start so a
+  // mid-session timetable edit cannot move this countdown (server rule parity).
+  const schedSnapshot = batchId ? sessionStates.get(batchId) : undefined;
+
+  const clock = sessionClock({
+    scheduledStart: batch?.scheduledStartTime ?? null,
+    scheduledEnd: batch?.scheduledEndTime ?? null,
+    scheduledStartUtc: schedSnapshot?.scheduledStartUtc ?? null,
+    scheduledEndUtc: schedSnapshot?.scheduledEndUtc ?? null,
+    sessionStart,
+    sessionEnd,
+    istDay: today,
+  });
+  const graceOpen   = clock.phase === 'grace';
+  const graceClosed  = sessionOpen && !graceOpen && !sessionEnded;
 
   function lateEstimate(punchInIso: string): { lateMin: number; pct: number } | null {
     // Mirrors the server rule: scheduled class start first, session start only
@@ -787,7 +787,7 @@ export default function SessionScreen() {
 
   /** Records a session start without marking anyone present */
   async function recordSessionStartOnly(b: BatchDto, today: string) {
-    await recordSessionStart(b.id, today);
+    await recordSessionStart(b.id, today, sessionScheduleSnapshot(b, today));
     const start = await getSessionStart(b.id, today);
     setSessionStart(start);
     sessionEndRef.current = null;
@@ -810,7 +810,9 @@ export default function SessionScreen() {
       // Nobody to check out — confirm and end immediately
       setDialog({
         title: 'End Session',
-        body: 'All students already left. Mark session as ended?',
+        body: clock.phase === 'overrunning'
+          ? 'The class has run past its scheduled end time. All students already left. Mark session as ended?'
+          : 'All students already left. Mark session as ended?',
         confirmLabel: 'End Session',
         confirmVariant: 'danger',
         iconName: 'stop-circle-outline',
@@ -1019,7 +1021,7 @@ export default function SessionScreen() {
         console.log(`[Perf] mark present: ${Date.now() - t0}ms`);
         if (graceClosed && sessionStart) {
           const diffMin = (Date.now() - new Date(sessionStart).getTime()) / 60_000;
-          const lateMin = Math.round(diffMin - GRACE_MINUTES);
+          const lateMin = Math.round(diffMin - 15);
           const est     = Math.max(0, Math.round(((SESSION_DURATION_MIN - lateMin) / SESSION_DURATION_MIN) * 100));
           flash(`${member.firstName} checked in — ${lateMin}m late · ~${est}% attendance`, 'warn');
         }
@@ -1267,40 +1269,57 @@ export default function SessionScreen() {
 
   const keyExtractor = useCallback((item: SessionRow) => item.key, []);
 
-  const graceDisplay = graceSecsLeft !== null
-    ? `${Math.floor(graceSecsLeft / 60)}m ${graceSecsLeft % 60}s`
+  const graceDisplay = clock.graceSecsLeft !== null
+    ? `${Math.floor(clock.graceSecsLeft / 60)}m ${clock.graceSecsLeft % 60}s`
     : null;
 
-  const elapsedDisplay = sessionElapsedSecs !== null ? fmtElapsed(sessionElapsedSecs) : null;
+  const elapsedDisplay = clock.elapsedSecs !== null ? fmtDuration(clock.elapsedSecs) : null;
+  const remainingDisplay = clock.remainingSecs !== null ? fmtClockCountdown(clock.remainingSecs) : null;
+  const schedLine = batch ? scheduleLabel(batch) : null;
+  const clockHint = Math.abs(clockOffsetMinutes()) >= 1
+    ? ` · device clock off by ${clockOffsetMinutes()}m`
+    : '';
 
   const bannerBg =
-    sessionEnded ? colors.neutralSoft :
-    graceOpen    ? colors.successSoft :
-    sessionOpen  ? colors.dangerSoft : colors.warningSoft;
+    sessionEnded || clock.phase === 'overrunning' ? colors.dangerSoft :
+    clock.phase === 'remaining'                    ? colors.primarySoft :
+    graceOpen                                      ? colors.successSoft :
+    sessionOpen                                    ? colors.dangerSoft : colors.warningSoft;
 
   const bannerAccent =
-    sessionEnded ? colors.neutral :
-    graceOpen    ? colors.success :
-    sessionOpen  ? colors.danger : colors.warning;
+    sessionEnded || clock.phase === 'overrunning' ? colors.danger :
+    clock.phase === 'remaining'                    ? colors.primary :
+    graceOpen                                      ? colors.success :
+    sessionOpen                                    ? colors.danger : colors.warning;
 
   function bannerTitle() {
     if (sessionEnded)
       return `Session ended · ${elapsedDisplay ?? ''}`;
+    if (clock.phase === 'overrunning')
+      return `Overrunning · 00:00 remaining`;
+    if (clock.phase === 'remaining')
+      return `Remaining ${remainingDisplay}`;
     if (graceOpen)
       return `Grace window — ${graceDisplay} left`;
     if (sessionOpen)
-      return `Grace closed${elapsedDisplay ? ` · ${elapsedDisplay}` : ''}`;
-    return 'Not started — tap Start Session';
+      return clock.noTimetable
+        ? `${elapsedDisplay ?? ''} elapsed · no end time set`
+        : `Elapsed ${elapsedDisplay ?? ''}`;
+    return schedLine ? `Scheduled ${schedLine} IST` : 'Not started — tap Start Session';
   }
 
   function bannerSub() {
     if (sessionEnded)
       return `Started ${fmtTime(sessionStart)}  ·  Ended ${fmtTime(sessionEnd)}`;
+    if (sessionOpen)
+      return schedLine
+        ? `Started ${fmtTime(sessionStart)}  ·  Ends ${batch?.scheduledEndTime ?? '--:--'} IST${clockHint}`
+        : `Started ${fmtTime(sessionStart)}  ·  Check a student to record late arrival`;
     if (graceOpen)
       return `Started ${fmtTime(sessionStart)}  ·  Arrivals within grace get full attendance`;
-    if (sessionOpen)
-      return `Started ${fmtTime(sessionStart)}  ·  Check a student to record late arrival`;
-    return 'Tap Start Session to choose how to mark attendance';
+    return schedLine
+      ? `Ends ${batch?.scheduledEndTime ?? '--:--'} IST — tap Start Session when the class begins`
+      : 'Tap Start Session to choose how to mark attendance';
   }
 
   const toastType = notice?.type === 'ok' ? 'ok' : notice?.type === 'warn' ? 'warn' : 'info';
@@ -1353,7 +1372,9 @@ export default function SessionScreen() {
         </AnimatedPressable>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={styles.heading} numberOfLines={1}>{batch?.name ?? 'Loading…'}</Text>
-          <Text style={styles.subheading} numberOfLines={1}>{batch?.code ?? ''}</Text>
+          <Text style={styles.subheading} numberOfLines={1}>
+            {batch?.code ?? ''}{schedLine ? `  ·  ${schedLine} IST` : ''}
+          </Text>
         </View>
       </View>
 
