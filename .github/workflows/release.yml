@@ -83,6 +83,21 @@ jobs:
         working-directory: ${{ env.APP_DIR }}
         run: npx expo prebuild --platform android --clean --non-interactive
 
+      - name: Configure Sentry upload (Android)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ -n "${{ secrets.SENTRY_AUTH_TOKEN }}" ]; then
+            mkdir -p android
+            cat > android/sentry.properties <<EOF
+          auth.token=${{ secrets.SENTRY_AUTH_TOKEN }}
+          defaults.url=https://sentry.io/
+          defaults.org=${{ secrets.SENTRY_ORG }}
+          defaults.project=${{ secrets.SENTRY_PROJECT }}
+          EOF
+          else
+            echo "SENTRY_DISABLE_AUTO_UPLOAD=true" >> "$GITHUB_ENV"
+          fi
+
       - name: Patch versionCode
         working-directory: ${{ env.APP_DIR }}/android
         run: |
@@ -108,6 +123,9 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
         run: |
           ./gradlew assembleRelease \
             -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/app/android/app/$KEYSTORE_FILE" \
@@ -173,6 +191,23 @@ jobs:
         working-directory: ${{ env.APP_DIR }}
         run: npx expo prebuild --platform ios --clean --non-interactive
 
+      # Sentry debug-symbol upload on iOS reads ios/sentry.properties. With no
+      # token secret we disable auto-upload instead of failing the archive.
+      - name: Configure Sentry upload (iOS)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ -n "${{ secrets.SENTRY_AUTH_TOKEN }}" ]; then
+            mkdir -p ios
+            cat > ios/sentry.properties <<EOF
+          auth.token=${{ secrets.SENTRY_AUTH_TOKEN }}
+          defaults.url=https://sentry.io/
+          defaults.org=${{ secrets.SENTRY_ORG }}
+          defaults.project=${{ secrets.SENTRY_PROJECT }}
+          EOF
+          else
+            echo "SENTRY_DISABLE_AUTO_UPLOAD=true" >> "$GITHUB_ENV"
+          fi
+
       - name: Cache CocoaPods
         uses: actions/cache@v4
         with:
@@ -230,6 +265,10 @@ jobs:
 
       - name: Build Xcode archive
         working-directory: ${{ env.APP_DIR }}/ios
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
         run: |
           xcodebuild archive \
             -workspace Timely.xcworkspace \

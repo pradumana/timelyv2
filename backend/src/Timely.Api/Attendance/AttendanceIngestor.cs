@@ -125,7 +125,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
         var outcomes = new string[batch.Count];
         var reasons  = new string?[batch.Count];
         var ackTs = new DateTime[batch.Count];
-        var accepted = new List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious)>(batch.Count);
+        var accepted = new List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious, DateOnly Day)>(batch.Count);
         var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
         for (var i = 0; i < batch.Count; i++)
@@ -212,26 +212,31 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 }
                 // Store normalised strings so DB values are always lowercase.
                 // Carry drift info so the fast-path INSERT can persist it.
+                // Tap day for THIS event: the rollup row, the session gate, and
+                // conflict detection all key off this value, so a mark tapped
+                // before midnight IST and synced after midnight stays on the
+                // tap's business day.
+                var evDay = DateOnly.FromDateTime(ToIst(e.ClientTimestamp));
                 accepted.Add((i, e with { Kind = normKind, Source = normSource },
-                              driftSecs, isSuspicious));
+                              driftSecs, isSuspicious, evDay));
             }
         }
 
         if (accepted.Count > 0)
         {
             // ── Step 2: try the fast Postgres path ────────────────────────────
-            var inserted = await TryNativeUpsertAsync(tenantId, userId, serverTs, istDay, accepted, ct);
+            var inserted = await TryNativeUpsertAsync(tenantId, userId, serverTs, accepted, ct);
 
             if (inserted is not null)
             {
                 // inserted = set of idempotency keys that actually got a new row
-                foreach (var (idx, e, _, _) in accepted)
+                foreach (var (idx, e, _, _, _) in accepted)
                     outcomes[idx] = inserted.Contains(e.IdempotencyKey!) ? "accepted" : "duplicate";
             }
             else
             {
                 // ── Fallback: SQLite / unknown provider ───────────────────────
-                await EfFallbackAsync(tenantId, userId, serverTs, istDay, accepted, outcomes, ackTs, ct);
+                await EfFallbackAsync(tenantId, userId, serverTs, accepted, outcomes, ackTs, ct);
             }
         }
 
@@ -258,8 +263,8 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
     // this provider does not support the raw SQL approach.
     // ──────────────────────────────────────────────────────────────────────────
     private async Task<HashSet<string>?> TryNativeUpsertAsync(
-        Guid tenantId, Guid userId, DateTime serverTs, DateOnly istDay,
-        List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious)> accepted,
+        Guid tenantId, Guid userId, DateTime serverTs,
+        List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious, DateOnly Day)> accepted,
         CancellationToken ct)
     {
         // Only run on Npgsql — SQLite does not support $n parameters or the
@@ -285,7 +290,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
         var parms = new List<NpgsqlParameter>(accepted.Count * ColCount);
         for (var r = 0; r < accepted.Count; r++)
         {
-            var (_, e, driftSecs, isSuspicious) = accepted[r];
+            var (_, e, driftSecs, isSuspicious, evDay) = accepted[r];
             var b = r * ColCount;
             if (r > 0) sb.Append(',');
             sb.Append($"(@p{b+1},@p{b+2},@p{b+3},@p{b+4},@p{b+5},@p{b+6}," +
@@ -304,7 +309,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 new NpgsqlParameter($"p{b+7}",  e.Kind),
                 new NpgsqlParameter($"p{b+8}",  e.ClientTimestamp),
                 new NpgsqlParameter($"p{b+9}",  serverTs),
-                new NpgsqlParameter($"p{b+10}", istDay),
+                new NpgsqlParameter($"p{b+10}", evDay),
                 new NpgsqlParameter($"p{b+11}", (object?)e.Latitude          ?? DBNull.Value),
                 new NpgsqlParameter($"p{b+12}", (object?)e.Longitude         ?? DBNull.Value),
                 new NpgsqlParameter($"p{b+13}", (object?)e.GpsAccuracyMeters ?? DBNull.Value),
@@ -347,7 +352,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
 
         await NotifyRollupAsync(tenantId, accepted
             .Where(a => inserted.Contains(a.Event.IdempotencyKey!))
-            .Select(a => (a.Event.MemberId ?? userId, DateOnly.FromDateTime(ToIst(serverTs))))
+            .Select(a => (a.Event.MemberId ?? userId, a.Day))
             .ToList(), ct);
 
         return inserted;
@@ -361,11 +366,11 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
     // so the next iteration starts clean.
     // ──────────────────────────────────────────────────────────────────────────
     private async Task EfFallbackAsync(
-        Guid tenantId, Guid userId, DateTime serverTs, DateOnly istDay,
-        List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious)> accepted,
+        Guid tenantId, Guid userId, DateTime serverTs,
+        List<(int Index, AttendanceEventIn Event, int DriftSecs, bool IsSuspicious, DateOnly Day)> accepted,
         string[] outcomes, DateTime[] ackTs, CancellationToken ct)
     {
-        foreach (var (idx, e, driftSecs, isSuspicious) in accepted)
+        foreach (var (idx, e, driftSecs, isSuspicious, evDay) in accepted)
         {
             var existingTs = await db.AttendanceEvents
                 .Where(x => x.TenantId == tenantId
@@ -391,7 +396,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
                 Kind = e.Kind,
                 ClientTimestamp = e.ClientTimestamp,
                 ServerTimestamp = serverTs,
-                ServerDay = istDay,
+                ServerDay = evDay,
                 Latitude = e.Latitude, Longitude = e.Longitude, GpsAccuracyMeters = e.GpsAccuracyMeters,
                 PhotoObjectKey = e.PhotoObjectKey, Reason = e.Reason, Source = e.Source,
                 IdempotencyKey = e.IdempotencyKey!,
@@ -404,6 +409,8 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             try
             {
                 await db.SaveChangesAsync(ct);
+                // Queue rollup for the tap's business day.
+                await NotifyRollupAsync(tenantId, [(e.MemberId ?? userId, evDay)], ct);
             }
             catch (DbUpdateException)
             {
