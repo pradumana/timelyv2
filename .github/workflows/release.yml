@@ -78,6 +78,7 @@ jobs:
       - name: Write app .env
         working-directory: ${{ env.APP_DIR }}
         run: echo "EXPO_PUBLIC_API_BASE_URL=${{ secrets.API_BASE_URL }}" > .env
+          echo "EXPO_PUBLIC_SENTRY_DSN=${{ secrets.SENTRY_DSN_APP }}" >> .env
 
       - name: Expo prebuild (Android)
         working-directory: ${{ env.APP_DIR }}
@@ -186,6 +187,7 @@ jobs:
       - name: Write app .env
         working-directory: ${{ env.APP_DIR }}
         run: echo "EXPO_PUBLIC_API_BASE_URL=${{ secrets.API_BASE_URL }}" > .env
+          echo "EXPO_PUBLIC_SENTRY_DSN=${{ secrets.SENTRY_DSN_APP }}" >> .env
 
       - name: Expo prebuild (iOS)
         working-directory: ${{ env.APP_DIR }}

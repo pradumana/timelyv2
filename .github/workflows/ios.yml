@@ -82,6 +82,7 @@ jobs:
         working-directory: ${{ env.APP_DIR }}
         run: |
           echo "EXPO_PUBLIC_API_BASE_URL=${{ secrets.API_BASE_URL }}" > .env
+          echo "EXPO_PUBLIC_SENTRY_DSN=${{ secrets.SENTRY_DSN_APP }}" >> .env
 
       # ── 7. Expo prebuild (generates ios/ from app.config.ts) ──────────────────
       - name: Expo prebuild (iOS)

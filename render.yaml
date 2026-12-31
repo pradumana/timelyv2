@@ -61,6 +61,9 @@ services:
         value: "http://localhost:5173,http://127.0.0.1:5173,https://timely-dashboard-rday.onrender.com,https://timely-dashboard.onrender.com"
       - key: Push__Fcm__CredentialJson
         sync: false
+      # Sentry — set DSN in Render dashboard; leave blank in dev to disable
+      - key: Sentry__Dsn
+        sync: false
 
   # ── 2. Admin dashboard ────────────────────────────────────────────────────
   - type: web
@@ -77,3 +80,6 @@ services:
       # Baked into the JS bundle at build time by Vite
       - key: VITE_API_URL
         value: https://timelyv2.onrender.com
+      # Sentry — set DSN in Render dashboard; leave blank to disable
+      - key: VITE_SENTRY_DSN
+        sync: false
