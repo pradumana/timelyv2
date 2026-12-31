@@ -86,7 +86,24 @@ jobs:
       # ── 7. Expo prebuild (generates ios/ from app.config.ts) ──────────────────
       - name: Expo prebuild (iOS)
         working-directory: ${{ env.APP_DIR }}
-        run: npx expo prebuild --platform ios --clean --non-interactive
+        run: npx expo prebuild --platform ios --non-interactive --clean
+
+      # Sentry debug-symbol upload on iOS reads ios/sentry.properties. With no
+      # token secret we disable auto-upload instead of failing the archive.
+      - name: Configure Sentry upload (iOS)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ -n "${{ secrets.SENTRY_AUTH_TOKEN }}" ]; then
+            mkdir -p ios
+            cat > ios/sentry.properties <<EOF
+          auth.token=${{ secrets.SENTRY_AUTH_TOKEN }}
+          defaults.url=https://sentry.io/
+          defaults.org=${{ secrets.SENTRY_ORG }}
+          defaults.project=${{ secrets.SENTRY_PROJECT }}
+          EOF
+          else
+            echo "SENTRY_DISABLE_AUTO_UPLOAD=true" >> "$GITHUB_ENV"
+          fi
 
       # ── 8. Install CocoaPods ───────────────────────────────────────────────────
       # Uses a cache keyed on the Podfile.lock so pod install only runs when
@@ -166,6 +183,9 @@ jobs:
         env:
           CODE_SIGN_IDENTITY: ${{ env.SIGNING_IDENTITY }}
           PROVISIONING_PROFILE: ${{ env.PROFILE_UUID }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
         run: |
           xcodebuild archive \
             -workspace Timely.xcworkspace \

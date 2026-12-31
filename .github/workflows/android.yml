@@ -117,6 +117,29 @@ jobs:
         working-directory: ${{ env.APP_DIR }}
         run: npx expo prebuild --platform android --clean --non-interactive
 
+      # ── Sentry upload wiring ──────────────────────────────────────────────────
+      # The @sentry/react-native Gradle integration uploads source maps after the
+      # JS bundle task. Without a token it fails the whole APK build (exit 1 in
+      # sentry-cli). With the token present we write app/android/sentry.properties
+      # (the file the plugin already loads) plus env for the CLI; without the
+      # secret we disable auto-upload so builds never break on telemetry.
+      - name: Configure Sentry upload
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ -n "${{ secrets.SENTRY_AUTH_TOKEN }}" ]; then
+            mkdir -p android
+            cat > android/sentry.properties <<EOF
+          auth.token=${{ secrets.SENTRY_AUTH_TOKEN }}
+          defaults.url=https://sentry.io/
+          defaults.org=${{ secrets.SENTRY_ORG }}
+          defaults.project=${{ secrets.SENTRY_PROJECT }}
+          EOF
+            echo "SENTRY_AUTH_TOKEN present — uploads enabled"
+          else
+            echo "SENTRY_DISABLE_AUTO_UPLOAD=true" >> "$GITHUB_ENV"
+            echo "SENTRY_AUTH_TOKEN secret missing — source-map upload disabled, build continues"
+          fi
+
       # ── 8. Inject versionCode into the generated build.gradle ─────────────────
       - name: Patch versionCode
         working-directory: ${{ env.APP_DIR }}/android
@@ -154,6 +177,9 @@ jobs:
           # Increase JVM metaspace so expo-updates KSP doesn't OOM on the CI runner.
           # expo prebuild overwrites gradle.properties so we override via env instead.
           GRADLE_OPTS: "-Xmx4096m -XX:MaxMetaspaceSize=1024m -XX:+HeapDumpOnOutOfMemoryError"
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
         run: |
           ./gradlew assembleRelease \
             -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/app/android/app/$KEYSTORE_FILE" \

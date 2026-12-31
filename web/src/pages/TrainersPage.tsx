@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { X, Trash2, Link2 } from 'lucide-react';
+import { KeyRound, Link2, Trash2, Upload, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { TrainerSummary, BatchRow } from '../api/types';
 import Badge from '../components/Badge';
@@ -8,6 +8,8 @@ import Modal from '../components/Modal';
 import Spinner from '../components/Spinner';
 import fStyles from '../components/FormField.module.css';
 import styles from './TrainersPage.module.css';
+import UploadWizard from '../uploads/UploadWizard';
+import { trainerUpload } from '../uploads/config';
 
 function extractError(e: unknown): string {
   return (e as { response?: { data?: { error?: string } }; message?: string })
@@ -19,11 +21,15 @@ export default function TrainersPage() {
   const [assignTarget, setAssignTarget] = useState<TrainerSummary | null>(null);
   const [selectedBatch, setSelectedBatch] = useState('');
   const [showCreate, setShowCreate] = useState(false);
+  const [showUpload, setShowUpload] = useState(false);
+  const [resetTarget, setResetTarget] = useState<TrainerSummary | null>(null);
+  const [resetCreds, setResetCreds] = useState<{ employeeCode: string; fullName: string; tempPassword: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TrainerSummary | null>(null);
   const [form, setForm] = useState({ employeeCode: '', fullName: '', password: '' });
   const [err, setErr] = useState('');
   const [deleteErr, setDeleteErr] = useState('');
   const [formErrors, setFormErrors] = useState<Partial<Record<'employeeCode' | 'fullName' | 'password', string>>>({});
+  const [resetErr, setResetErr] = useState('');
 
   const { data: trainers = [], isLoading } = useQuery<TrainerSummary[]>({
     queryKey: ['trainers'],
@@ -89,6 +95,15 @@ export default function TrainersPage() {
     onError: (e: unknown) => setDeleteErr(extractError(e)),
   });
 
+  const resetPassword = useMutation({
+    mutationFn: () => api.trainers.resetPassword(resetTarget!.id),
+    onSuccess: (data) => {
+      qc.invalidateQueries({ queryKey: ['trainers'] });
+      setResetCreds(data);
+    },
+    onError: (e: unknown) => setResetErr(extractError(e)),
+  });
+
   if (isLoading) return <div className={styles.center}><Spinner size={32} /></div>;
 
   return (
@@ -98,7 +113,16 @@ export default function TrainersPage() {
           <h1 className={styles.heading}>Trainers</h1>
           <p className={styles.sub}>{trainers.length} trainer{trainers.length !== 1 ? 's' : ''}</p>
         </div>
-        <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowCreate(true); setErr(''); setFormErrors({}); }}>+ Add Trainer</button>
+        <div style={{ display: 'flex', gap: '.5rem' }}>
+          <button
+            className={`${fStyles.btn} ${fStyles.btnCancel}`}
+            style={{ display: 'flex', alignItems: 'center', gap: '.3rem' }}
+            onClick={() => { setShowUpload(true); setErr(''); }}
+          >
+            <Upload size={14} /> Upload Excel
+          </button>
+          <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowCreate(true); setErr(''); setFormErrors({}); }}>+ Add Trainer</button>
+        </div>
       </div>
 
       <div className={styles.grid}>
@@ -133,9 +157,18 @@ export default function TrainersPage() {
                   </span>
                 ))}
             </div>
-            <button className={styles.assignBtn} onClick={() => { setAssignTarget(t); setErr(''); }}>
-              <Link2 size={14} style={{ marginRight: 4 }} />Assign batch
-            </button>
+            <div style={{ display: 'flex', gap: '.4rem', flexWrap: 'wrap' }}>
+              <button className={styles.assignBtn} onClick={() => { setAssignTarget(t); setErr(''); }}>
+                <Link2 size={14} style={{ marginRight: 4 }} />Assign batch
+              </button>
+              <button
+                className={styles.assignBtn}
+                title={`Reset password for ${t.fullName}`}
+                onClick={() => { setResetTarget(t); setResetCreds(null); setResetErr(''); }}
+              >
+                <KeyRound size={14} style={{ marginRight: 4 }} />Reset password
+              </button>
+            </div>
           </div>
         ))}
         {trainers.length === 0 && (
@@ -196,6 +229,64 @@ export default function TrainersPage() {
               {create.isPending ? 'Creating…' : 'Create trainer'}
             </button>
           </div>
+        </Modal>
+      )}
+
+      {/* Upload wizard */}
+      {showUpload && (
+        <UploadWizard cfg={trainerUpload} onClose={() => setShowUpload(false)} />
+      )}
+
+      {/* Reset password modal */}
+      {resetTarget && (
+        <Modal
+          title={resetCreds ? 'Temporary password' : `Reset password — ${resetTarget.fullName}`}
+          onClose={() => { setResetTarget(null); setResetCreds(null); setResetErr(''); }}
+        >
+          {!resetCreds ? (
+            <>
+              <p style={{ fontSize: '.9375rem', marginBottom: '1rem', color: 'var(--text)' }}>
+                Issue a new temporary password for <strong>{resetTarget.fullName}</strong> ({resetTarget.employeeCode})?
+                They must set a new password at their next login; existing sessions are signed out.
+              </p>
+              {resetErr && <p style={{ color: 'var(--danger)', fontSize: '.8125rem', marginBottom: '.75rem' }}>{resetErr}</p>}
+              <div className={fStyles.btnRow}>
+                <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => { setResetTarget(null); setResetErr(''); }}>Cancel</button>
+                <button
+                  className={`${fStyles.btn} ${fStyles.btnPrimary}`}
+                  disabled={resetPassword.isPending}
+                  onClick={() => resetPassword.mutate()}
+                >
+                  {resetPassword.isPending ? 'Issuing…' : 'Issue temp password'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p style={{ fontSize: '.8125rem', color: 'var(--warning)', marginBottom: '.9rem' }}>
+                Shown once — copy it now. It is not stored in readable form anywhere.
+              </p>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '.6rem', marginBottom: '1rem' }}>
+                <code style={{ fontSize: '1.05rem', padding: '.5rem .8rem', background: 'var(--bg)', borderRadius: 8 }}>
+                  {resetCreds.tempPassword}
+                </code>
+                <button
+                  className={`${fStyles.btn} ${fStyles.btnCancel}`}
+                  onClick={() => void navigator.clipboard.writeText(resetCreds.tempPassword)}
+                >
+                  Copy
+                </button>
+              </div>
+              <div className={fStyles.btnRow}>
+                <button
+                  className={`${fStyles.btn} ${fStyles.btnPrimary}`}
+                  onClick={() => { setResetTarget(null); setResetCreds(null); setResetErr(''); }}
+                >
+                  Done
+                </button>
+              </div>
+            </>
+          )}
         </Modal>
       )}
 

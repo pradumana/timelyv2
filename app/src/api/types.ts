@@ -10,6 +10,8 @@ export interface AuthResponse {
   accessToken: string;
   accessTokenExpiresAt: string;
   refreshToken: string;
+  /** True while the stored password is an admin-issued temporary one. */
+  mustChangePassword?: boolean;
 }
 export interface SessionUser {
   userId: string;
@@ -19,6 +21,8 @@ export interface SessionUser {
   fullName?: string | null;
   /** Batch IDs this trainer is assigned to. Empty array = no assignment. Null = not a trainer (no restriction). */
   assignedBatchIds: string[] | null;
+  /** True until the trainer replaces a temporary password. */
+  mustChangePassword?: boolean;
 }
 
 export interface CenterDto { id: string; code: string; name: string; latitude?: number; longitude?: number; geofenceRadiusMeters?: number; updatedAt: string }

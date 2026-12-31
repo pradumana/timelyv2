@@ -60,20 +60,43 @@ public sealed class AttendanceIngestorTests : IDisposable
     }
 
     [Fact]
-    public async Task Server_day_is_derived_from_server_time_not_device_time()
+    public async Task Server_day_follows_the_device_tap_day_not_the_sync_receipt_day()
     {
         var tenantId = await SeedTenantUserAsync();
         var ingestor = new AttendanceIngestor(_db, _clock);
 
-        // Client claims a device clock ~30h in the past — inside the ±48h
-        // tolerance (unlike AddDays(-3), which is rejected as clock skew) but
-        // on a different UTC date and IST day than the server timestamp.
+        // Client clock ~30h in the past: the tap happened on the previous IST
+        // day even though the server received it today. Attendance belongs to
+        // the tap's business day, so ServerDay groups with the tap.
         var evt = NewEvent() with { ClientTimestamp = _clock.UtcNow.AddHours(-30) };
         await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
 
         var stored = await _db.AttendanceEvents.SingleAsync();
-        Assert.Equal(DateOnly.FromDateTime(_clock.UtcNow), stored.ServerDay);
+        Assert.Equal(new DateOnly(2026, 12, 15), stored.ServerDay);
+        Assert.Equal(_clock.UtcNow, stored.ServerTimestamp); // receipt kept for audit only
         Assert.Equal(_clock.UtcNow.AddHours(-30), stored.ClientTimestamp); // device clock retained for audit only
+    }
+
+    [Fact]
+    public async Task Tap_before_midnight_IST_synced_after_midnight_stays_on_tap_day_and_session()
+    {
+        var tenantId = await SeedTenantUserAsync();
+        var ingestor = new AttendanceIngestor(_db, _clock);
+
+        // Tap at 23:50 IST on 2026-12-15 = 18:20 UTC 15 Dec.
+        // Server receives it at 04:00 UTC 16 Dec = 09:30 IST 16 Dec — next day.
+        var tapAt = new DateTime(2026, 12, 15, 18, 20, 0, DateTimeKind.Utc);
+        var evt = NewEvent() with { ClientTimestamp = tapAt };
+        var result = await ingestor.IngestAsync(tenantId, tenantId, [evt], default);
+
+        Assert.Equal("accepted", result.Single().Outcome);
+        var stored = await _db.AttendanceEvents.SingleAsync();
+        Assert.Equal(new DateOnly(2026, 12, 15), stored.ServerDay);      // tap day
+        Assert.Equal(_clock.UtcNow, stored.ServerTimestamp);             // next-day receipt
+
+        // Rollup queued for the tap day — the percentage row lands on 15 Dec.
+        var queued = await _db.RollupQueue.ToListAsync();
+        Assert.Contains(queued, q => q.TenantId == tenantId && q.Day == new DateOnly(2026, 12, 15));
     }
 
     [Fact]

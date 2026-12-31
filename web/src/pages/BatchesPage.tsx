@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Download, Pencil, Upload, X } from 'lucide-react';
+import { Pencil, Upload, Users, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { BatchRow, MemberPage, MemberRow, CenterDto } from '../api/types';
 import Badge from '../components/Badge';
@@ -8,7 +8,8 @@ import Modal from '../components/Modal';
 import Spinner from '../components/Spinner';
 import fStyles from '../components/FormField.module.css';
 import styles from './BatchesPage.module.css';
-import StudentUploadModal, { downloadTemplate } from './StudentUploadModal';
+import UploadWizard from '../uploads/UploadWizard';
+import { batchUpload, configWithBatchScope } from '../uploads/config';
 
 function extractError(e: unknown): string {
   return (e as { response?: { data?: { error?: string } }; message?: string })
@@ -20,10 +21,10 @@ export default function BatchesPage() {
   const [selected, setSelected] = useState<BatchRow | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
-  const [showUpload, setShowUpload] = useState(false);
+  const [uploadMode, setUploadMode] = useState<'none' | 'batches' | 'students-global' | 'students-batch'>('none');
   const [editingBatch, setEditingBatch] = useState<BatchRow | null>(null);
   const [editingMember, setEditingMember] = useState<MemberRow | null>(null);
-  const [form, setForm] = useState({ code: '', name: '', centerId: '', startsOn: '', endsOn: '' });
+  const [form, setForm] = useState({ code: '', name: '', centerId: '', startsOn: '', endsOn: '', scheduledStartTime: '', scheduledEndTime: '' });
   const [editBatchForm, setEditBatchForm] = useState({ name: '', centerId: '', startsOn: '', endsOn: '', scheduledStartTime: '', scheduledEndTime: '' });
   const [memberForm, setMemberForm] = useState({ code: '', firstName: '', lastName: '', status: 'active' });
   const [editMemberForm, setEditMemberForm] = useState({ firstName: '', lastName: '', status: 'active' });
@@ -62,7 +63,7 @@ export default function BatchesPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['batches'] });
       setShowCreate(false);
-      setForm({ code: '', name: '', centerId: '', startsOn: '', endsOn: '' });
+      setForm({ code: '', name: '', centerId: '', startsOn: '', endsOn: '', scheduledStartTime: '', scheduledEndTime: '' });
       setFormErr('');
     },
     onError: (e: unknown) => setFormErr(extractError(e)),
@@ -127,7 +128,23 @@ export default function BatchesPage() {
             <h1 className={styles.heading}>Batches</h1>
             <p className={styles.sub}>{batches.length} batch{batches.length !== 1 ? 'es' : ''}</p>
           </div>
-          <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowCreate(true); setFormErr(''); }}>+ New batch</button>
+          <div style={{ display: 'flex', gap: '.5rem' }}>
+            <button
+              className={`${fStyles.btn} ${fStyles.btnCancel}`}
+              style={{ display: 'flex', alignItems: 'center', gap: '.3rem' }}
+              onClick={() => setUploadMode('students-global')}
+            >
+              <Upload size={14} /> Upload students
+            </button>
+            <button
+              className={`${fStyles.btn} ${fStyles.btnCancel}`}
+              style={{ display: 'flex', alignItems: 'center', gap: '.3rem' }}
+              onClick={() => setUploadMode('batches')}
+            >
+              <Upload size={14} /> Upload batches
+            </button>
+            <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowCreate(true); setFormErr(''); }}>+ New batch</button>
+          </div>
         </div>
 
         {batches.length === 0 && (
@@ -147,6 +164,11 @@ export default function BatchesPage() {
               </div>
               <div className={styles.rowMeta}>
                 <span>{b.centerName}</span>
+                {(b.scheduledStartTime || b.scheduledEndTime) && (
+                  <span className={styles.chip}>
+                    ⏱ {b.scheduledStartTime ?? '--:--'} – {b.scheduledEndTime ?? '--:--'}
+                  </span>
+                )}
                 <span className={styles.chip}>{b.memberCount} members</span>
                 <span className={styles.chip}>{b.trainerCount} trainers</span>
                 <button
@@ -180,16 +202,9 @@ export default function BatchesPage() {
               <button
                 className={`${fStyles.btn} ${fStyles.btnCancel}`}
                 style={{ display: 'flex', alignItems: 'center', gap: '.3rem', fontSize: '.8rem' }}
-                onClick={downloadTemplate}
+                onClick={() => setUploadMode('students-batch')}
               >
-                <Download size={13} /> Template
-              </button>
-              <button
-                className={`${fStyles.btn} ${fStyles.btnPrimary}`}
-                style={{ display: 'flex', alignItems: 'center', gap: '.3rem', fontSize: '.8rem' }}
-                onClick={() => setShowUpload(true)}
-              >
-                <Upload size={13} /> Upload Excel
+                <Users size={13} /> Upload students
               </button>
               <button className={`${fStyles.btn} ${fStyles.btnPrimary}`} onClick={() => { setShowAddMember(true); setFormErr(''); }}>+ Add member</button>
               <button className={`${fStyles.btn} ${fStyles.btnCancel}`} onClick={() => setSelected(null)}>
@@ -234,6 +249,8 @@ export default function BatchesPage() {
             { key: 'name',     label: 'Name' },
             { key: 'startsOn', label: 'Start date', type: 'date' },
             { key: 'endsOn',   label: 'End date (optional)', type: 'date' },
+            { key: 'scheduledStartTime', label: 'Daily session start (IST, HH:MM)', type: 'time' },
+            { key: 'scheduledEndTime',   label: 'Daily session end (IST, HH:MM)', type: 'time' },
           ].map(({ key, label, type = 'text' }) => (
             <div key={key} className={fStyles.field}>
               <label className={fStyles.label}>{label}</label>
@@ -364,9 +381,19 @@ export default function BatchesPage() {
         </Modal>
       )}
 
-      {/* Excel upload modal */}
-      {showUpload && selected && (
-        <StudentUploadModal batch={selected} onClose={() => setShowUpload(false)} />
+      {/* Excel upload wizard — batches or students (global or batch-scoped) */}
+      {uploadMode === 'batches' && (
+        <UploadWizard cfg={batchUpload} onClose={() => setUploadMode('none')} />
+      )}
+      {uploadMode === 'students-global' && (
+        <UploadWizard cfg={configWithBatchScope('students', '')} onClose={() => setUploadMode('none')} />
+      )}
+      {uploadMode === 'students-batch' && selected && (
+        <UploadWizard
+          cfg={configWithBatchScope('students', selected.code)}
+          scopeLabel={selected.name}
+          onClose={() => setUploadMode('none')}
+        />
       )}
     </div>
   );

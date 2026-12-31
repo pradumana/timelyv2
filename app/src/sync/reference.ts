@@ -333,7 +333,9 @@ export async function fullSync(): Promise<FullSyncResult> {
       result.attendanceRows += rows.length;
 
       // Session state — server-authoritative start; earliestIn kept only as a
-      // pre-Change-4 fallback when no session_starts row exists yet.
+      // pre-Change-4 fallback when no session_starts row exists yet. The
+      // scheduled snapshot rides along so Device B / reinstalls show the same
+      // countdown window Phone A froze at start time.
       const earliestIn = rows
         .filter((d) => d.firstIn)
         .map((d) => d.clientFirstIn ?? d.firstIn!)
@@ -341,7 +343,10 @@ export async function fullSync(): Promise<FullSyncResult> {
       const startedAt = st.started ? (st.clientStartedAt ?? earliestIn ?? null) : null;
       const endedAt    = st.ended ? (st.endedAt ?? null) : null;
       if (startedAt) {
-        await upsertServerSessionState(batch.id, today, startedAt, endedAt);
+        await upsertServerSessionState(batch.id, today, startedAt, endedAt, {
+          scheduledStartUtc: st.scheduledStartUtc ?? null,
+          scheduledEndUtc: st.scheduledEndUtc ?? null,
+        });
         result.sessionStates++;
       }
     } catch { /* per-batch failure — existing cache untouched */ }

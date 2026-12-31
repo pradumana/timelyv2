@@ -17,6 +17,10 @@ public sealed class User
     /// <summary>trainer | admin | member</summary>
     public required string Role { get; set; }
     public required string PasswordHash { get; set; }
+    /// <summary>True when the current password is an admin-issued temporary one.
+    /// Login/refresh responses surface it so clients force a change screen, and
+    /// the access token carries a "pwdchg" claim that blocks attendance writes.</summary>
+    public bool MustChangePassword { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
 }

@@ -7,6 +7,7 @@ import { queueClassPhoto } from '../photos/photoCapture';
 import type { AttendanceEventIn, BatchDto, MemberDto, PunchKind } from '../../api/types';
 import { uuid, idempotencyKeyFor } from '../../lib/ulid';
 import { utcNowIso, istDayKey } from '../../lib/time';
+import { scheduledWindowUtc } from '../../lib/sessionClock';
 import { drainOutbox } from '../../sync/engine';
 
 // Individual punch GPS: 3 s cap so a latecomer tap never stalls indoors.
@@ -18,6 +19,30 @@ const GPS_MAX_AGE_MS     = 5 * 60_000;
 
 // Grace window: 15 minutes after session start.
 export const GRACE_MINUTES = 15;
+
+/**
+ * Freezes the batch timetable as UTC ISO strings for the session's IST day.
+ * Mirrors the server's SessionStart snapshot: later timetable edits must not
+ * move a running countdown or attendance-percentage computation. Batches whose
+ * end time is not after the start time (overnight — rejected by admin
+ * validation) yield a null end snapshot.
+ */
+export function sessionScheduleSnapshot(
+  batch: BatchDto,
+  istDay: string,
+): { scheduledStartUtc: string | null; scheduledEndUtc: string | null } {
+  const { startMs, endMs } = scheduledWindowUtc({
+    scheduledStart: batch.scheduledStartTime,
+    scheduledEnd: batch.scheduledEndTime,
+    sessionStart: null,
+    sessionEnd: null,
+    istDay,
+  });
+  return {
+    scheduledStartUtc: startMs != null ? new Date(startMs).toISOString() : null,
+    scheduledEndUtc: endMs != null ? new Date(endMs).toISOString() : null,
+  };
+}
 
 /**
  * Server-rule preview for the session screen.
@@ -170,7 +195,7 @@ export async function captureBulkPunchIn(
   const now = utcNowIso();
   const istDay = istDayKey(now);
 
-  await recordSessionStart(batch.id, istDay);
+  await recordSessionStart(batch.id, istDay, sessionScheduleSnapshot(batch, istDay));
 
   const events = members.map((m) => newEvent('punch_in', m, batch, null, 'on_time'));
   await enqueuePunches(events);
@@ -344,9 +369,9 @@ export async function loadDays(batchId: string, from: string, to: string) {
  * Returns a warning string if the current IST time is outside the batch's
  * scheduled window, or null if no schedule is set / time is within window.
  *
- * scheduledStartTime / scheduledEndTime are "HH:MM" strings in IST.
- * Tolerance: ±30 minutes (early starts and late starts within grace).
- * Handles midnight-crossing windows (e.g. 22:00–02:00).
+ * scheduledStartTime / scheduledEndTime are "HH:MM" strings in IST. Overnight
+ * windows are not supported — admin validation rejects an end time that is not
+ * after the start time, so an end <= start here is treated as a bad timetable.
  */
 export function checkScheduleWindow(
   batch: BatchDto,
@@ -360,57 +385,32 @@ export function checkScheduleWindow(
     const [h, m] = t.split(':').map(Number);
     return (h ?? 0) * 60 + (m ?? 0);
   };
-  const nowMin = istNow.getHours() * 60 + istNow.getMinutes();
+  const nowMin = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
   const TOLERANCE = 30;
-  const DAY = 24 * 60;
 
   if (scheduledStartTime && scheduledEndTime) {
     const startMin = hhmm(scheduledStartTime);
     const endMin   = hhmm(scheduledEndTime);
+    if (endMin <= startMin)
+      return 'Batch timetable is invalid — end time must be after the start time';
 
-    // Determine if now is inside the window, handling midnight-crossing windows.
-    const inWindow = startMin <= endMin
-      ? nowMin >= startMin && nowMin <= endMin          // normal: 09:00–17:00
-      : nowMin >= startMin || nowMin <= endMin;         // crossing: 22:00–02:00
-
-    // Check start tolerance
-    const distFromStart = startMin <= endMin
-      ? Math.abs(nowMin - startMin)
-      : Math.min(Math.abs(nowMin - startMin), Math.abs(nowMin + DAY - startMin));
-
-    if (!inWindow) {
-      // Find which boundary we're close to
-      const distFromEnd = startMin <= endMin
-        ? Math.abs(nowMin - endMin)
-        : Math.min(Math.abs(nowMin - endMin), Math.abs(nowMin - (endMin + DAY)));
-
-      if (distFromStart <= distFromEnd) {
-        // Closer to start — haven't started yet
-        if (distFromStart > TOLERANCE)
-          return `Session is scheduled to start at ${scheduledStartTime} IST`;
-      } else {
-        // Closer to end — ran over
-        if (distFromEnd > TOLERANCE)
-          return `Session was scheduled to end at ${scheduledEndTime} IST`;
-      }
-    }
+    const beforeStart = nowMin < startMin - TOLERANCE;
+    const afterEnd    = nowMin > endMin + TOLERANCE;
+    if (beforeStart)
+      return `Session is scheduled to start at ${scheduledStartTime} IST`;
+    if (afterEnd)
+      return `Session was scheduled to end at ${scheduledEndTime} IST`;
     return null;
   }
 
-  // Only one bound set
   if (scheduledStartTime) {
     const startMin = hhmm(scheduledStartTime);
-    const diff = ((nowMin - startMin + DAY) % DAY); // minutes after start (wraps)
-    if (diff > DAY / 2) {
-      // More than 12h before start — clearly too early
-      const early = (DAY - diff) % DAY;
-      if (early > TOLERANCE) return `Session is scheduled to start at ${scheduledStartTime} IST`;
-    }
+    if (nowMin < startMin - TOLERANCE)
+      return `Session is scheduled to start at ${scheduledStartTime} IST`;
   }
   if (scheduledEndTime) {
     const endMin = hhmm(scheduledEndTime);
-    const diff = ((nowMin - endMin + DAY) % DAY); // minutes after end
-    if (diff < DAY / 2 && diff > TOLERANCE)
+    if (nowMin > endMin + TOLERANCE)
       return `Session was scheduled to end at ${scheduledEndTime} IST`;
   }
   return null;

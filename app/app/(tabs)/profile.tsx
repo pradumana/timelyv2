@@ -245,6 +245,16 @@ export default function ProfileScreen() {
       <View style={styles.footer}>
         <TouchableOpacity
           style={styles.settingsRow}
+          onPress={() => router.push('/change-password' as never)}
+          activeOpacity={0.7}
+        >
+          <Ionicons name="key-outline" size={ms(18)} color={colors.primary} />
+          <Text style={styles.settingsRowTxt}>Change password</Text>
+          <Ionicons name="chevron-forward" size={ms(16)} color={colors.textMuted} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.settingsRow}
           onPress={() => router.push('/settings' as never)}
           activeOpacity={0.7}
         >

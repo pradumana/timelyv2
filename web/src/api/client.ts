@@ -68,6 +68,14 @@ export const api = {
       http.post(`/v1/admin/trainers/${trainerId}/batches`, { batchId }).then(r => r.data),
     removeBatch:  (trainerId: string, batchId: string) =>
       http.delete(`/v1/admin/trainers/${trainerId}/batches/${batchId}`),
+    resetPassword: (trainerId: string) =>
+      http.post<import('./types').ResetPasswordResponse>(`/v1/admin/trainers/${trainerId}/reset-password`).then(r => r.data),
+  },
+  uploads: {
+    preview: (entity: import('./types').UploadEntity, body: unknown) =>
+      http.post<import('./types').UploadResponse>(`/v1/admin/uploads/${entity}/preview`, body).then(r => r.data),
+    commit:  (entity: import('./types').UploadEntity, body: unknown) =>
+      http.post<import('./types').UploadResponse>(`/v1/admin/uploads/${entity}/commit`, body).then(r => r.data),
   },
   centers: {
     list:   () => http.get('/v1/admin/centers').then(r => r.data),

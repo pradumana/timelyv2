@@ -47,6 +47,13 @@ public sealed record CreateBatchRequest(string? Code, string? Name, Guid? Center
 public sealed record UpdateBatchRequest(string? Name, Guid? CenterId, DateOnly? StartsOn, DateOnly? EndsOn,
     TimeOnly? ScheduledStartTime = null, TimeOnly? ScheduledEndTime = null);
 
+/// <summary>End must be strictly after start — overnight sessions are not supported.</summary>
+public static class BatchScheduleRule
+{
+    public static bool IsValid(TimeOnly? start, TimeOnly? end) =>
+        !start.HasValue || !end.HasValue || end.Value > start.Value;
+}
+
 public sealed record MemberRow(Guid Id, string Code, string FirstName, string? LastName, string? Status,
     Guid BatchId, DateTime UpdatedAt);
 public sealed record MemberPage(IReadOnlyList<MemberRow> Items, int Page, int PageSize, int Total);
@@ -372,6 +379,8 @@ public static class AdminEndpoints
             var startsOn = req.StartsOn ?? DateOnly.FromDateTime(clock.UtcNow);
             if (req.EndsOn.HasValue && req.EndsOn.Value < startsOn)
                 return Results.BadRequest(new { error = "endsOn cannot be before startsOn" });
+            if (!BatchScheduleRule.IsValid(req.ScheduledStartTime, req.ScheduledEndTime))
+                return Results.BadRequest(new { error = "scheduled end time must be after the start time — overnight sessions are not supported" });
 
             var batch = new Batch
             {
@@ -415,6 +424,8 @@ public static class AdminEndpoints
             // Schedule: null means "clear the constraint"; missing (not provided) leaves unchanged.
             if (req.ScheduledStartTime.HasValue) batch.ScheduledStartTime = req.ScheduledStartTime.Value;
             if (req.ScheduledEndTime.HasValue)   batch.ScheduledEndTime   = req.ScheduledEndTime.Value;
+            if (!BatchScheduleRule.IsValid(batch.ScheduledStartTime, batch.ScheduledEndTime))
+                return Results.BadRequest(new { error = "scheduled end time must be after the start time — overnight sessions are not supported" });
             batch.UpdatedAt = clock.UtcNow;
             await db.SaveChangesAsync(ct);
             return Results.Ok(new BatchRef(batch.Id, batch.Code, batch.Name));

@@ -38,6 +38,7 @@ function decodeUser(access: string): SessionUser | null {
       fullName: (claims.name as string | undefined) ?? null,
       role: ((claims.role as SessionUser['role']) ?? 'member'),
       assignedBatchIds,
+      mustChangePassword: claims.pwdchg === '1',
     };
   } catch {
     return null;
@@ -100,12 +101,27 @@ class Session {
 
   async apply(auth: AuthResponse): Promise<AuthSession> {
     const user = decodeUser(auth.accessToken);
-    this.state = { accessToken: auth.accessToken, refreshToken: auth.refreshToken, user };
+    // The login/refresh body is authoritative for the must-change flag: the
+    // claim is only emitted while a temporary password is still active.
+    const flagged: SessionUser | null = user && auth.mustChangePassword != null
+      ? { ...user, mustChangePassword: auth.mustChangePassword }
+      : user;
+    this.state = { accessToken: auth.accessToken, refreshToken: auth.refreshToken, user: flagged };
     await Promise.all([
       SecureStore.setItemAsync(ACCESS_KEY, auth.accessToken),
       SecureStore.setItemAsync(REFRESH_KEY, auth.refreshToken),
-      SecureStore.setItemAsync(USER_KEY, JSON.stringify(user)),
+      SecureStore.setItemAsync(USER_KEY, JSON.stringify(flagged)),
     ]);
+    this.emit();
+    return this.state;
+  }
+
+  /** Clears the local must-change flag after a successful password change. */
+  async markPasswordChanged(): Promise<AuthSession> {
+    if (!this.state.user) return this.state;
+    const user: SessionUser = { ...this.state.user, mustChangePassword: false };
+    this.state = { ...this.state, user };
+    await SecureStore.setItemAsync(USER_KEY, JSON.stringify(user));
     this.emit();
     return this.state;
   }

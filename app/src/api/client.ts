@@ -4,6 +4,7 @@ import type {
 } from './types';
 import { CURRENT_API_URL } from './config';
 import { session } from '../auth/session';
+import { noteServerDateHeader } from '../lib/serverClock';
 
 export interface PresignResponse { uploadUrl: string; objectKey: string } // kept for type compat — remove after full rollout
 
@@ -34,7 +35,12 @@ http.interceptors.request.use((config) => {
 });
 
 http.interceptors.response.use(
-  (res) => res,
+  (res) => {
+    // Track device-vs-server clock error so countdown math never trusts the
+    // phone's wall clock when it is wrong.
+    noteServerDateHeader(res.headers?.date);
+    return res;
+  },
   async (error: AxiosError) => {
     const original = error.config;
     if (error.response?.status === 401 && original && !(original as { _retried?: boolean })._retried) {
@@ -54,6 +60,13 @@ export const api = {
   },
   async logout(refreshToken: string): Promise<void> {
     await http.post('/v1/auth/logout', null, { params: { refreshToken } });
+  },
+  async changePassword(currentPassword: string, newPassword: string): Promise<AuthResponse> {
+    const { data } = await http.post<AuthResponse>('/v1/auth/change-password', {
+      currentPassword,
+      newPassword,
+    });
+    return data;
   },
   async reference(since?: string, afterId?: string, batchId?: string): Promise<ReferenceResponse> {
     const params: Record<string, string> = {};

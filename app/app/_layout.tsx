@@ -58,7 +58,7 @@ function SyncingScreen({ onSkip }: { onSkip: () => void }) {
 }
 
 function AppShell() {
-  const { ready, authenticated } = useSession();
+  const { ready, authenticated, state } = useSession();
   const insets   = useSafeAreaInsets();
   const router   = useRouter();
   const segments = useSegments();
@@ -129,11 +129,18 @@ function AppShell() {
     if (!ready) return;
 
     // segments[0] is the current top-level segment: '(tabs)', 'login',
-    // 'session', 'index', or undefined.
+    // 'session', 'change-password', 'index', or undefined.
     const inAuthGroup = segments[0] === '(tabs)' || segments[0] === 'session';
     const onLogin     = segments[0] === 'login';
+    const onChangePwd = segments[0] === 'change-password';
+    const needsPasswordChange = authenticated
+      && state.user?.mustChangePassword === true;
 
-    if (authenticated && !inAuthGroup) {
+    if (authenticated && needsPasswordChange && !onChangePwd) {
+      // Temporary password still active — the tabs stay blocked until it is
+      // replaced (the API also rejects attendance writes for such sessions).
+      router.replace('/change-password');
+    } else if (authenticated && !inAuthGroup && !onChangePwd) {
       // Logged in but not in the app — go to tabs.
       router.replace('/(tabs)');
     } else if (!authenticated && !onLogin) {
@@ -141,7 +148,7 @@ function AppShell() {
       router.replace('/login');
     }
     // Otherwise we're already on the right screen — do nothing.
-  }, [ready, authenticated, segments]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ready, authenticated, segments, state.user?.mustChangePassword]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!ready) return <SplashScreen />;
   if (syncing) return <SyncingScreen onSkip={() => setSyncing(false)} />;
@@ -154,6 +161,7 @@ function AppShell() {
         <Stack screenOptions={{ headerShown: false }}>
           <Stack.Screen name="index" />
           <Stack.Screen name="login" />
+          <Stack.Screen name="change-password" />
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="session/[batchId]" options={{ presentation: 'card' }} />
         </Stack>

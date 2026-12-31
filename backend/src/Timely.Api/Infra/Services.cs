@@ -61,7 +61,8 @@ public sealed class TokenService(TokenOptions options, IClock clock)
 
     public (string Token, DateTime ExpiresAt) CreateAccessToken(
         Guid tenantId, Guid userId, string role, string employeeCode,
-        IReadOnlyList<Guid>? assignedBatchIds = null)
+        IReadOnlyList<Guid>? assignedBatchIds = null,
+        bool mustChangePassword = false)
     {
         var now = clock.UtcNow;
         var expires = now.AddMinutes(options.AccessTokenMinutes);
@@ -72,6 +73,8 @@ public sealed class TokenService(TokenOptions options, IClock clock)
             new("role", role),
             new("emp", employeeCode),
         };
+        if (mustChangePassword)
+            claims.Add(new Claim("pwdchg", "1"));
         // Encode each assigned batch id as a separate claim so standard JWT
         // libraries return them as a list when multiple are present.
         if (assignedBatchIds is { Count: > 0 })

@@ -1,0 +1,59 @@
+.step { display: flex; flex-direction: column; gap: 1rem; }
+
+.dropZone {
+  border: 2px dashed var(--border);
+  border-radius: 10px;
+  padding: 2rem;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color .15s;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.dropZone:hover { border-color: var(--primary); }
+.dropText  { font-size: .9375rem; font-weight: 600; color: var(--text); margin: 0; }
+.dropHint  { font-size: .8125rem; color: var(--text-muted); margin: .3rem 0 0; }
+
+.summary { display: flex; gap: .5rem; flex-wrap: wrap; }
+.chip { padding: .2rem .7rem; border-radius: 999px; font-size: .8125rem; font-weight: 600; border: none; cursor: pointer; }
+.chipAdded   { background: #dcfce7; color: #166534; }
+.chipUpdated { background: #dbeafe; color: #1e40af; }
+.chipSkipped { background: #f1f5f9; color: #475569; }
+.chipError   { background: #fee2e2; color: #991b1b; }
+
+.table { max-height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; font-size: .875rem; }
+.head, .row {
+  display: grid;
+  grid-template-columns: 48px 1fr 1fr 1.4fr 1fr;
+  gap: .5rem;
+  padding: .5rem .75rem;
+  align-items: center;
+}
+.head {
+  background: var(--bg);
+  font-size: .75rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+}
+.row { border-bottom: 1px solid #f1f5f9; }
+.row:last-child { border-bottom: none; }
+.rowError { background: #fff5f5; }
+.rowNum { color: var(--text-faint); font-size: .8rem; }
+.code { font-family: monospace; font-size: .85rem; }
+.note { font-size: .8rem; color: var(--text-muted); }
+
+.statusNew     { color: #166534; font-weight: 600; }
+.statusUpdated { color: #1e40af; font-weight: 600; }
+.statusSkipped { color: #64748b; }
+.statusError   { color: #991b1b; font-weight: 600; }
+
+.credBanner { background: #fef9c3; color: #854d0e; padding: .6rem .9rem; border-radius: 8px; font-size: .85rem; }
+.credRow { display: flex; align-items: center; gap: .5rem; font-family: monospace; font-size: .85rem; }
+.copyBtn { border: 1px solid var(--border); background: #fff; border-radius: 6px; padding: .1rem .45rem; font-size: .75rem; cursor: pointer; }
+.credActions { display: flex; gap: .5rem; }
+.errText { color: var(--danger); font-size: .85rem; }
+.hintRow { font-size: .8125rem; color: var(--text-muted); }

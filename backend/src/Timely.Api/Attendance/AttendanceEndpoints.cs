@@ -64,6 +64,10 @@ public static class AttendanceEndpoints
         {
             var (tenantId, userId) = PrincipalIds(principal);
             var allowed = AuthorisedBatchIds(principal);
+            // Trainers still on an admin-issued temporary password cannot write
+            // attendance — the app forces the change screen first.
+            if (principal.FindFirstValue("pwdchg") is "1")
+                return Results.Json(new { error = "password change required" }, statusCode: 403);
             // X-Device-Time header: device's current clock at send time.
             // Used for pure clock-error detection (no offline delay mixed in).
             DateTime? deviceTime = null;

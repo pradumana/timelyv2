@@ -36,6 +36,10 @@ public static class SessionEndpoints
             if (req.BatchId == Guid.Empty)
                 return Results.BadRequest(new { error = "batchId required" });
 
+            // Trainers still on a temporary password cannot run sessions.
+            if (principal.FindFirstValue("pwdchg") is "1")
+                return Results.Json(new { error = "password change required" }, statusCode: 403);
+
             var tenantId = GetTenantId(principal);
             var userId   = GetUserId(principal);
 
@@ -139,6 +143,9 @@ public static class SessionEndpoints
         {
             if (req.BatchId == Guid.Empty)
                 return Results.BadRequest(new { error = "batchId required" });
+
+            if (principal.FindFirstValue("pwdchg") is "1")
+                return Results.Json(new { error = "password change required" }, statusCode: 403);
 
             var tenantId = GetTenantId(principal);
             var userId   = GetUserId(principal);

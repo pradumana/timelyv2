@@ -459,7 +459,7 @@ export async function todayPunchStates(
 
 interface AttendanceMirrorDay {
   punchStates: Map<string, MemberPunchState>;
-  sessionStates: Map<string, { startedAt: string | null; endedAt: string | null }>;
+  sessionStates: Map<string, BatchSessionState>;
 }
 
 const _attendanceMirror = new Map<string, AttendanceMirrorDay>(); // key: istDay
@@ -568,19 +568,30 @@ export function computeAttendanceCounts(
 
 // ─── Session start tracking ───────────────────────────────────────────────────
 
+export interface SessionSnapshot {
+  scheduledStartUtc?: string | null;
+  scheduledEndUtc?: string | null;
+}
+
 /**
  * Records the moment the trainer tapped "Mark all present" for a batch.
  * Used to compute grace / late status for individual latecomers.
- * Idempotent — only records the FIRST start of the day.
+ * Idempotent — only records the FIRST start of the day. The optional snapshot
+ * freezes the batch timetable at start time so later admin edits cannot move a
+ * running countdown or the server's percentage computation.
  */
-export async function recordSessionStart(batchId: string, istDay: string): Promise<void> {
+export async function recordSessionStart(
+  batchId: string,
+  istDay: string,
+  snapshot?: SessionSnapshot,
+): Promise<void> {
   const db = await openDb();
   const startedAt = new Date().toISOString();
   await db.runAsync(
-    `INSERT INTO session_starts (batch_id, local_day, started_at_iso)
-       VALUES (?, ?, ?)
+    `INSERT INTO session_starts (batch_id, local_day, started_at_iso, scheduled_start_utc, scheduled_end_utc)
+       VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (batch_id, local_day) DO NOTHING`,
-    [batchId, istDay, startedAt],
+    [batchId, istDay, startedAt, snapshot?.scheduledStartUtc ?? null, snapshot?.scheduledEndUtc ?? null],
   );
   // Queue for server sync — enqueueSessionStart is idempotent.
   await enqueueSessionStart(batchId, istDay, startedAt);
@@ -596,26 +607,36 @@ export async function upsertServerSessionState(
   istDay: string,
   startedAtIso: string,
   endedAtIso: string | null,
+  snapshot?: SessionSnapshot,
 ): Promise<void> {
   const db = await openDb();
   // Insert if no local row exists. If a local row exists, update ended_at only
   // (the local started_at is the trainer's own mark time and must be preserved).
-  const existing = await db.getAllAsync<{ started_at_iso: string }>(
-    `SELECT started_at_iso FROM session_starts WHERE batch_id = ? AND local_day = ?`,
+  const existing = await db.getAllAsync<{ started_at_iso: string; scheduled_end_utc: string | null }>(
+    `SELECT started_at_iso, scheduled_end_utc FROM session_starts WHERE batch_id = ? AND local_day = ?`,
     [batchId, istDay],
   );
   if (existing.length === 0) {
     await db.runAsync(
-      `INSERT INTO session_starts (batch_id, local_day, started_at_iso, ended_at_iso)
-         VALUES (?, ?, ?, ?)`,
-      [batchId, istDay, startedAtIso, endedAtIso],
+      `INSERT INTO session_starts (batch_id, local_day, started_at_iso, ended_at_iso, scheduled_start_utc, scheduled_end_utc)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      [batchId, istDay, startedAtIso, endedAtIso,
+       snapshot?.scheduledStartUtc ?? null, snapshot?.scheduledEndUtc ?? null],
     );
-  } else if (endedAtIso) {
+  } else {
     // Only update ended_at — never overwrite the local started_at.
     await db.runAsync(
       `UPDATE session_starts SET ended_at_iso = ? WHERE batch_id = ? AND local_day = ? AND ended_at_iso IS NULL`,
       [endedAtIso, batchId, istDay],
     );
+    // Fill a missing local snapshot (offline start) from the server's one.
+    if (snapshot?.scheduledEndUtc && existing[0]?.scheduled_end_utc == null) {
+      await db.runAsync(
+        `UPDATE session_starts SET scheduled_end_utc = ?, scheduled_start_utc = COALESCE(scheduled_start_utc, ?)
+           WHERE batch_id = ? AND local_day = ?`,
+        [snapshot.scheduledEndUtc, snapshot.scheduledStartUtc ?? null, batchId, istDay],
+      );
+    }
   }
 }
 
@@ -665,6 +686,9 @@ export interface BatchSessionState {
   batchId: string;
   startedAt: string | null;
   endedAt: string | null;
+  /** Timetable snapshot captured at session start (survives restarts/offline). */
+  scheduledStartUtc: string | null;
+  scheduledEndUtc: string | null;
 }
 
 /**
@@ -676,7 +700,10 @@ export async function batchSessionStates(
   istDay: string,
 ): Promise<Map<string, BatchSessionState>> {
   const result = new Map<string, BatchSessionState>(
-    batchIds.map((id) => [id, { batchId: id, startedAt: null, endedAt: null }]),
+    batchIds.map((id) => [id, {
+      batchId: id, startedAt: null, endedAt: null,
+      scheduledStartUtc: null, scheduledEndUtc: null,
+    }]),
   );
   if (batchIds.length === 0) return result;
   const db = await openDb();
@@ -685,8 +712,10 @@ export async function batchSessionStates(
     batch_id: string;
     started_at_iso: string;
     ended_at_iso: string | null;
+    scheduled_start_utc: string | null;
+    scheduled_end_utc: string | null;
   }>(
-    `SELECT batch_id, started_at_iso, ended_at_iso
+    `SELECT batch_id, started_at_iso, ended_at_iso, scheduled_start_utc, scheduled_end_utc
        FROM session_starts
       WHERE batch_id IN (${placeholders}) AND local_day = ?`,
     [...batchIds, istDay],
@@ -696,6 +725,8 @@ export async function batchSessionStates(
     if (s) {
       s.startedAt = row.started_at_iso;
       s.endedAt   = row.ended_at_iso ?? null;
+      s.scheduledStartUtc = row.scheduled_start_utc ?? null;
+      s.scheduledEndUtc   = row.scheduled_end_utc ?? null;
     }
   }
   return result;
