@@ -66,6 +66,14 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
 
         var serverTs = clock.UtcNow;
         var istDay = DateOnly.FromDateTime(ToIst(serverTs));
+        // IST days covered by this payload: the server's day plus each event's
+        // client-timestamp day, so offline chunks spanning midnight still see the
+        // session-end rows and earlier punch-ins written under the client's day.
+        var clientDayList = batch
+            .Select(e => DateOnly.FromDateTime(ToIst(AsUtc(e.ClientTimestamp))))
+            .Append(istDay)
+            .Distinct()
+            .ToList();
 
         // Pre-load ended sessions for all batch IDs in this payload so we can
         // check per-event without a DB round-trip per event.
@@ -87,7 +95,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             var ended = await db.SessionEnds
                 .Where(s => s.TenantId == tenantId
                     && payloadBatchIds.Contains(s.BatchId)
-                    && s.IstDay == istDay)
+                    && clientDayList.Contains(s.IstDay))
                 .Select(s => new { s.BatchId, s.ClientEndedAt, s.EndedAt })
                 .ToListAsync(ct);
             sessionEndTimes = ended.ToDictionary(s => s.BatchId, s => s.ClientEndedAt ?? s.EndedAt);
@@ -105,7 +113,7 @@ public sealed class AttendanceIngestor(AppDbContext db, IClock clock)
             var existing = await db.AttendanceEvents
                 .Where(e => e.TenantId == tenantId
                     && e.Kind == "punch_in"
-                    && e.ServerDay == istDay
+                    && clientDayList.Contains(e.ServerDay)
                     && memberIdsInPayload.Contains(e.MemberId!.Value)
                     && e.UserId != userId) // different trainer
                 .Select(e => e.MemberId!.Value)

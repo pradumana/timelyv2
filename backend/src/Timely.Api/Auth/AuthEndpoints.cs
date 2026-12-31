@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using System.Collections.Concurrent;
+using System.Security.Claims;
 using Timely.Api.Data;
 using Timely.Api.Infra;
 
@@ -7,7 +8,9 @@ namespace Timely.Api.Auth;
 
 public sealed record LoginRequest(string EmployeeCode, string Password);
 public sealed record RefreshRequest(string? RefreshToken);
-public sealed record AuthResponse(string AccessToken, DateTime AccessTokenExpiresAt, string RefreshToken);
+public sealed record AuthResponse(string AccessToken, DateTime AccessTokenExpiresAt, string RefreshToken,
+    bool MustChangePassword = false);
+public sealed record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
 
 public static class AuthEndpoints
 {
@@ -85,8 +88,8 @@ public static class AuthEndpoints
             await db.SaveChangesAsync(ct);
 
             var (access, expires) = tokens.CreateAccessToken(
-                user.TenantId, user.Id, user.Role, user.EmployeeCode, batchIds);
-            return Results.Ok(new AuthResponse(access, expires, refresh));
+                user.TenantId, user.Id, user.Role, user.EmployeeCode, batchIds, user.MustChangePassword);
+            return Results.Ok(new AuthResponse(access, expires, refresh, user.MustChangePassword));
         });
 
         group.MapPost("/refresh", async (RefreshRequest req, AppDbContext db, TokenService tokens,
@@ -119,9 +122,63 @@ public static class AuthEndpoints
             await db.SaveChangesAsync(ct);
 
             var (access, expires) = tokens.CreateAccessToken(
-                user.TenantId, user.Id, user.Role, user.EmployeeCode, batchIds);
-            return Results.Ok(new AuthResponse(access, expires, next));
+                user.TenantId, user.Id, user.Role, user.EmployeeCode, batchIds, user.MustChangePassword);
+            return Results.Ok(new AuthResponse(access, expires, next, user.MustChangePassword));
         });
+
+        // ── Change password ─────────────────────────────────────────────────────
+        // Clears the must-change flag, stores only the PBKDF2 hash of the new
+        // password, revokes every refresh token (including the caller's), and
+        // returns a fresh token pair so the client session continues seamlessly.
+        group.MapPost("/change-password", async (ChangePasswordRequest req, ClaimsPrincipal principal,
+            AppDbContext db, IPasswordHasher hasher, TokenService tokens,
+            IClock clock, CancellationToken ct) =>
+        {
+            var tenantId = Guid.Parse(principal.FindFirstValue("tenant")
+                ?? throw new InvalidOperationException("missing tenant claim"));
+            var userId   = Guid.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier)
+                ?? principal.FindFirstValue("sub")
+                ?? throw new InvalidOperationException("missing sub claim"));
+
+            var user = await db.Users
+                .SingleOrDefaultAsync(u => u.TenantId == tenantId && u.Id == userId, ct);
+            if (user is null) return Results.Unauthorized();
+
+            var current = req?.CurrentPassword ?? string.Empty;
+            var next    = req?.NewPassword    ?? string.Empty;
+            if (!hasher.Verify(current, user.PasswordHash))
+                return Results.BadRequest(new { error = "current password is incorrect" });
+            if (next.Length < 8)
+                return Results.BadRequest(new { error = "new password must be at least 8 characters" });
+            if (next == current)
+                return Results.BadRequest(new { error = "new password must differ from the current one" });
+
+            user.PasswordHash        = hasher.Hash(next);
+            user.MustChangePassword = false;
+            user.UpdatedAt           = clock.UtcNow;
+
+            var batchIds = await AssignedBatchIdsAsync(db, user.TenantId, user.Id, user.Role, ct);
+
+            // Every existing refresh token is revoked — old ones protected the
+            // temporary password and must not survive the change.
+            var stale = await db.RefreshTokens
+                .Where(t => t.TenantId == tenantId && t.UserId == userId && !t.Revoked)
+                .ToListAsync(ct);
+            foreach (var t in stale) t.Revoked = true;
+
+            var refresh = tokens.NewRefreshToken();
+            db.RefreshTokens.Add(new Domain.RefreshToken
+            {
+                TenantId = user.TenantId, UserId = user.Id,
+                TokenHash = tokens.HashToken(refresh),
+                ExpiresAt = tokens.RefreshExpiry, CreatedAt = clock.UtcNow,
+            });
+            await db.SaveChangesAsync(ct);
+
+            var (access, expires) = tokens.CreateAccessToken(
+                user.TenantId, user.Id, user.Role, user.EmployeeCode, batchIds, false);
+            return Results.Ok(new AuthResponse(access, expires, refresh, false));
+        }).RequireAuthorization();
 
         group.MapPost("/logout", async (string? refreshToken, AppDbContext db, TokenService tokens,
             CancellationToken ct) =>

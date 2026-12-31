@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS users (
   full_name text NOT NULL,
   role varchar(16) NOT NULL,
   password_hash text NOT NULL,
+  must_change_password boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL,
   updated_at timestamptz NOT NULL,
   CONSTRAINT uq_users_tenant_code UNIQUE (tenant_id, employee_code));

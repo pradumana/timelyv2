@@ -210,6 +210,7 @@ app.MapSessionEndpoints();
 app.MapPhotoEndpoints();
 app.MapDeviceTokenEndpoints();
 app.MapAdminEndpoints();
+app.MapUploadEndpoints();
 app.MapHealthChecks("/health");
 
 // ── Sentry test endpoint (dev / staging only) ────────────────────────────────
